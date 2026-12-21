@@ -190,17 +190,16 @@ static void* FindByName(void* h, const char* name, int depth)
 
 
 typedef int (*SetPosFn)(void*, float*);
-static void* g_hid[64]; static float g_pos[64][3]; static int g_nhid;
+static void* g_hid[64]; static int g_nhid;
 static void* SceneRoot() { BYTE* m = (BYTE*)DashModule; void* r = *(void**)(m + 76); return r ? r : *(void**)(m + 8); }
 // Park the dash's foreground layers off screen so only the backdrop shows; Unhide puts them back.
 static void Park(void* h)
 {
     BYTE* o = ((ObjFn)0x921D9F40)(h, *(void**)0x92807010);
-    if (!o || g_nhid >= 64) return;
-    g_hid[g_nhid] = h; for (int k = 0; k < 3; k++) g_pos[g_nhid][k] = *(float*)(o + 44 + 4 * k);
-    float p[3] = { 5000.0f, g_pos[g_nhid][1], g_pos[g_nhid][2] };
+    if (!o || g_nhid >= 64 || *(float*)(o + 44) >= 4000.0f) return;     // gone, or already parked
+    float p[3] = { *(float*)(o + 44) + 5000.0f, *(float*)(o + 48), *(float*)(o + 52) };
     ((SetPosFn)0x92189cb8)(h, p);
-    g_nhid++;
+    g_hid[g_nhid++] = h;
 }
 static void Hide()
 {
@@ -238,14 +237,24 @@ static void DumpTree()
     HANDLE f = CreateFileA("Hdd1:\\tree2.txt", GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, 0, NULL);
     if (f != INVALID_HANDLE_VALUE) { DWORD d; WriteFile(f, g_tree, g_treeLen, &d, NULL); CloseHandle(f); }
 }
-static void Unhide() { for (int i = 0; i < g_nhid; i++) ((SetPosFn)0x92189cb8)(g_hid[i], g_pos[i]); g_nhid = 0; }
+static void Unhide()
+{
+    // Only x is shifted back, so a y/z the dash animated meanwhile is kept.
+    for (int i = 0; i < g_nhid; i++) {
+        BYTE* o = ((ObjFn)0x921D9F40)(g_hid[i], *(void**)0x92807010);
+        if (!o) continue;
+        float p[3] = { *(float*)(o + 44) - 5000.0f, *(float*)(o + 48), *(float*)(o + 52) };
+        ((SetPosFn)0x92189cb8)(g_hid[i], p);
+    }
+    g_nhid = 0;
+}
 
 
 
 static BYTE* bLegend;
 
 // rate is in tenths of a megabyte per second, or 0 when idle. The dash's own scene is the backdrop.
-static void Frame(void* title, void* body, const char* ip, const char* error, float a, DWORD t, DWORD rate, DWORD fps, float ms)
+static void Frame(void* title, void* body, const char* ip, const char* error, float a, DWORD t, DWORD rate, float ms)
 {
     void* dc = DashDC;
     BYTE* module = (BYTE*)DashModule;
@@ -320,8 +329,6 @@ static void Frame(void* title, void* body, const char* ip, const char* error, fl
                     wcscpy(status, L"Server running");
                 Shadowed(dc, L + 24.0f, 450.0f + dy, status, Fade(0xFF8CD84A, a), a);
             }
-            { WCHAR f[12], *q = f; IntText(q, fps); *q++ = L' '; *q++ = L'f'; *q++ = L'p'; *q++ = L's'; *q = 0;
-              Shadowed(dc, 1160.0f, 20.0f, f, 0x90FFFFFF, 1.0f); }
             Shadowed(dc, L + 44.0f, 522.0f + dy, L"Back", Fade(0xFFFFFFFF, a), a);
         }
         XuiEnd(dc);
@@ -353,7 +360,7 @@ static void FtpScreen()
     bLegend = Load(L"controlpack.xzp", L"Legend_B.png");
     Sleep(100);     // let the dash's last frame reach the display
     const DWORD start = GetTickCount();
-    DWORD prev = start, sample = start, lastBytes = FtpBytes(), rate = 0, frames = 0, fps = 0, fpsT = start;
+    DWORD prev = start, sample = start, lastBytes = FtpBytes(), rate = 0;
     bool released = false;
     for (;;) {      // the dash is blocked while this is open: transfers get the whole console
         const DWORD now = GetTickCount(), t = now - start;
@@ -368,9 +375,7 @@ static void FtpScreen()
         }
         float a = t >= 350 ? 1.0f : (float)t / 350.0f;
         a = 1.0f - (1.0f - a) * (1.0f - a);                 // ease out
-        Frame(title, body, ip, error, a, t, rate > 999 ? 999 : rate, fps, ms);
-        frames++;
-        if (now - fpsT >= 1000) { fps = frames * 1000 / (now - fpsT); frames = 0; fpsT = now; }
+        Frame(title, body, ip, error, a, t, rate > 999 ? 999 : rate, ms);
         bool held = BHeld();
         if (held && released) break;
         if (!held) released = true;
