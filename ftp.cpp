@@ -29,6 +29,8 @@ static SOCKET g_listen = INVALID_SOCKET;
 static HANDLE g_accept, g_thread[SESSIONS];
 static char g_ip[16];
 static DWORD g_mounted;
+static volatile DWORD g_bytes;     // data moved so far, for the screen's transfer rate
+DWORD FtpBytes() { return g_bytes; }
 static bool g_net;
 
 struct Session {
@@ -265,7 +267,7 @@ static bool SendData(SOCKET s, const char* p, int n)
     DWORD start = GetTickCount();
     while (n > 0 && !g_stop) {
         int r = send(s, p, n, 0);
-        if (r > 0) { p += r; n -= r; start = GetTickCount(); }
+        if (r > 0) { p += r; n -= r; g_bytes += r; start = GetTickCount(); }
         else if (r == 0 || WSAGetLastError() != WSAETIMEDOUT || GetTickCount() - start >= IO_MS) return false;
     }
     return n == 0;
@@ -276,6 +278,7 @@ static int RecvData(SOCKET s, char* p, int n)
     DWORD start = GetTickCount();
     while (!g_stop) {
         int r = recv(s, p, n, 0);
+        if (r > 0) g_bytes += r;
         if (r >= 0 || WSAGetLastError() != WSAETIMEDOUT || GetTickCount() - start >= IO_MS) return r;
     }
     return -1;
