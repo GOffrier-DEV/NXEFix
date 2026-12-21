@@ -1,0 +1,717 @@
+// Compact FTP server, ported from Prism's FtpServer.cpp. Runs only while the FTP screen is open.
+#include "plugin.h"
+#include <winsockx.h>
+#include <stdarg.h>
+#include <ppcintrinsics.h>
+
+#define SESSIONS   4
+#define XFER       (1024 * 1024)
+#define PATHLEN    260
+#define IDLE_MS    300000
+#define IO_MS      30000
+#define INVALID_FILE_ATTRIBUTES ((DWORD)-1)
+
+struct KSTR { USHORT len, max; const char* buf; };
+extern "C" {
+    void RtlInitAnsiString(KSTR*, const char*);
+    LONG ObCreateSymbolicLink(KSTR*, KSTR*);
+    LONG ObDeleteSymbolicLink(KSTR*);
+}
+
+static const char* const kDrive[] = { "Hdd1:", "Usb0:", "Usb1:", "Usb2:", "MemUnit0:", "MemUnit1:", "OnboardMU:" };
+static const char* const kDevice[] = { "\\Device\\Harddisk0\\Partition1", "\\Device\\Mass0", "\\Device\\Mass1",
+    "\\Device\\Mass2", "\\Device\\Mu0", "\\Device\\Mu1", "\\Device\\BuiltInMuSfc" };
+static const char* const kMonth[] = { "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec" };
+#define DRIVES 7
+
+static volatile LONG g_stop;
+static SOCKET g_listen = INVALID_SOCKET;
+static HANDLE g_accept, g_thread[SESSIONS];
+static char g_ip[16];
+static DWORD g_mounted;
+static bool g_net;
+
+struct Session {
+    SOCKET ctl, pasv, data;
+    sockaddr_in peer, port;
+    bool active, user, authed;
+    ULONGLONG rest;
+    int inLen;
+    char* buf;
+    char cwd[PATHLEN], from[PATHLEN], in[1024];
+};
+
+static void Close(SOCKET& s)
+{
+    if (s != INVALID_SOCKET) closesocket(s);
+    s = INVALID_SOCKET;
+}
+
+static bool Prepare(SOCKET s)
+{
+    BOOL on = TRUE;
+    u_long nonblocking = 1;
+    setsockopt(s, SOL_SOCKET, 0x5802, (const char*)&on, sizeof(on));
+    setsockopt(s, SOL_SOCKET, 0x5801, (const char*)&on, sizeof(on));
+    return ioctlsocket(s, FIONBIO, &nonblocking) == 0;
+}
+
+static SOCKET MakeSocket()
+{
+    SOCKET s = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+    if (s != INVALID_SOCKET && !Prepare(s)) Close(s);
+    return s;
+}
+
+static bool Wait(SOCKET s, bool write, DWORD ms)
+{
+    DWORD start = GetTickCount();
+    while (!g_stop && GetTickCount() - start < ms) {
+        fd_set set;
+        FD_ZERO(&set);
+        FD_SET(s, &set);
+        timeval tv = { 0, 100000 };
+        int r = select(0, write ? NULL : &set, write ? &set : NULL, NULL, &tv);
+        if (r > 0) return true;
+        if (r < 0) return false;
+    }
+    return false;
+}
+
+static bool SendAll(SOCKET s, const char* p, int n)
+{
+    while (n > 0 && !g_stop) {
+        int r = send(s, p, n, 0);
+        if (r > 0) { p += r; n -= r; }
+        else if (WSAGetLastError() != WSAEWOULDBLOCK || !Wait(s, true, IO_MS)) return false;
+    }
+    return n == 0;
+}
+
+static int Recv(SOCKET s, char* p, int n, DWORD ms)
+{
+    while (!g_stop) {
+        int r = recv(s, p, n, 0);
+        if (r >= 0) return r;
+        if (WSAGetLastError() != WSAEWOULDBLOCK || !Wait(s, false, ms)) break;
+    }
+    return -1;
+}
+
+// The CRT's printf drags stdio and a heap into the image (~20 KB). This handles
+// only what is used here: %s %.*s %c %d %u %I64u, with width and zero padding.
+static int Fmt(char* out, int cap, const char* f, ...)
+{
+    va_list a;
+    va_start(a, f);
+    int n = 0;
+    bool cut = false;
+    #define PUT(x) do { if (n < cap - 1) out[n++] = (char)(x); else cut = true; } while (0)
+    for (; *f; ++f)
+    {
+        if (*f != '%') { PUT(*f); continue; }
+        char pad = ' ';
+        int width = 0, prec = -1;
+        ++f;
+        if (*f == '0') pad = '0';
+        while (*f >= '0' && *f <= '9') width = width * 10 + *f++ - '0';
+        if (*f == '.') { prec = va_arg(a, int); f += 2; }
+        if (*f == 's') { const char* s = va_arg(a, const char*); while (*s && prec--) PUT(*s++); continue; }
+        if (*f == 'c') { PUT(va_arg(a, int)); continue; }
+        ULONGLONG v;
+        if (*f == 'I') { f += 3; v = va_arg(a, ULONGLONG); }
+        else v = va_arg(a, unsigned);
+        char d[20];
+        int k = 0;
+        do d[k++] = (char)('0' + v % 10); while (v /= 10);
+        while (width-- > k) PUT(pad);
+        while (k) PUT(d[--k]);
+    }
+    #undef PUT
+    va_end(a);
+    out[n] = 0;
+    return cut ? -1 : n;
+}
+
+static void Reply(Session& s, const char* text)
+{
+    char line[600];
+    int n = Fmt(line, sizeof(line) - 1, "%s\r\n", text);
+    if (n > 0) SendAll(s.ctl, line, n);
+}
+
+static bool ReadLine(Session& s, char* out)
+{
+    for (;;) {
+        for (int i = 0; i < s.inLen; ++i) {
+            if (s.in[i] != '\n') continue;
+            int n = (i && s.in[i - 1] == '\r') ? i - 1 : i;
+            memcpy(out, s.in, n);
+            out[n] = 0;
+            s.inLen -= i + 1;
+            memmove(s.in, s.in + i + 1, s.inLen);
+            return true;
+        }
+        if (s.inLen == sizeof(s.in)) return false;
+        int r = Recv(s.ctl, s.in + s.inLen, sizeof(s.in) - s.inLen, IDLE_MS);
+        if (r <= 0) return false;
+        s.inLen += r;
+    }
+}
+
+// Not the CRT's _stricmp: its locale and errno paths need CRT startup, which a plugin
+// never runs. b matches the first n characters of a, ignoring ASCII case.
+static bool Same(const char* a, const char* b, int n)
+{
+    for (int i = 0; i < n; ++i)
+        if ((a[i] | ((unsigned)(a[i] - 'A') < 26 ? 32 : 0)) != (b[i] | ((unsigned)(b[i] - 'A') < 26 ? 32 : 0))) return false;
+    return true;
+}
+
+static bool Is(const char* a, const char* b) { int n = (int)strlen(b); return (int)strlen(a) == n && Same(a, b, n); }
+
+// Virtual paths are "/" or "/Hdd1:/dir/file"; only the listed drives are reachable.
+static bool Resolve(const char* cwd, const char* p, char* out)
+{
+    int n = 0;
+    if (*p != '/') {
+        strcpy(out, cwd);
+        n = (int)strlen(out);
+        if (n == 1) n = 0;
+    }
+    while (*p) {
+        while (*p == '/') ++p;
+        int len = 0;
+        while (p[len] && p[len] != '/') ++len;
+        if (!len) break;
+        if (len == 2 && p[0] == '.' && p[1] == '.') {
+            while (n && out[--n] != '/') {}
+        } else if (len != 1 || p[0] != '.') {
+            if (n + len + 2 >= PATHLEN) return false;
+            if (!n) {
+                int i = 0;
+                while (i < DRIVES && ((int)strlen(kDrive[i]) != len || !Same(p, kDrive[i], len))) ++i;
+                if (i == DRIVES) return false;
+            } else {
+                for (int i = 0; i < len; ++i) {
+                    char c = p[i];
+                    if ((unsigned char)c < 32 || c == '\\' || c == '*' || c == '?' || c == ':' || c == '"' || c == '<' || c == '>' || c == '|') return false;
+                }
+            }
+            out[n++] = '/';
+            memcpy(out + n, p, len);
+            n += len;
+        }
+        p += len;
+    }
+    if (!n) out[n++] = '/';
+    out[n] = 0;
+    return true;
+}
+
+// "/Hdd1:/a" -> "Hdd1:\a". Fails for the virtual root.
+static bool Native(const char* v, char* out)
+{
+    if (!v[1]) return false;
+    int n = 0;
+    for (++v; *v; ++v) out[n++] = *v == '/' ? '\\' : *v;
+    if (out[n - 1] == ':') out[n++] = '\\';
+    out[n] = 0;
+    return true;
+}
+
+static bool Target(Session& s, const char* arg, char* native)
+{
+    char v[PATHLEN];
+    return *arg && Resolve(s.cwd, arg, v) && Native(v, native);
+}
+
+static bool OpenData(Session& s)
+{
+    Close(s.data);
+    if (s.active) {
+        s.data = MakeSocket();
+        if (s.data == INVALID_SOCKET) return false;
+        if (connect(s.data, (sockaddr*)&s.port, sizeof(s.port)) != 0 && WSAGetLastError() != WSAEWOULDBLOCK) return false;
+        if (!Wait(s.data, true, IO_MS)) return false;
+    } else {
+        if (s.pasv == INVALID_SOCKET || !Wait(s.pasv, false, IO_MS)) return false;
+        sockaddr_in from;
+        int size = sizeof(from);
+        s.data = accept(s.pasv, (sockaddr*)&from, &size);
+        Close(s.pasv);
+        if (s.data == INVALID_SOCKET || from.sin_addr.s_addr != s.peer.sin_addr.s_addr || !Prepare(s.data)) return false;
+    }
+    // As Prism does: blocking data IO, no select per chunk. The one-second
+    // timeouts keep FtpStop responsive.
+    u_long blocking = 0;
+    int timeout = 1000;
+    if (ioctlsocket(s.data, FIONBIO, &blocking) ||
+        setsockopt(s.data, SOL_SOCKET, SO_RCVTIMEO, (const char*)&timeout, sizeof(timeout)) ||
+        setsockopt(s.data, SOL_SOCKET, SO_SNDTIMEO, (const char*)&timeout, sizeof(timeout)))
+        return false;
+    int bytes = 48 * 1024;
+    int window = 64 * 1024;
+    BOOL on = TRUE;
+    setsockopt(s.data, SOL_SOCKET, SO_RCVBUF, (const char*)&window, sizeof(window));
+    setsockopt(s.data, SOL_SOCKET, SO_SNDBUF, (const char*)&bytes, sizeof(bytes));
+    setsockopt(s.data, IPPROTO_TCP, TCP_NODELAY, (const char*)&on, sizeof(on));
+    return true;
+}
+
+// send/recv on the blocking data socket, giving up after IO_MS without progress.
+static bool SendData(SOCKET s, const char* p, int n)
+{
+    DWORD start = GetTickCount();
+    while (n > 0 && !g_stop) {
+        int r = send(s, p, n, 0);
+        if (r > 0) { p += r; n -= r; start = GetTickCount(); }
+        else if (r == 0 || WSAGetLastError() != WSAETIMEDOUT || GetTickCount() - start >= IO_MS) return false;
+    }
+    return n == 0;
+}
+
+static int RecvData(SOCKET s, char* p, int n)
+{
+    DWORD start = GetTickCount();
+    while (!g_stop) {
+        int r = recv(s, p, n, 0);
+        if (r >= 0 || WSAGetLastError() != WSAETIMEDOUT || GetTickCount() - start >= IO_MS) return r;
+    }
+    return -1;
+}
+
+static void Passive(Session& s, bool extended)
+{
+    Close(s.pasv);
+    s.active = false;
+    s.pasv = MakeSocket();
+    sockaddr_in a;
+    memset(&a, 0, sizeof(a));
+    a.sin_family = AF_INET;
+    int size = sizeof(a);
+    if (s.pasv == INVALID_SOCKET || bind(s.pasv, (sockaddr*)&a, sizeof(a)) || listen(s.pasv, 1) ||
+        getsockname(s.pasv, (sockaddr*)&a, &size)) {
+        Close(s.pasv);
+        Reply(s, "425 Cannot open passive socket");
+        return;
+    }
+    int port = ntohs(a.sin_port);
+    char text[96];
+    if (extended) {
+        Fmt(text, sizeof(text), "229 Entering Extended Passive Mode (|||%d|)", port);
+    } else {
+        char ip[16];
+        strcpy(ip, g_ip);
+        for (char* c = ip; *c; ++c) if (*c == '.') *c = ',';
+        Fmt(text, sizeof(text), "227 Entering Passive Mode (%s,%d,%d)", ip, port >> 8, port & 255);
+    }
+    Reply(s, text);
+}
+
+static void Port(Session& s, const char* p)
+{
+    DWORD v[6];
+    int i = 0;
+    for (; i < 6; ++i) {
+        if (*p < '0' || *p > '9') break;
+        DWORD x = 0;
+        while (*p >= '0' && *p <= '9' && x < 256) x = x * 10 + (*p++ - '0');
+        if (x > 255 || *p != (i < 5 ? ',' : 0)) break;
+        v[i] = x;
+        if (i < 5) ++p;
+    }
+    Close(s.pasv);
+    s.active = false;
+    DWORD ip = i == 6 ? (v[0] << 24) | (v[1] << 16) | (v[2] << 8) | v[3] : 0;
+    DWORD port = i == 6 ? (v[4] << 8) | v[5] : 0;
+    if (i != 6 || port < 1024 || htonl(ip) != s.peer.sin_addr.s_addr) { Reply(s, "501 Invalid PORT"); return; }
+    s.port = s.peer;
+    s.port.sin_port = htons((u_short)port);
+    s.active = true;
+    Reply(s, "200 PORT accepted");
+}
+
+static bool ListEntry(SOCKET data, const WIN32_FIND_DATAA& f, bool names)
+{
+    char line[400];
+    SYSTEMTIME t;
+    memset(&t, 0, sizeof(t));
+    FileTimeToSystemTime(&f.ftLastWriteTime, &t);
+    int n;
+    if (names) n = Fmt(line, sizeof(line), "%s\r\n", f.cFileName);
+    else n = Fmt(line, sizeof(line), "%crw-r--r-- 1 xbox xbox %I64u %s %02d %5d %s\r\n",
+        (f.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) ? 'd' : '-',
+        ((ULONGLONG)f.nFileSizeHigh << 32) | f.nFileSizeLow,
+        kMonth[(t.wMonth + 11) % 12], t.wDay, t.wYear, f.cFileName);
+    return n > 0 && SendData(data, line, n);
+}
+
+static void List(Session& s, const char* arg, bool names)
+{
+    while (*arg == '-') {
+        while (*arg && *arg != ' ') ++arg;
+        while (*arg == ' ') ++arg;
+    }
+    char v[PATHLEN], path[PATHLEN + 4];
+    DWORD attr = 0;
+    if (!Resolve(s.cwd, *arg ? arg : ".", v) ||
+        (Native(v, path) && (attr = GetFileAttributesA(path)) == INVALID_FILE_ATTRIBUTES)) {
+        Reply(s, "550 Not found");
+        return;
+    }
+    Reply(s, "150 Opening data connection");
+    if (!OpenData(s)) { Close(s.data); Reply(s, "425 Data connection failed"); return; }
+    bool ok = true;
+    if (!v[1]) {
+        for (int i = 0; ok && i < DRIVES; ++i) {
+            char line[96];
+            Fmt(line, sizeof(line), "%s\\", kDrive[i]);
+            if (GetFileAttributesA(line) == INVALID_FILE_ATTRIBUTES) continue;
+            int n = (int)strlen(kDrive[i]) - 0;
+            n = Fmt(line, sizeof(line), names ? "%.*s\r\n" : "drwxr-xr-x 1 xbox xbox 0 Jan 01  2000 %.*s\r\n", n, kDrive[i]);
+            ok = SendData(s.data, line, n);
+        }
+    } else {
+        if (attr & FILE_ATTRIBUTE_DIRECTORY) strcat(path, path[strlen(path) - 1] == '\\' ? "*" : "\\*");
+        WIN32_FIND_DATAA f;
+        HANDLE find = FindFirstFileA(path, &f);
+        if (find != INVALID_HANDLE_VALUE) {
+            do ok = ListEntry(s.data, f, names);
+            while (ok && FindNextFileA(find, &f));
+            FindClose(find);
+        }
+    }
+    Close(s.data);
+    Reply(s, ok ? "226 Done" : "426 Transfer aborted");
+}
+
+// The disk and the network run side by side: s.buf is a ring of SLOTS blocks,
+// the session's thread works the socket and a second thread works the file.
+#define SLOTS      4
+#define SLOT       (XFER / SLOTS)
+
+struct Pipe
+{
+    HANDLE file, filled, empty;
+    char* buf;
+    bool store;
+    volatile bool quit;     // download given up: the reader stops
+    volatile bool failed;   // the file could not be written or read
+    int len[SLOTS];         // 0 ends the stream
+    ULONGLONG disk;         // time base ticks spent on the file
+    ULONGLONG slowest;      // the longest single file operation
+};
+
+static DWORD WINAPI DiskThread(LPVOID arg)
+{
+    Pipe& p = *(Pipe*)arg;
+    for (int i = 0; ; i = (i + 1) % SLOTS) {
+        WaitForSingleObject(p.store ? p.filled : p.empty, INFINITE);
+        if (p.quit) break;
+        int n = p.store ? p.len[i] : SLOT;
+        if (p.store && !n) break;
+        DWORD done = 0;
+        ULONGLONG t = __mftb();
+        if (p.store) {
+            // After a failure the blocks are still taken, so the receiver never waits for ever.
+            if (!p.failed && (!WriteFile(p.file, p.buf + i * SLOT, n, &done, NULL) || done != (DWORD)n)) p.failed = true;
+        } else if (!ReadFile(p.file, p.buf + i * SLOT, n, &done, NULL)) {
+            p.failed = true;
+            done = 0;
+        }
+        t = __mftb() - t;
+        p.disk += t;
+        if (t > p.slowest) p.slowest = t;
+        if (!p.store) p.len[i] = done;
+        ReleaseSemaphore(p.store ? p.empty : p.filled, 1, NULL);
+        if (!p.store && !done) break;
+    }
+    return 0;
+}
+
+static void Transfer(Session& s, const char* arg, bool store)
+{
+    char path[PATHLEN];
+    if (!s.buf) s.buf = (char*)VirtualAlloc(NULL, XFER, MEM_COMMIT, PAGE_READWRITE);
+    if (!s.buf) { Reply(s, "451 Out of memory"); return; }
+    HANDLE file = INVALID_HANDLE_VALUE;
+    if (Target(s, arg, path))
+        file = CreateFileA(path, store ? GENERIC_WRITE : GENERIC_READ, FILE_SHARE_READ, NULL,
+            !store ? OPEN_EXISTING : s.rest ? OPEN_ALWAYS : CREATE_ALWAYS, 0, NULL);
+    if (file == INVALID_HANDLE_VALUE) { Reply(s, "550 Cannot open file"); return; }
+    bool ok = true;
+    if (s.rest) {
+        LONG high = (LONG)(s.rest >> 32);
+        SetFilePointer(file, (LONG)s.rest, &high, FILE_BEGIN);
+        if (store) SetEndOfFile(file);
+    }
+    Reply(s, "150 Opening data connection");
+    if (!OpenData(s)) {
+        Close(s.data);
+        CloseHandle(file);
+        Reply(s, "425 Data connection failed");
+        return;
+    }
+    Pipe p;
+    memset(&p, 0, sizeof(p));
+    p.file = file;
+    p.buf = s.buf;
+    p.store = store;
+    p.filled = CreateSemaphoreA(NULL, 0, SLOTS + 1, NULL);
+    p.empty = CreateSemaphoreA(NULL, SLOTS, SLOTS + 1, NULL);
+    HANDLE thread = p.filled && p.empty ? CreateThread(NULL, 0x4000, DiskThread, &p, CREATE_SUSPENDED, NULL) : NULL;
+    if (thread) {
+        XSetThreadProcessor(thread, GetCurrentProcessorNumber() ^ 1);   // the core's other half
+        ResumeThread(thread);
+    }
+    ok = thread != NULL;
+    // net is the time spent in the socket, for the 226 line. The time base runs at 50 MHz.
+    ULONGLONG net = 0, total = 0, gap = 0, t;
+    DWORD stalls = 0;       // socket waits over 100 ms
+    DWORD began = GetTickCount();
+    for (int i = 0; thread; i = (i + 1) % SLOTS) {
+        char* block = s.buf + i * SLOT;
+        WaitForSingleObject(store ? p.empty : p.filled, INFINITE);
+        if (store) {
+            // What arrived before an error is kept, for the client to resume.
+            int have = 0, r = 1;
+            while (have < SLOT && !p.failed) {
+                t = __mftb();
+                r = RecvData(s.data, block + have, SLOT - have);
+                t = __mftb() - t;
+                net += t;
+                if (t > gap) gap = t;
+                if (t > 5000000) ++stalls;
+                if (r <= 0) break;
+                have += r;
+            }
+            total += have;
+            p.len[i] = have;
+            ReleaseSemaphore(p.filled, 1, NULL);
+            if (r <= 0 || p.failed || g_stop) {
+                ok = r >= 0 && !g_stop;
+                if (have) {     // a last, empty block to end the writer
+                    WaitForSingleObject(p.empty, INFINITE);
+                    p.len[(i + 1) % SLOTS] = 0;
+                    ReleaseSemaphore(p.filled, 1, NULL);
+                }
+                break;
+            }
+        } else {
+            int n = p.len[i];
+            if (!n) break;
+            t = __mftb();
+            ok = !g_stop && SendData(s.data, block, n);
+            t = __mftb() - t;
+            net += t;
+            if (t > gap) gap = t;
+            if (t > 5000000) ++stalls;
+            if (!ok) {
+                p.quit = true;
+                ReleaseSemaphore(p.empty, 1, NULL);
+                break;
+            }
+            total += n;
+            ReleaseSemaphore(p.empty, 1, NULL);
+        }
+    }
+    if (thread) {
+        WaitForSingleObject(thread, INFINITE);
+        CloseHandle(thread);
+    }
+    ok = ok && !p.failed;
+    if (p.filled) CloseHandle(p.filled);
+    if (p.empty) CloseHandle(p.empty);
+    CloseHandle(file);
+    Close(s.data);
+    if (!ok) { Reply(s, "426 Transfer aborted"); return; }
+    MEMORYSTATUS memory;
+    GlobalMemoryStatus(&memory);
+    char line[192];
+    Fmt(line, sizeof(line), "226 Done: %I64u KB in %u ms, disk %u ms (worst %u), net %u ms (worst %u, %u over 100), %u KB free",
+        total / 1024, GetTickCount() - began, (DWORD)(p.disk / 50000), (DWORD)(p.slowest / 50000),
+        (DWORD)(net / 50000), (DWORD)(gap / 50000), stalls, (DWORD)(memory.dwAvailPhys / 1024));
+    Reply(s, line);
+}
+
+static void Serve(Session& s)
+{
+    char line[1024], path[PATHLEN], v[PATHLEN], text[PATHLEN + 32];
+    Reply(s, "220 Xbox 360 FTP ready");
+    while (ReadLine(s, line)) {
+        char* arg = strchr(line, ' ');
+        if (arg) *arg++ = 0; else arg = line + strlen(line);
+        const char* c = line;
+        if (Is(c, "QUIT")) { Reply(s, "221 Bye"); return; }
+        else if (Is(c, "USER")) { s.user = !strcmp(arg, "xbox"); s.authed = false; Reply(s, "331 Password required"); }
+        else if (Is(c, "PASS")) { s.authed = s.user && !strcmp(arg, "xbox"); Reply(s, s.authed ? "230 Logged in" : "530 Login incorrect"); }
+        else if (Is(c, "SYST")) Reply(s, "215 UNIX Type: L8");
+        else if (Is(c, "FEAT")) Reply(s, "211-Features\r\n EPSV\r\n PASV\r\n SIZE\r\n REST STREAM\r\n211 End");
+        else if (Is(c, "NOOP")) Reply(s, "200 OK");
+        else if (!s.authed) Reply(s, "530 Log in first");
+        else if (Is(c, "PWD") || Is(c, "XPWD")) { Fmt(text, sizeof(text), "257 \"%s\"", s.cwd); Reply(s, text); }
+        else if (Is(c, "TYPE")) Reply(s, (*arg == 'A' || *arg == 'a' || *arg == 'I' || *arg == 'i') ? "200 OK" : "504 Unsupported");
+        else if (Is(c, "MODE")) Reply(s, Is(arg, "S") ? "200 OK" : "504 Unsupported");
+        else if (Is(c, "STRU")) Reply(s, Is(arg, "F") ? "200 OK" : "504 Unsupported");
+        else if (Is(c, "PASV")) Passive(s, false);
+        else if (Is(c, "EPSV")) Passive(s, true);
+        else if (Is(c, "PORT")) Port(s, arg);
+        else if (Is(c, "ABOR")) { Close(s.pasv); Reply(s, "226 OK"); }
+        else if (Is(c, "REST")) {
+            s.rest = 0;
+            while (*arg >= '0' && *arg <= '9') s.rest = s.rest * 10 + (*arg++ - '0');
+            Reply(s, "350 Restart position set");
+        }
+        else if (Is(c, "CWD") || Is(c, "CDUP")) {
+            DWORD a = 0;
+            if (Resolve(s.cwd, Is(c, "CDUP") ? ".." : arg, v) &&
+                (!Native(v, path) || ((a = GetFileAttributesA(path)) != INVALID_FILE_ATTRIBUTES && (a & FILE_ATTRIBUTE_DIRECTORY)))) {
+                strcpy(s.cwd, v);
+                Reply(s, "250 OK");
+            } else Reply(s, "550 No such directory");
+        }
+        else if (Is(c, "LIST") || Is(c, "NLST")) { List(s, arg, Is(c, "NLST")); s.rest = 0; }
+        else if (Is(c, "RETR") || Is(c, "STOR")) { Transfer(s, arg, Is(c, "STOR")); s.rest = 0; }
+        else if (Is(c, "SIZE")) {
+            WIN32_FILE_ATTRIBUTE_DATA d;
+            if (Target(s, arg, path) && GetFileAttributesExA(path, GetFileExInfoStandard, &d) && !(d.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)) {
+                Fmt(text, sizeof(text), "213 %I64u", ((ULONGLONG)d.nFileSizeHigh << 32) | d.nFileSizeLow);
+                Reply(s, text);
+            } else Reply(s, "550 Not a file");
+        }
+        else if (Is(c, "DELE")) Reply(s, Target(s, arg, path) && DeleteFileA(path) ? "250 Deleted" : "550 Failed");
+        else if (Is(c, "MKD")) Reply(s, Target(s, arg, path) && CreateDirectoryA(path, NULL) ? "257 Created" : "550 Failed");
+        else if (Is(c, "RMD")) Reply(s, Target(s, arg, path) && RemoveDirectoryA(path) ? "250 Removed" : "550 Failed");
+        else if (Is(c, "RNFR")) {
+            if (Target(s, arg, s.from) && GetFileAttributesA(s.from) != INVALID_FILE_ATTRIBUTES) Reply(s, "350 Ready for RNTO");
+            else { s.from[0] = 0; Reply(s, "550 Not found"); }
+        }
+        else if (Is(c, "RNTO")) {
+            Reply(s, s.from[0] && Target(s, arg, path) && MoveFileA(s.from, path) ? "250 Renamed" : "550 Failed");
+            s.from[0] = 0;
+        }
+        else Reply(s, "502 Not implemented");
+    }
+}
+
+static DWORD WINAPI SessionThread(LPVOID param)
+{
+    Session s;
+    memset(&s, 0, sizeof(s));
+    s.ctl = (SOCKET)param;
+    s.pasv = s.data = INVALID_SOCKET;
+    s.cwd[0] = '/';
+    int size = sizeof(s.peer);
+    if (!getpeername(s.ctl, (sockaddr*)&s.peer, &size)) Serve(s);
+    Close(s.pasv);
+    Close(s.data);
+    Close(s.ctl);
+    if (s.buf) VirtualFree(s.buf, 0, MEM_RELEASE);
+    return 0;
+}
+
+static DWORD WINAPI AcceptThread(LPVOID)
+{
+    while (!g_stop) {
+        if (!Wait(g_listen, false, 1000)) continue;
+        SOCKET s = accept(g_listen, NULL, NULL);
+        if (s == INVALID_SOCKET) continue;
+        int i = 0;
+        for (; i < SESSIONS; ++i) {
+            if (g_thread[i] && WaitForSingleObject(g_thread[i], 0) == WAIT_OBJECT_0) {
+                CloseHandle(g_thread[i]);
+                g_thread[i] = NULL;
+            }
+            if (!g_thread[i]) break;
+        }
+        if (i < SESSIONS && Prepare(s))
+        {
+            static const DWORD core[SESSIONS] = { 2, 4, 3, 5 };
+            g_thread[i] = CreateThread(NULL, 0x8000, SessionThread, (LPVOID)s, CREATE_SUSPENDED, NULL);
+            if (g_thread[i]) { XSetThreadProcessor(g_thread[i], core[i]); ResumeThread(g_thread[i]); }
+        }
+        if (i == SESSIONS || !g_thread[i]) {
+            SendAll(s, "421 Busy\r\n", 10);
+            closesocket(s);
+        }
+    }
+    return 0;
+}
+
+static void Drives(bool mount)
+{
+    for (int i = 0; i < DRIVES; ++i) {
+        char name[24];
+        Fmt(name, sizeof(name), "\\??\\%s", kDrive[i]);
+        KSTR link, device;
+        RtlInitAnsiString(&link, name);
+        RtlInitAnsiString(&device, kDevice[i]);
+        if (mount) {
+            if (ObCreateSymbolicLink(&link, &device) >= 0) g_mounted |= 1 << i;
+        } else if (g_mounted & (1 << i)) {
+            ObDeleteSymbolicLink(&link);
+            g_mounted &= ~(1 << i);
+        }
+    }
+}
+
+const char* FtpStart(char* ip)
+{
+    g_stop = 0;
+    strcpy(ip, "-");
+    XNetStartupParams params;
+    memset(&params, 0, sizeof(params));
+    params.cfgSizeOfStruct = sizeof(params);
+    params.cfgFlags = XNET_STARTUP_BYPASS_SECURITY;
+    WSADATA wsa;
+    if (XNetStartup(&params)) return "NETWORK ERROR";
+    if (WSAStartup(MAKEWORD(2, 2), &wsa)) { XNetCleanup(); return "NETWORK ERROR"; }
+    g_net = true;
+    XNADDR address;
+    DWORD flags;
+    for (int i = 0; ; ++i) {
+        memset(&address, 0, sizeof(address));
+        flags = XNetGetTitleXnAddr(&address);
+        if (flags != XNET_GET_XNADDR_PENDING || i == 30) break;
+        Sleep(100);
+    }
+    const BYTE* b = (const BYTE*)&address.ina.s_addr;
+    if (!address.ina.s_addr) return "NO NETWORK";
+    Fmt(g_ip, sizeof(g_ip), "%u.%u.%u.%u", b[0], b[1], b[2], b[3]);
+    strcpy(ip, g_ip);
+
+    Drives(true);
+    g_listen = MakeSocket();
+    sockaddr_in local;
+    memset(&local, 0, sizeof(local));
+    local.sin_family = AF_INET;
+    local.sin_port = htons(21);
+    if (g_listen == INVALID_SOCKET || bind(g_listen, (sockaddr*)&local, sizeof(local)) || listen(g_listen, SESSIONS))
+        return "PORT 21 IN USE";
+    g_accept = CreateThread(NULL, 0x4000, AcceptThread, NULL, CREATE_SUSPENDED, NULL);
+    if (g_accept) { XSetThreadProcessor(g_accept, 1); ResumeThread(g_accept); }
+    return g_accept ? NULL : "THREAD ERROR";
+}
+
+static void Join(HANDLE& h)
+{
+    if (!h) return;
+    WaitForSingleObject(h, INFINITE);
+    CloseHandle(h);
+    h = NULL;
+}
+
+void FtpStop()
+{
+    g_stop = 1;
+    Join(g_accept);
+    for (int i = 0; i < SESSIONS; ++i) Join(g_thread[i]);
+    Close(g_listen);
+    Drives(false);
+    if (g_net) {
+        WSACleanup();
+        XNetCleanup();
+        g_net = false;
+    }
+}

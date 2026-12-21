@@ -1,0 +1,11 @@
+@echo off
+setlocal
+cd /d "%~dp0"
+if not exist build mkdir build
+set "INCLUDE=%XEDK%\include\xbox"
+set "LIB=%XEDK%\lib\xbox"
+set "BIN=%XEDK%\bin\win32"
+
+"%BIN%\cl.exe" /nologo /c /W3 /O1 /Oi /D NDEBUG /D _XBOX /GF /Gy /GS- /GR- /Fobuild\ guidefix.cpp ftp.cpp dashftp.cpp || exit /b 1
+"%BIN%\link.exe" /nologo /dll /XEX:NO /ENTRY:DllMain /NODEFAULTLIB /OPT:REF /OPT:ICF /ALIGN:128,4096 /IGNORE:4089 /OUT:build\GuideFix.exe /IMPLIB:build\GuideFix.lib build\guidefix.obj build\ftp.obj build\dashftp.obj xboxkrnl.lib xapilib.lib xnet.lib libcmt.lib || exit /b 1
+"%BIN%\imagexex.exe" /nologo /config:xex.xml /out:build\GuideFix.xex build\GuideFix.exe || exit /b 1
