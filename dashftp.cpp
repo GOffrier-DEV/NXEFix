@@ -217,26 +217,6 @@ static void Hide()
     }
 }
 
-static char g_tree[30000]; static int g_treeLen;
-static void Hex(DWORD v) { for (int i = 28; i >= 0; i -= 4) g_tree[g_treeLen++] = "0123456789ABCDEF"[(v >> i) & 15]; g_tree[g_treeLen++] = ' '; }
-static void Walk(void* h, int depth)
-{
-    if (!h || depth > 5 || g_treeLen > 29000) return;
-    BYTE* o = ((ObjFn)0x921D9F40)(h, *(void**)0x92807010);
-    if (!o) return;
-    for (int i = 0; i < depth; i++) g_tree[g_treeLen++] = ' ';
-    Hex((DWORD)h); Hex(*(DWORD*)(o + 44)); Hex(*(DWORD*)(o + 84)); Hex(*(DWORD*)(o + 228));
-    const WCHAR* w = *(const WCHAR**)(o + 4);
-    for (int i = 0; w && i < 40 && w[i] >= 0x20 && w[i] < 0x7F; i++) g_tree[g_treeLen++] = (char)w[i];
-    g_tree[g_treeLen++] = '\n';
-    for (DWORD* n = *(DWORD**)(o + 28); n; n = (DWORD*)n[9]) Walk((void*)*n, depth + 1);
-}
-static void DumpTree()
-{
-    Walk(SceneRoot(), 0);
-    HANDLE f = CreateFileA("Hdd1:\\tree2.txt", GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, 0, NULL);
-    if (f != INVALID_HANDLE_VALUE) { DWORD d; WriteFile(f, g_tree, g_treeLen, &d, NULL); CloseHandle(f); }
-}
 static void Unhide()
 {
     // Only x is shifted back, so a y/z the dash animated meanwhile is kept.
