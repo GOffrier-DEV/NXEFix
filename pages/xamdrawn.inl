@@ -3,8 +3,8 @@
 
 // ---- toasts ----
 // xam 816AA470 makes every toast from its notify.xur: a scene with one control, whose visual "scr_Notification" is all there
-// is to see. 9199 did the same (81900790) with the same names, sizes and frames in it. So: 9199's scene, which asks for the
-// visual under a prefix of our own, the images of its table and its wording. The visual is loaded with the first toast and stays.
+// is to see. 9199 did the same (81900790) with the same names, sizes and frames in it. So: 9199's scene, its visual
+// under a prefix of our own (OfToast: xam also finds the visual's own pictures, the logo, by that), the images of its table and its wording. The visual is loaded with the first toast and stays.
 // Type 47 keeps 17559's text (9199's is the Chinese notice), the types that are new since then keep 17559's image and text.
 #define TOASTS 0x815F82B0                   // xam's table of 59 types: {type, image, text, command}
 #define TOAST_COUNT 59
@@ -54,6 +54,19 @@ static bool ToastVisual()
     LogNotify(0xE9000020, r, 0);
     return r >= 0;
 }
+static HANDLE g_toastScene;
+static volatile DWORD g_toastMaker;         // the thread that is making it
+static bool OfToast(HANDLE object)
+{
+    if (g_toastMaker == GetCurrentThreadId()) return true;
+    for (int depth = 0; g_toastScene && object && depth < 8; depth++) {
+        if (object == g_toastScene) return true;
+        HANDLE parent = NULL;
+        if (((int (*)(HANDLE, HANDLE*))0x817BCC38)(object, &parent) < 0) break;
+        object = parent;
+    }
+    return false;
+}
 // First thing in SceneCreate(). False: go on with xam's file
 static bool ToastScene(const WCHAR* base, const WCHAR* file, void* init, HANDLE* scene, int* result)
 {
@@ -63,8 +76,10 @@ static bool ToastScene(const WCHAR* base, const WCHAR* file, void* init, HANDLE*
         const DWORD* hud = (const DWORD*)0x81AA20E0;        // xam's Guide: +00 what it does, +40 the program, +A8 in sight
         if (!hud[0] && !hud[0x40 / 4] && !hud[0xA8 / 4]) { g_toastFont = true; Font(true); }
         DynamicLocator(0, g_toastModule, L"toast", L"notify.xur", ours, 64);
+        g_toastMaker = GetCurrentThreadId();
         *result = ((int (*)(const WCHAR*, const WCHAR*, void*, DWORD, DWORD, HANDLE*))0x817C47D8)(NULL, ours, init, 0, 0, scene);
-        if (*result >= 0) { ToastLook(true); return true; }
+        g_toastMaker = 0;
+        if (*result >= 0) { g_toastScene = *scene; ToastLook(true); return true; }
     }
     ToastLook(false);
     return false;

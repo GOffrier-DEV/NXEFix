@@ -324,8 +324,10 @@ static bool Below(HANDLE object)
     return false;
 }
 
+static bool OfToast(HANDLE object);         // pages/xamdrawn.inl
 static const WCHAR* PrefixHook(HANDLE object)
 {
+    if (OfToast(object)) return L"nxt_";
     if (g_skin && (Inside() || Below(object))) return kPrefix;
     DWORD message[16];                      // as xam does it
     const WCHAR* prefix;
