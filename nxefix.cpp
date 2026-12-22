@@ -78,6 +78,24 @@ void PatchJump(DWORD* f, const void* to)
     __emit(0x4C00012C);                         // isync
 }
 
+// For code that reads what is in a file. Should it crash on one, only that file is lost: the dash would end, and again at each start, as it finds
+// the same file. Only for bad addresses in code of ours: a crash inside xam or the kernel may leave a lock of theirs taken, so it goes its way
+// as before. And only for what Microsoft's compiler made: codec\obj and cdrip.xex have no .pdata, the kernel finds no way out of them.
+extern "C" const BYTE __ImageBase;
+#define IMAGE 0x60000                       // more than the plugin has; nothing else is behind it
+static int Crashed(const EXCEPTION_RECORD* e)
+{
+    const DWORD at = (DWORD)e->ExceptionAddress;
+    if (e->ExceptionCode != STATUS_ACCESS_VIOLATION || at - (DWORD)&__ImageBase >= IMAGE) return EXCEPTION_CONTINUE_SEARCH;
+    LogNotify(0xE6000008, at, e->ExceptionInformation[1]);
+    return EXCEPTION_EXECUTE_HANDLER;
+}
+int Guarded(Reader read, void* a, void* b)
+{
+    __try { return read(a, b); }
+    __except (Crashed((GetExceptionInformation())->ExceptionRecord)) { return 0; }
+}
+
 BOOL APIENTRY DllMain(HANDLE hModule, DWORD reason, LPVOID reserved)
 {
     DWORD *f = SETDASHCONTEXT;

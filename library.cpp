@@ -154,6 +154,7 @@ static bool Grow(void** list, int* room, int count, int size)
 }
 static const char* Utf8(const Index* x, Text t) { return (const char*)x->blocks[t >> 12] + (t & 0xFFF); }
 static const U16* Wide(const Index* x, Text t)  { return (const U16*)Utf8(x, t); }
+static void CopyText(void* to, const Index* x, Text t) { lstrcpynW((WCHAR*)to, (const WCHAR*)Wide(x, t), 40); }
 static char* Keep(Index* x, DWORD size, int align, Text* t)     // room for a string; NULL: no memory
 {
     DWORD at = (x->used + align - 1) & ~(align - 1);
@@ -233,13 +234,12 @@ static bool KeepPath(Index* x, Song& s, const char* path, const U16* title)
     return true;
 }
 
-static DWORD NameHash(const U16* s)         // equal for names that are the Same
+static DWORD NameHash(const U16* s, DWORD h = 0x811C9DC6)        // equal for names that are the Same
 {
-    DWORD h = 0x811C9DC6;
     for (int i = 0; i < 39 && s[i]; i++) h = (h ^ (s[i] >= 'a' && s[i] <= 'z' ? s[i] - 32 : s[i])) * 0x01000193;
     return h;
 }
-static int FindGroup(Index* x, int kind, const U16* name, const U16* artist)
+static int FindGroup(Index* x, int kind, const U16* name, const U16* artist, bool add = true)     // -1: not there, or no memory
 {
     if (!name[0]) return -1;
     int i, n = x->groupCount[kind];
@@ -248,7 +248,7 @@ static int FindGroup(Index* x, int kind, const U16* name, const U16* artist)
         const Group& g = x->groups[kind][i];
         if (g.hash == hash && Same(Wide(x, g.name), name) && (kind != ALBUM || Same(Wide(x, g.artist), artist))) return i;
     }
-    if (!Grow((void**)&x->groups[kind], &x->groupRoom[kind], n, sizeof(Group))) return -1;
+    if (!add || !Grow((void**)&x->groups[kind], &x->groupRoom[kind], n, sizeof(Group))) return -1;
     Group& g = x->groups[kind][n];
     memset(&g, 0, sizeof(g));
     g.hash = hash;
@@ -297,7 +297,10 @@ static DWORD PathHash(const char* s)
     while (*s) h = (h ^ (BYTE)*s++) * 0x01000193;
     return h;
 }
-static DWORD Stamp(DWORD size, DWORD time) { return size ^ time * 0x01000193; }     // of a file, to see that it changed; (stamp, 0) gives stamp
+static DWORD StampOf(const WIN32_FIND_DATAA& fd)     // to see that a file changed
+{
+    return fd.nFileSizeLow ^ (fd.ftLastWriteTime.dwLowDateTime ^ fd.ftLastWriteTime.dwHighDateTime) * 0x01000193;
+}
 
 struct Scan {
     Index *x, *old;                         // x NULL: only looks whether old still holds
@@ -365,7 +368,7 @@ static void AddFile(Scan& s, const WIN32_FIND_DATAA& fd)
     if (!(MusicType(name) & 0xC)) return;                   // MP3, WMA and ours
     Song n;
     memset(&n, 0, sizeof(n));
-    n.stamp = Stamp(fd.nFileSizeLow, fd.ftLastWriteTime.dwLowDateTime ^ fd.ftLastWriteTime.dwHighDateTime);
+    n.stamp = StampOf(fd);
     const Song* same = FindOld(s, n.stamp, rel);
     if (++s.seen > MOST) return;
     if (!x) { if (!same) s.changed = true; return; }
@@ -379,13 +382,13 @@ static void AddFile(Scan& s, const WIN32_FIND_DATAA& fd)
         n.track = same->track;
         n.format = same->format;
         TitleOf(s.old, *same, title);
-        lstrcpynW((WCHAR*)performer, (const WCHAR*)Wide(s.old, same->performer), 40);
+        CopyText(performer, s.old, same->performer);
         if (same->in[ALBUM] != NOGROUP) {
             const Group& g = s.old->groups[ALBUM][same->in[ALBUM]];
-            lstrcpynW((WCHAR*)album, (const WCHAR*)Wide(s.old, g.name), 40);
-            lstrcpynW((WCHAR*)albumArtist, (const WCHAR*)Wide(s.old, g.artist), 40);
-        } else if (same->in[ARTIST] != NOGROUP) lstrcpynW((WCHAR*)albumArtist, (const WCHAR*)Wide(s.old, s.old->groups[ARTIST][same->in[ARTIST]].name), 40);
-        if (same->in[GENRE] != NOGROUP) lstrcpynW((WCHAR*)genre, (const WCHAR*)Wide(s.old, s.old->groups[GENRE][same->in[GENRE]].name), 40);
+            CopyText(album, s.old, g.name);
+            CopyText(albumArtist, s.old, g.artist);
+        } else if (same->in[ARTIST] != NOGROUP) CopyText(albumArtist, s.old, s.old->groups[ARTIST][same->in[ARTIST]].name);
+        if (same->in[GENRE] != NOGROUP) CopyText(genre, s.old, s.old->groups[GENRE][same->in[GENRE]].name);
     } else {
         const DWORD disc = MusicTags(s.path, s.wide, s.file, s.song);
         n.ms = *(DWORD*)(s.song + 976);
@@ -602,7 +605,7 @@ static bool Save(const Index* x)
             const Song& s = x->songs[i];
             char path[300];
             U16 n = (U16)strlen(PathOf(x, s, path)), title[40];
-            DWORD v[5] = { PathHash(path), s.stamp, 0, s.ms, ((DWORD)s.track << 16) | s.format };
+            DWORD v[5] = { 0, s.stamp, 0, s.ms, ((DWORD)s.track << 16) | s.format };
             int in[KINDS];
             for (k = 0; k < KINDS; k++) in[k] = s.in[k] == NOGROUP ? -1 : s.in[k];
             Put(*f, &n, 2);
@@ -730,7 +733,7 @@ static Index* Load()
                 s.in[k] = (U16)in[k];
             }
             if (!ok) break;
-            s.stamp = Stamp(v[1], v[2]);
+            s.stamp = v[1];
             s.ms = v[3];
             s.track = (U16)(v[4] >> 16);
             s.format = (U16)v[4];
@@ -889,11 +892,26 @@ static DWORD GroupId(const Index* x, int kind, int i)
     if (kind == ALBUM) h = (h ^ h >> 15) * 0x01000193 ^ NameHash(Wide(x, g.artist));
     return 0x40000000 | (h & 0x3FFFFFFF);
 }
-static int GroupOf(const Index* x, int kind, DWORD id)      // -1: not there any more
+// Two of many thousand names can have the same id: a second one goes behind it
+static DWORD GroupCheck(const Index* x, int kind, int i)
 {
-    for (int i = 0; i < x->groupCount[kind]; i++) if (GroupId(x, kind, i) == id) return i;
+    const Group& g = x->groups[kind][i];
+    return NameHash(Wide(x, g.artist), NameHash(Wide(x, g.name), 0x9E3779B9)) | 1;
+}
+static int GroupOf(const Index* x, int kind, const DWORD* d)        // d: an item's type, id and check. -1: not there any more
+{
+    for (int i = 0; i < x->groupCount[kind]; i++) if (GroupId(x, kind, i) == d[1] && (!d[2] || GroupCheck(x, kind, i) == d[2])) return i;
     return -1;
 }
+#ifdef DELETE_FILES
+static DWORD SongsOf(const Index* x, int album)     // other when a song comes, goes or changes
+{
+    DWORD sum = 0;
+    char path[300];
+    for (int i = 0; i < x->count; i++) if (x->songs[i].in[ALBUM] == album) sum += PathHash(PathOf(x, x->songs[i], path)) * (x->songs[i].stamp | 1);
+    return sum | 1;
+}
+#endif
 
 static int ItemSize(int kind) { return kind == KINDS ? 984 : 820; }
 static FillFn StockFill(int size) { return (FillFn)STOCK(size == 820 ? 0x1C : size == 664 ? 0x14 : 0x20); }
@@ -918,19 +936,13 @@ static bool ReadStock(void* self, const DWORD* opened, int size, DWORD total, Ea
     return at == total;
 }
 
-static void Link(Index* x, int kind, const BYTE* item)
-{
-    DWORD hash = NameHash((const U16*)(item + 572));
-    for (int i = 0; i < x->groupCount[kind]; i++) {
-        Group& g = x->groups[kind][i];
-        if (g.hash == hash && Same(Wide(x, g.name), (const U16*)(item + 572)) && (kind != ALBUM || Same(Wide(x, g.artist), (const U16*)(item + 656)))) {
-            g.stock = *(const DWORD*)(item + 48);
-            return;
-        }
-    }
-}
 struct LinkContext { Index* x; int kind; };
-static void LinkEach(void* c, DWORD, const BYTE* item) { Link(((LinkContext*)c)->x, ((LinkContext*)c)->kind, item); }
+static void LinkEach(void* p, DWORD, const BYTE* item)
+{
+    LinkContext& c = *(LinkContext*)p;
+    int i = FindGroup(c.x, c.kind, (const U16*)(item + 572), (const U16*)(item + 656), false);
+    if (i >= 0) c.x->groups[c.kind][i].stock = *(const DWORD*)(item + 48);
+}
 
 static void LinkAll(void* self, Index* x, int kind)         // which of our groups the database has too
 {
@@ -993,7 +1005,7 @@ static int Open(void* self, const DWORD* c, DWORD mask, DWORD kind, DWORD sort, 
     if (c) {
         if (id & 0x40000000) {
             only = true;
-            group = GroupOf(x, filter, id);
+            group = GroupOf(x, filter, c + 11);
         } else {
             LinkAll(self, x, filter);
             for (i = 0; i < x->groupCount[filter]; i++) if (x->groups[filter][i].stock == id) { group = i; break; }
@@ -1102,10 +1114,10 @@ static void PutSong(const Index* x, const Song& s, BYTE* item, int size)
         *(DWORD*)(item + 656) = s.ms;
         return;
     }
-    lstrcpynW((WCHAR*)(item + 652), (const WCHAR*)Wide(x, s.performer), 40);
-    if (s.in[ALBUM] != NOGROUP) lstrcpynW((WCHAR*)(item + 732), (const WCHAR*)Wide(x, x->groups[ALBUM][s.in[ALBUM]].name), 40);
-    if (s.in[ARTIST] != NOGROUP) lstrcpynW((WCHAR*)(item + 812), (const WCHAR*)Wide(x, x->groups[ARTIST][s.in[ARTIST]].name), 40);
-    if (s.in[GENRE] != NOGROUP) lstrcpynW((WCHAR*)(item + 892), (const WCHAR*)Wide(x, x->groups[GENRE][s.in[GENRE]].name), 40);
+    CopyText(item + 652, x, s.performer);
+    if (s.in[ALBUM] != NOGROUP) CopyText(item + 732, x, x->groups[ALBUM][s.in[ALBUM]].name);
+    if (s.in[ARTIST] != NOGROUP) CopyText(item + 812, x, x->groups[ARTIST][s.in[ARTIST]].name);
+    if (s.in[GENRE] != NOGROUP) CopyText(item + 892, x, x->groups[GENRE][s.in[GENRE]].name);
     *(DWORD*)(item + 972) = s.track & 1023;
     *(DWORD*)(item + 976) = s.ms;
     *(DWORD*)(item + 980) = s.format;
@@ -1124,10 +1136,14 @@ static void PutGroup(const Index* x, int kind, int i, BYTE* item)
     const Group& g = x->groups[kind][i];
     *(DWORD*)(item + 40) = *(DWORD*)(item + 44) = 3 + kind;
     *(DWORD*)(item + 48) = GroupId(x, kind, i);
-    lstrcpynW((WCHAR*)(item + 572), (const WCHAR*)Wide(x, g.name), 40);
+    *(DWORD*)(item + 52) = GroupCheck(x, kind, i);
+    CopyText(item + 572, x, g.name);
     if (kind == ALBUM) {
-        lstrcpynW((WCHAR*)(item + 656), (const WCHAR*)Wide(x, g.artist), 40);
-        if (g.genre >= 0) lstrcpynW((WCHAR*)(item + 736), (const WCHAR*)Wide(x, x->groups[GENRE][g.genre].name), 40);
+#ifdef DELETE_FILES
+        *(DWORD*)(item + 56) = SongsOf(x, i);
+#endif
+        CopyText(item + 656, x, g.artist);
+        if (g.genre >= 0) CopyText(item + 736, x, x->groups[GENRE][g.genre].name);
     } else *(DWORD*)(item + 656) = AlbumsIn(x, kind, i);
 }
 
@@ -1229,53 +1245,92 @@ static int Stream(void* self, const DWORD* d, int type, int format, void** out)
 }
 
 // ---- deleting ----
-// The dash asks first ("This will permanently delete it from the hard drive"), and takes the songs out of what is playing
-static int DeleteSongs(const Index* x, const WCHAR* song, int album)        // one by its path, or all of an album. E_ARG: none found
+#ifdef DELETE_FILES
+// The dash asks first ("This will permanently delete it from the hard drive"), and takes the songs out of what is playing.
+// What goes is what the user saw when he said yes, or nothing: the item must have the names, and an album the very songs, that the index
+// has now, and each file must be the one that was read. Folders stay, and what isn't in the index: covers, hidden and half-copied files.
+#define CHANGED HRESULT_FROM_WIN32(ERROR_FILE_INVALID)
+static int DeleteSongs(const Index* x, const int* list, int n)
 {
-    int r = E_ARG;
-    for (int i = 0; i < x->count; i++) {
-        const Song& s = x->songs[i];
-        char path[SCAN_SKIP + 300];
-        strcpy(path, SCAN_ROOT);
-        PathOf(x, s, path + SCAN_SKIP);
-        if (song) {
-            WCHAR wide[260];
-            if (!ToWide(path + SCAN_SKIP, wide, 260) || wcscmp(wide, song)) continue;
-        } else if (s.in[ALBUM] != album) continue;
-        if (r == E_ARG) r = 0;
-        for (int tries = 0; !DeleteFileA(path); tries++) {
-            const DWORD e = GetLastError();
-            if (e == ERROR_FILE_NOT_FOUND || e == ERROR_PATH_NOT_FOUND) break;
-            if (e != ERROR_SHARING_VIOLATION || tries == 10) { r = HRESULT_FROM_WIN32(e); break; }
-            Sleep(50);                      // the player is just closing it
+    for (int pass = 0; pass < 2; pass++)            // first looks whether all can go
+        for (int i = 0; i < n; i++) {
+            const Song& s = x->songs[list[i]];
+            char path[SCAN_SKIP + 300];
+            strcpy(path, SCAN_ROOT);
+            PathOf(x, s, path + SCAN_SKIP);
+            for (int tries = 0; ; tries++) {
+                WIN32_FIND_DATAA fd;
+                bool ok = false;
+                HANDLE h = FindFirstFileA(path, &fd);
+                if (h != INVALID_HANDLE_VALUE) {
+                    FindClose(h);
+                    if ((fd.dwFileAttributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_HIDDEN)) || fd.nFileSizeHigh || StampOf(fd) != s.stamp) return CHANGED;
+                    if (pass) ok = DeleteFileA(path) != 0;
+                    else {
+                        h = CreateFileA(path, GENERIC_READ, 0, NULL, OPEN_EXISTING, 0, NULL);
+                        ok = h != INVALID_HANDLE_VALUE;
+                    }
+                }
+                const DWORD e = GetLastError();
+                if (!pass && ok) CloseHandle(h);
+                if (ok || e == ERROR_FILE_NOT_FOUND || e == ERROR_PATH_NOT_FOUND || e == ERROR_NO_MORE_FILES) break;
+                if (e != ERROR_SHARING_VIOLATION || tries == 10) return HRESULT_FROM_WIN32(e);
+                Sleep(50);                          // the player is just closing it
+            }
         }
-        if (song || r < 0) break;
+    return 0;
+}
+static int Find(const Index* x, const DWORD* item, bool group, int* list)   // the songs to delete; 0: the item isn't what the index has
+{
+    const U16 *name = (const U16*)(item + 143), *artist = (const U16*)((const BYTE*)item + (group ? 656 : 652)), *of = (const U16*)(item + 183);
+    int n = 0, i, album = group ? GroupOf(x, ALBUM, item + 11) : -1;
+    if (group) {
+        if (album < 0 || item[13] != GroupCheck(x, ALBUM, album) || item[14] != SongsOf(x, album)) return 0;
+        const Group& g = x->groups[ALBUM][album];
+        if (wcscmp((const WCHAR*)Wide(x, g.name), (const WCHAR*)name) || wcscmp((const WCHAR*)Wide(x, g.artist), (const WCHAR*)artist)) return 0;
     }
-    return r;
+    for (i = 0; i < x->count; i++) {
+        const Song& s = x->songs[i];
+        if (!group) {
+            char path[300];
+            WCHAR wide[260];
+            U16 title[40];
+            if (!ToWide(PathOf(x, s, path), wide, 260) || wcscmp(wide, (const WCHAR*)(item + 11))) continue;
+            // "Now Playing" has the file's own tags, where performer and album can be missing that the index takes from the folder
+            if (wcscmp((const WCHAR*)TitleOf(x, s, title), (const WCHAR*)name) ||
+                (artist[0] && wcscmp((const WCHAR*)Wide(x, s.performer), (const WCHAR*)artist)) ||
+                (of[0] && (s.in[ALBUM] == NOGROUP || wcscmp((const WCHAR*)Wide(x, x->groups[ALBUM][s.in[ALBUM]].name), (const WCHAR*)of)))) return 0;
+        } else if (s.in[ALBUM] != album) continue;
+        list[n++] = i;
+    }
+    return group || n == 1 ? n : 0;
 }
 // In place of sub_81861948 (a song or a playlist's song) and sub_81861960 (an album, artist, genre or playlist)
 static int Delete(const DWORD* item, bool group)
 {
     typedef int (*Stock)(const DWORD*);
+    if (item[0] || (group ? item[11] < 3 || item[11] > 5 || item[12] == NONE || !(item[12] & 0x40000000) : item[11] < 0x10000))
+        return group ? ((Stock)0x81861960)(item) : ((Stock)0x81861948)(item);
     int r = E_ARG;
-    if (item[0] == 0 && (group ? item[11] == 3 && item[12] != NONE && (item[12] & 0x40000000) : item[11] >= 0x10000)) {
-        Index* x = Hold();
-        if (x) {
-            const int album = group ? GroupOf(x, ALBUM, item[12]) : -1;
-            if (!group) r = DeleteSongs(x, (const WCHAR*)(item + 11), 0);
-            else if (album >= 0) r = DeleteSongs(x, NULL, album);
-            Release(x);
-        }
-        if (r != E_ARG) {                   // also after an error: some may be gone
-            if (KeGetCurrentProcessType() == 1 && DashRunning()) LibraryScan();
-            else g_scanTick = GetTickCount() - 30001;       // the next look at the albums
-        }
-        return r;
+    if (group && item[11] != 3) return r;
+    const bool title = KeGetCurrentProcessType() == 1;
+    Index* x = Hold();
+    // on a thread of the system the title can end meanwhile, and an index in its memory with it
+    int* list = x && (title || Kept(x)) ? (int*)malloc((x->count + 1) * 4) : NULL;
+    if (list) {
+        const int n = Find(x, item, group, list);
+        if (n) r = DeleteSongs(x, list, n);
+        free(list);
     }
-    return group ? ((Stock)0x81861960)(item) : ((Stock)0x81861948)(item);
+    Release(x);
+    // also after an error: some may be gone, or the index is old
+    if (title && DashRunning()) LibraryScan();
+    else g_scanTick = GetTickCount() - 30001;       // the next look at the albums
+    return r;
 }
 int LibraryDeleteSong(const DWORD* item)  { return Delete(item, false); }
 int LibraryDeleteGroup(const DWORD* item) { return Delete(item, true); }
+#endif
 
 // sub_8187E868 stores a song in a saved playlist: Hard Drive's own as a record id, those of any other source as they
 // are. Ours take the second way, through an object that says it isn't Hard Drive.

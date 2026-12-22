@@ -121,7 +121,7 @@ static int MessengerCall(DWORD app, DWORD message, void* data, void* more)      
 {
     return MsgOurs(app, message) ? MessengerAnswer(message, (DWORD*)data) : XAM_CALL(app, message, data, more);
 }
-// 503 for app 247: put  "if (MsgOurs(app, message)) return MessengerStart(message, overlapped, data);"  first in StartRequest.
+// 503 for app 247, from StartRequest in guide.cpp.
 // 9199 runs it on a task and completes it with the answer (91727B68 -> 501). Here it is complete on return.
 static int MessengerStart(DWORD message, DWORD* overlapped, void* data)
 {

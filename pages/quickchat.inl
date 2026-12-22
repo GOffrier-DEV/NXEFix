@@ -1,5 +1,5 @@
 // Quickchat.xex 9199 on xam 17559: what it needs beyond guide.cpp's table. The Messenger service (app F7) is
-// answered by ..\messenger.inl for all pages.
+// answered by pages\messenger.inl for all pages.
 
 // 445 (8193A658): the messenger light of the text pad. Its first half is for r5 = 0 only, the page always passes 1
 static DWORD TextPadLight(DWORD user, DWORD state, BOOL)
@@ -10,10 +10,6 @@ static DWORD TextPadLight(DWORD user, DWORD state, BOOL)
     return set ? ((DWORD (*)(DWORD, DWORD))set)(user, state) : 0;      // XInputdSetTextMessengerIndicator
 }
 
-// 572 has other arguments now (user, on or off, overlapped): 9199's password would be taken for the overlapped.
-// Windows Live IDs can't be stored this way any more.
-static int SaveCredentials(DWORD, const WCHAR*, const WCHAR*, void*) { return (int)0x80004005; }
-
 // 767 (81915328): the keyboard for a message in a conversation. The conversation is gone from 17559's parameters
 static DWORD ShowConversationKeyboard(DWORD user, DWORD flags, DWORD, const WCHAR* text, const WCHAR* title, const WCHAR* description,
     WCHAR* result, DWORD room, void* overlapped)
@@ -23,7 +19,7 @@ static DWORD ShowConversationKeyboard(DWORD user, DWORD flags, DWORD, const WCHA
 }
 
 static const Shim kQuickchat[] = {
-    { 445, (void*)TextPadLight }, { 572, (void*)SaveCredentials }, { 574, (void*)GetPasswordSaved }, { 575, (void*)SetPasswordSaved },
+    { 445, (void*)TextPadLight }, { 572, (void*)SaveLiveId }, { 574, (void*)GetPasswordSaved }, { 575, (void*)SetPasswordSaved },
     { 767, (void*)ShowConversationKeyboard },
 };
 

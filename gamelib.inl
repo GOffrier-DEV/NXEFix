@@ -58,6 +58,7 @@ static void MakeItem(BYTE* item, DWORD device, const GameIndex* x, const GameRec
 
 // ---- 1. the list of content ----
 static volatile int g_gamesShown;
+static volatile DWORD g_gamesDevice;        // the hard disk. A package moved to a USB stick is a thing of its own
 static int GamesThatFit(int count)          // the library needs up to 12.5 KB for each while it is open
 {
     DWORD s[26] = { sizeof(s) };
@@ -78,7 +79,7 @@ static void MergeGames(DWORD* list, DWORD device)       // list: items, order, c
     memset(has, 0, x->count + 1);
     for (i = 0; i < (int)list[2]; i++) {
         BYTE* item = items + i * ITEM;
-        if (OurItem(item)) {
+        if (OurItem(item) && *(DWORD*)item == device) {
             GameRec* g = GamesFind(x, ItemId(item));
             if (g) has[g - x->games] = 1;
         } else {
@@ -112,7 +113,9 @@ static void MergeGames(DWORD* list, DWORD device)       // list: items, order, c
 static int DeviceHook(DWORD* manager, DWORD* device, DWORD c, DWORD d, DWORD e, DWORD f)    // 92201DA0: reads the content of one device
 {
     int r = ((int (*)(DWORD*, DWORD*, DWORD, DWORD, DWORD, DWORD))0x92201DA0)(manager, device, c, d, e, f);
-    if ((device[65] & 0x1F) == 1 && GamesReady(3000)) MergeGames(manager + 6, device[64]);
+    if ((device[65] & 0x1F) != 1) return r;
+    g_gamesDevice = device[64];
+    if (GamesReady(3000)) MergeGames(manager + 6, device[64]);
     return r;
 }
 void GamesChanged()                         // the manager reads all content again; open scenes get to know as for any change
@@ -475,7 +478,7 @@ static int VisibleHook(DWORD library, DWORD title, int front)           // 92275
 static int DeleteHook(const BYTE* item, void* overlapped)   // XamContentDeleteInternal. The game's folder is never touched
 {
     if (!OurItem(item)) return ((int (*)(const BYTE*, void*))0x927415A4)(item, overlapped);
-    GamesHide(ItemId(item));                // comes back with the next start of the dash, as before
+    if (*(const DWORD*)item == g_gamesDevice) GamesHide(ItemId(item));      // comes back with the next start of the dash, as before
     if (!(NOTE(item) & ONLY)) return ((int (*)(const BYTE*, void*))0x927415A4)(item, overlapped);
     ((void (*)(int, const BYTE*))0x922009D8)(1, item);      // xam's word for "deleted"
     return 0;

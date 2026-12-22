@@ -1,4 +1,4 @@
-// The 9199 dash's calls into xam that 17559 no longer has or that changed. Included by dashftp.cpp; DASH_CALLS go into kPatches.
+// The 9199 dash's calls into xam that 17559 no longer has or that changed. Included by dashftp.cpp; DASH_CALLS go into kCalls.
 // The kernel lets a missing call through as "do nothing": it returns with r3 as it was, the first argument. xam 9199 addresses in brackets.
 #include <string.h>
 #include "../music.h"                    // XamPut

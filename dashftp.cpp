@@ -213,7 +213,6 @@ static void Unhide()
 static BYTE* bLegend;
 static BYTE* iconBrush;
 static const float kCx[4] = { 0.0f, 250.0f, 370.0f, 520.0f };
-static void Hex(WCHAR*& p, DWORD value);
 static void* bigFont;
 
 static void Cat(WCHAR*& p, const wchar_t* text) { while (*text) *p++ = *text++; *p = 0; }
@@ -248,10 +247,9 @@ static void FileName(WCHAR*& p, const char* s)          // UTF-8, or Latin-1 whe
 static void Frame(void* title, void* body, const char* ip, const char* error, float a, DWORD t, DWORD rate, float ms)
 {
     void* dc = DashDC;
-    BYTE* module = (BYTE*)DashModule;
-    if (!dc || !module)
+    if (!dc)
         return;
-    DashRunFrame(module, (double)ms);
+    DashRunFrame(DashModule, (double)ms);
     int* external = (int*)((BYTE*)dc + 240);
     const int wasExternal = *external;
     *external = 0;
@@ -259,9 +257,7 @@ static void Frame(void* title, void* body, const char* ip, const char* error, fl
     {
         BYTE ctx[32], ctx2[32];
         DashRenderSetup(ctx, ctx2, dc, -1, 1);
-        void* root = *(void**)(module + 76);
-        if (!root) root = *(void**)(module + 8);
-        DashRenderScene(root, ctx);
+        DashRenderScene(SceneRoot(), ctx);
         BYTE* solid = 0;
         XuiSolidBrush(0xFF000000, &solid);
         MoveTo(dc, 0.0f, 0.0f);
@@ -394,6 +390,21 @@ static void Frame(void* title, void* body, const char* ip, const char* error, fl
     *external = wasExternal;
 }
 
+static void Hex(WCHAR*& p, DWORD value)
+{
+    for (int shift = 28; shift >= 0; shift -= 4) *p++ = "0123456789ABCDEF"[(value >> shift) & 15];
+}
+static const WCHAR* IconUrl(WCHAR* url)     // [32]
+{
+    wcscpy(url, L"memory://");
+    WCHAR* p = url + 9;
+    Hex(p, (DWORD)kFtpIcon);
+    *p++ = L',';
+    Hex(p, sizeof(kFtpIcon));
+    *p = 0;
+    return url;
+}
+
 static bool BHeld()
 {
     for (DWORD i = 0; i < 4; ++i) {
@@ -416,15 +427,8 @@ static void FtpScreen()
     XuiFont(L"ConvectionUI", 22.0f, 0, 0, &body);
     XuiFont(L"ConvectionUI", 64.0f, 0, 0, &bigFont);
     bLegend = Load(L"controlpack.xzp", L"Legend_B.png");
-    {
-        WCHAR url[32] = L"memory://";
-        WCHAR* q = url + 9;
-        Hex(q, (DWORD)kFtpIcon);
-        *q++ = L',';
-        Hex(q, sizeof(kFtpIcon));
-        *q = 0;
-        if (XuiTextureBrush(url, &iconBrush) < 0) iconBrush = 0;
-    }
+    WCHAR url[32];
+    if (XuiTextureBrush(IconUrl(url), &iconBrush) < 0) iconBrush = 0;
     Sleep(100);     // let the dash's last frame reach the display
     const DWORD start = GetTickCount();
     DWORD prev = start, sample = start, lastBytes = FtpBytes(), rate = 0;
@@ -476,24 +480,14 @@ static int ScenePathHook(const wchar_t* path, const wchar_t* fallback, WCHAR* fi
     return DashScenePath(ftpTile ? L"EsSettings" : path, fallback, file, fileChars, package, packageChars, flags);
 }
 
-static void Hex(WCHAR*& p, DWORD value)
-{
-    for (int shift = 28; shift >= 0; shift -= 4) *p++ = "0123456789ABCDEF"[(value >> shift) & 15];
-}
-
 // Called while the Settings slot scene initialises: background at self+8, icon at self+12.
 static int SlotImagesHook(BYTE* self, const wchar_t* background, const wchar_t* icon)
 {
     if (!ftpTile) return DashSlotImages(self, background, icon);
     ftpTile = false;
     int result = DashSlotImages(self, background, NULL);
-    WCHAR url[32] = L"memory://";
-    WCHAR* p = url + 9;
-    Hex(p, (DWORD)kFtpIcon);
-    *p++ = L',';
-    Hex(p, sizeof(kFtpIcon));
-    *p = 0;
-    *(DWORD*)(self + 12) = DashTexture(url, 0);
+    WCHAR url[32];
+    *(DWORD*)(self + 12) = DashTexture(IconUrl(url), 0);
     return result;
 }
 
@@ -561,7 +555,8 @@ static int LaunchHook(BYTE* item, const char* file)
     if (MmIsAddressValid(item + 264) && !memcmp(item + 264, "PRISM", 5) && PackageLaunch((const char*)item + 264)) return 0;
     return ((int (*)(BYTE*, const char*, int, int))0x921F6808)(item, file, 0, 0);
 }
-// The dash builds its Games list through the content enumerators: make sure our packages exist before any of them starts.
+// The dash builds its Games list through the content enumerators: the index of our games is read before any of them starts,
+// or without one the packages are made (PackagesStart).
 typedef int (*Enum8)(DWORD, DWORD, DWORD, DWORD, DWORD, DWORD, DWORD, DWORD);
 #define ENUM_HOOK(name, target) \
     static int name(DWORD a, DWORD b, DWORD c, DWORD d, DWORD e, DWORD f, DWORD g, DWORD h) \
@@ -696,12 +691,19 @@ static void Poke(DWORD at, DWORD value)
 
 static bool DashIsStock()
 {
-    for (int i = 0; i < PATCHES; ++i)
-        if (!MmIsAddressValid((void*)kPatches[i].at) || *(DWORD*)kPatches[i].at != kPatches[i].original) return false;
-    for (int i = 0; i < WORDS; ++i)
-        if (!MmIsAddressValid((void*)kWords[i].at) || *(DWORD*)kWords[i].at != kWords[i].original) return false;
-    return MmIsAddressValid(CHANNEL) && MmIsAddressValid(CHANNEL + CHANNEL_SIZE - 1) && !memcmp(CHANNEL, "<?xml", 5) &&
-        !memcmp(CHANNEL + CHANNEL_SIZE - 15, "</channeldef>\r\n", 15);
+    // the channel is the image's last part and AddTile changes it: with it as it was this is a 9199 dash, whole and not ours yet
+    if (!MmIsAddressValid(CHANNEL) || !MmIsAddressValid(CHANNEL + CHANNEL_SIZE - 1) || memcmp(CHANNEL, "<?xml", 5) ||
+        memcmp(CHANNEL + CHANNEL_SIZE - 15, "</channeldef>\r\n", 15)) return false;
+    static DWORD told;
+    DWORD at = 0;
+    for (int i = 0; i < PATCHES + WORDS && !at; ++i) {
+        const DWORD* p = i < PATCHES ? &kPatches[i].at : &kWords[i - PATCHES].at;       // at, original
+        if (!MmIsAddressValid((void*)p[0]) || *(DWORD*)p[0] != p[1]) at = p[0];
+    }
+    // patched by something else: nothing of ours goes in, and the log says why
+    if (at && at != told) LogNotify(0xE6000007, at, MmIsAddressValid((void*)at) ? *(DWORD*)at : 0);
+    told = at;
+    return !at;
 }
 
 static int UnknownCalls()                   // the image is complete here: DashIsStock looked at its last part, the channel

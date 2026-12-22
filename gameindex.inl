@@ -23,6 +23,7 @@ static CRITICAL_SECTION g_iconFile;         // games.icn and g_iconEnd
 static DWORD g_iconEnd;
 static HANDLE g_iconWanted;                 // event
 static volatile LONG g_gamesRun;            // GamesStart was here for this dash
+static volatile bool g_anyHidden;           // the next dash shows them again, and they need their packages again
 
 static void IndexLock()   { while (InterlockedCompareExchange(&g_indexLock, 1, 0)) Sleep(1); }
 static void IndexUnlock() { InterlockedExchange(&g_indexLock, 0); }
@@ -68,7 +69,7 @@ void GamesHide(DWORD id)
 {
     IndexLock();                            // a scan may be putting a new index in its place
     GameRec* g = GamesFind(g_index, id);
-    if (g) g->hidden = 1;
+    if (g) { g->hidden = 1; g_anyHidden = true; }
     IndexUnlock();
 }
 static bool Hidden(DWORD id)                // deleted in this run of the dash
@@ -383,7 +384,7 @@ const WCHAR* GameIcon(DWORD id)                         // the dash's thread
 // Games that come by FTP while the dash runs: once nothing has arrived for some seconds the folders are looked through again. Known games
 // aren't opened for that. Also when a game that was to be started has gone
 static volatile LONG g_scans;                           // a scan is on its way
-static volatile bool g_rescan;
+static volatile bool g_rescan, g_scanning;
 static struct { DWORD sum, since; bool wait; } g_ftp;
 static bool RunThread(LPTHREAD_START_ROUTINE run, int core);
 static DWORD WINAPI RescanThread(LPVOID);
@@ -397,6 +398,8 @@ static void WatchGames()                                // every 2 s; memory onl
     }
     if (sum != g_ftp.sum) { if (sum) g_ftp.wait = true; g_ftp.sum = sum; g_ftp.since = now; }     // 0: downloads took the places of the uploads
     if (g_ftp.wait && now - g_ftp.since > 5000) { g_ftp.wait = false; g_rescan = true; }
+    // the packages once for many uploads, and after home. If the title ends before that, the next dash does it
+    if (g_packsOld && g_home && !g_scanning && !g_rescan && !g_ftp.wait && now - g_ftp.since > 15000) PackagesAgain();
     if (!g_rescan || !g_loaded || InterlockedCompareExchange(&g_scans, 1, 0)) return;       // when that one is done; TendGames makes way
     g_rescan = false;
     if (!RunThread(RescanThread, 5)) g_scans = 0;
@@ -527,6 +530,7 @@ static void Checkpoint(GameScan& s, bool end)
 {
     GameIndex* x = BuildGames(s, !end || s.broken);
     if (!x) return;
+    g_packsOld = true;
     SaveGames(x);
     LogNotify(0xE1000003, x->count, end);
     PublishGames(x);
@@ -627,6 +631,7 @@ static bool ScanGames()                     // true: something changed
     char full[300];
     bool changed = false;
     DWORD start = GetTickCount(), n = 4096;
+    g_scanning = true;
     memset(&s, 0, sizeof(s));
     s.old = GamesGrab();
     while (n < GAMES_MOST * 3u) n *= 2;     // old and new ids
@@ -656,7 +661,7 @@ static bool ScanGames()                     // true: something changed
     free(s.made);
     free(s.text);
     GamesPut(s.old);
-    if (changed) PackagesAgain();
+    g_scanning = false;
     return changed;
 }
 // What a look at the folders can't show: a default.xex that was replaced or is gone. Little by little, from anywhere in the list, as a game
@@ -674,7 +679,7 @@ static void TendGames()
         if (f != INVALID_HANDLE_VALUE) { CutIcons(f); CloseHandle(f); }
         LeaveCriticalSection(&g_iconFile);
     }
-    for (int k = 0, from = GetTickCount() & 0x7FFFFFFF; x && icon && k < x->count && !g_rescan; k++) {
+    for (int k = 0, from = GetTickCount() & 0x7FFFFFFF; x && icon && k < x->count && !g_rescan && !g_ftp.wait; k++) {      // after an upload all of this comes again
         GameRec* g = &x->games[(from % x->count + k) % x->count];
         if (k >= 500 && g->icon) continue;  // opening a path is a search through the whole folder
         GamePath(path, x, g);
@@ -783,7 +788,9 @@ void GamesReset()                           // the last dash's memory and thread
 {
     g_index = NULL;
     g_indexLock = 0;
-    g_loaded = g_home = g_rescan = false;
+    g_loaded = g_home = g_rescan = g_scanning = false;
     g_iconWanted = NULL;
+    if (g_anyHidden) g_packsOld = true;
+    g_anyHidden = false;
     g_gamesRun = 0;
 }

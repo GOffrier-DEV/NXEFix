@@ -579,9 +579,11 @@ static void ClosedHook()
 // xam 816CE6C4: a program didn't open, and whoever asked for it doesn't want it any more (r11 = 1): there is no error box then. With the
 // panel up it closes that next (816CD6E8). Without one (friends and others open it themselves) nothing else follows
 static void Cancelled() { if (!*(volatile DWORD*)0x81AA2188) NothingOpen(); }
-static __declspec(naked) void CancelledHook()               // in place of cmplwi cr6, r11, 1
-{
+static __declspec(naked) void CancelledHook()               // in place of cmplwi cr6, r11, 1. The way here (XamJump) has used up r11:
+{                                                           // it is made again from what it came from, bit 0 of 81AA2124
     __asm {
+        lwz r11, 0x44(r31)
+        clrlwi r11, r11, 31
         cmplwi cr6, r11, 1
         bnelr cr6
         mflr r12

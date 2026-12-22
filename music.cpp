@@ -123,8 +123,12 @@ static __declspec(naked) void* CurrentThread()
 }
 // Locked; true: Raise the thread, after unlocking when it is this one. Lowered it may not run again for long, and MusicPace couldn't get the lock
 static bool Decide() { return g_player && PaceDecide(g_pace, Ms()); }
-static void PaceSong(int bytesPerSecond)    // a song starts on this thread; 0: ended
+static const void* g_paced;                 // the song it counts for
+static void PaceSong(const void* song, int bytesPerSecond)      // it starts on this thread; 0: ended
 {
+    // xam lets go of the song before only when the next one is there already, if one that failed came between them
+    if (!bytesPerSecond && song != g_paced) return;
+    g_paced = bytesPerSecond ? song : NULL;
     void *now = bytesPerSecond ? CurrentThread() : NULL, *old;
     if (now) ObReferenceObject(now);
     PaceLock();
@@ -162,7 +166,6 @@ struct Song {
     Mc* mc;                                 // FLAC, Opus
     DWORD rate, channels, div;              // of the source, channels 1 or 2; every div samples become one
     ULONGLONG busy, frames;                 // time spent decoding (50 MHz ticks), frames made
-    bool paced;                             // PaceSong was told of it
 };
 static Song& Of(void* codec) { return *(Song*)((BYTE*)codec + PCM_SIZE); }
 
@@ -172,8 +175,7 @@ static void Close(Song& s)
         LogNotify(0xE7000006, g_pace.lowest, g_pace.raised);        // least music that was waiting, times it got urgent
         LogNotify(0xE7000005, (DWORD)(s.busy / 50000), (DWORD)(s.frames * 1000 / (s.rate / s.div)));     // ms of work, ms of music
     }
-    if (s.paced) PaceSong(0);               // also when nothing was played of it: the thread's priority is raised from the start
-    s.paced = false;
+    PaceSong(&s, 0);                        // also when nothing was played of it: the thread's priority is raised from the start
     s.frames = s.busy = 0;
     mc_close(s.mc);
     s.mc = NULL;
@@ -214,8 +216,7 @@ static int SetSource(void* codec, void* stream)
     format[0x3C / 4] = s.rate / s.div;
     format[0x48 / 4] = 16;
     LogNotify(0xE7000002, s.rate, s.mc ? 0 : (s.w.channels << 16) | s.w.bits);
-    PaceSong(s.rate / s.div * s.channels * 2);
-    s.paced = true;
+    PaceSong(&s, s.rate / s.div * s.channels * 2);
     return ((int (*)(void*, void*))0x819D1AD8)(codec, format);
 }
 
@@ -380,6 +381,7 @@ static int TypeHook(const WCHAR* name, int what)
     return !type && what == 1 && IsOurs(name) ? 4 : type;
 }
 
+static int SafeTags(void* io, void* t) { return ReadTags((McIo*)io, *(Tags*)t); }
 static void PutTags(BYTE* song, Tags& t, const WCHAR* path)
 {
     if (!t.title[0]) {                      // the file's name
@@ -407,7 +409,7 @@ static int TagHook(void* reader, const char* device, const WCHAR* path, BYTE* so
     if (((int (*)(void*, const char*, const WCHAR*, int, void**))0x8187F310)(reader, device, path, 4, &stream) >= 0 && stream) {
         McIo io;
         OpenIo(stream, io);
-        ReadTags(&io, t);
+        Guarded(SafeTags, &io, &t);
         Release(stream);
     }
     PutTags(song, t, path);
@@ -424,7 +426,7 @@ static const XamHook kHooks[] = {
     { 0x8187A810, 0x48004CE9, (void*)TagHook },
     { 0x8187FB58, 0x4BFFF9A1, (void*)TagHook },
     { 0x818704E4, 0x4800E385, (void*)LibrarySavePlaylistSong },
-#ifdef DELETE_FILES                        // waits for the owner of this console to say yes: Delete in the dash then deletes the files
+#ifdef DELETE_FILES
     { 0x81700758, 0x481611F1, (void*)LibraryDeleteSong },
     { 0x817007C8, 0x48161199, (void*)LibraryDeleteGroup },
 #endif
@@ -492,7 +494,7 @@ DWORD MusicTags(const char* file, const WCHAR* path, TagFile& f, BYTE* song)
     if (f.h != INVALID_HANDLE_VALUE) {
         DWORD size = GetFileSize(f.h, NULL);
         if (size <= 0x7FFFFFFF) io.size = size;
-        ReadTags(&io, t);
+        Guarded(SafeTags, &io, &t);
         CloseHandle(f.h);
     } else t.disc = NOFILE;
     PutTags(song, t, path);

@@ -9,7 +9,7 @@ int DashMessenger(DWORD user, DWORD conversation)           // 766: on the Messe
 int DashMessengerSignIn(DWORD user, DWORD on) { return SetMessengerSignIn(user, on); }                  // 549
 int DashPasswordSaved(DWORD user, DWORD* on) { return GetPasswordSaved(user, on); }                     // 574
 int DashSavePassword(DWORD user, DWORD on) { return SetPasswordSaved(user, on); }                       // 575
-int DashSaveLiveId(DWORD, const WCHAR*, const WCHAR*, void*) { return (int)0x80004005; }                // 572, see quickchat.inl
+int DashSaveLiveId(DWORD user, const WCHAR* mail, const WCHAR* password, void* o) { return SaveLiveId(user, mail, password, o); }        // 572
 int DashServiceCall(DWORD app, DWORD message, void* data, void* more) { return MessengerCall(app, message, data, more); }       // 500
 int DashServiceStart(DWORD app, DWORD message, DWORD* overlapped, void* data, DWORD size)               // 503
 {

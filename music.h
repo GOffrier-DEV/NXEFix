@@ -1,6 +1,8 @@
 // music.cpp: xam's player and our file types; library.cpp: HDD:\Music in the Hard Drive entry
 #pragma once
 #include <xtl.h>
+// Delete in the dash deletes files of HDD:\Music. Off until the owner of this console says yes
+//#define DELETE_FILES
 int MusicType(const WCHAR* name);                           // by extension: 4 MP3 and ours, 8 WMA, others
 int MusicInfo(const WCHAR* path, BYTE* song);               // fills xam's song record; path relative to HDD:\Music
 struct TagFile { HANDLE h; DWORD pos, at, have, chunk; BYTE buf[16384]; };

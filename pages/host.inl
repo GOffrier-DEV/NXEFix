@@ -65,6 +65,7 @@ static int FindPackage(const char* name, char* path, DWORD room, BOOL* found)
     if (!_stricmp(name, "avatarminicreator.xex"))
         return ((DWORD (*)(const char*))0x816EA4A0)("Guide.AvatarMiniCreator.xex") ? 0 : (int)0x80070002;
     if (!_stricmp(name, "AvatarEditor.xex")) { if (path && room) path[0] = 0; return 0; }       // LaunchImage does it
+    if (!strcmp(name, "voicemail.xex")) name = "Guide.Voicemail.xex";       // gamerprofile: it takes the pictures
     return ((int (*)(const char*, char*, DWORD, BOOL*))0x816E8D40)(name, path, room, found);
 }
 static int SetLaunchData(const DWORD* data, DWORD size)
