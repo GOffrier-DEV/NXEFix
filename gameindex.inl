@@ -162,18 +162,20 @@ static void HeapSort(void** v, int n, int (__cdecl* order)(const void*, const vo
         v[at] = t;
     }
 }
-// The pictures written after the index was saved; and nothing may point behind the file's end. More than half of it left over from games
-// that are gone: starts again
+static void CutIcons(HANDLE f)              // nothing behind g_iconEnd is of any use
+{
+    if (GetFileSize(f, NULL) > g_iconEnd && SetFilePointer(f, g_iconEnd, NULL, FILE_BEGIN) != INVALID_SET_FILE_POINTER) SetEndOfFile(f);
+}
+// The pictures written after the index was saved; and nothing may point behind the file's end
 static void CheckIcons(GameIndex* x)
 {
     HANDLE f = OpenIcons(false);
-    DWORD size = f == INVALID_HANDLE_VALUE ? 0 : GetFileSize(f, NULL), used = 0;
+    DWORD size = f == INVALID_HANDLE_VALUE ? 0 : GetFileSize(f, NULL);
     int i;
     bool all = size == INVALID_FILE_SIZE || size < g_iconEnd;
     for (i = 0; i < x->count; i++) {
         GameRec& g = x->games[i];
         if (g.icon > 1 && (all || g.icon + g.iconLength > g_iconEnd)) g.icon = 0;
-        if (g.icon > 1) used += sizeof(IconHead) + ((g.iconLength + 15) & ~15);
     }
     if (all) g_iconEnd = 0;
     GameRec** ids = !all && g_iconEnd < size ? (GameRec**)malloc((x->count + 1) * sizeof(GameRec*)) : NULL;
@@ -189,15 +191,10 @@ static void CheckIcons(GameIndex* x)
                 else ids[low]->icon = 1;
             }
             g_iconEnd += sizeof(h) + ((h.length + 15) & ~15);
-            used += sizeof(h) + ((h.length + 15) & ~15);
         }
         free(ids);
     }
     if (f != INVALID_HANDLE_VALUE) CloseHandle(f);
-    if (g_iconEnd > 0x1000000 && used < g_iconEnd / 2) {
-        for (i = 0; i < x->count; i++) if (x->games[i].icon > 1) x->games[i].icon = 0;
-        g_iconEnd = 0;
-    }
 }
 static void GamePath(char* path, const GameIndex* x, const GameRec* g)
 {
@@ -235,13 +232,67 @@ static bool AddIcon(GameIndex* x, GameRec* g, BYTE* icon)       // out of the xe
 static bool ReadIcon(GameRec* g, BYTE* to)
 {
     IconHead h;
+    EnterCriticalSection(&g_iconFile);                  // PackIcons may be moving it
     DWORD at = g->icon;
     HANDLE f = OpenIcons(false);
     bool ok = f != INVALID_HANDLE_VALUE && ReadIconHead(f, at - sizeof(h), GetFileSize(f, NULL), h) && h.id == g->id && h.length == g->iconLength &&
         ReadAt(f, at, to, h.length) && Sum(0, to, h.length) == h.sum;
     if (f != INVALID_HANDLE_VALUE) CloseHandle(f);
-    if (!ok && g->icon == at) g->icon = 0;              // made again
+    if (!ok) g->icon = 0;                               // made again
+    LeaveCriticalSection(&g_iconFile);
     return ok;
+}
+static int __cdecl ByPlace(const void* a, const void* b)
+{
+    DWORD x = (*(GameRec* const*)a)->icon, y = (*(GameRec* const*)b)->icon;
+    return x < y ? -1 : x > y;
+}
+static void MoveIcon(HANDLE f, GameRec* g, DWORD& to, BYTE* room)       // to its new place further in front
+{
+    IconHead h;
+    DWORD from = g->icon - sizeof(h), whole;
+    if (g->icon < 2 || from < to) return;               // none any more
+    if (!ReadIconHead(f, from, g_iconEnd, h) || h.id != g->id || h.length != g->iconLength) { g->icon = 0; return; }
+    whole = (h.length + 15) & ~15;
+    if (from != to) {
+        if (!ReadAt(f, from + sizeof(h), room, whole) || Sum(0, room, h.length) != h.sum ||
+            SetFilePointer(f, to + sizeof(h), NULL, FILE_BEGIN) == INVALID_SET_FILE_POINTER || !PutBytes(f, room, whole) ||
+            SetFilePointer(f, to, NULL, FILE_BEGIN) == INVALID_SET_FILE_POINTER || !PutBytes(f, &h, sizeof(h))) { g->icon = 0; return; }
+        g->icon = to + sizeof(h);
+    }
+    to += sizeof(h) + whole;
+}
+// The pictures of games that are gone leave gaps: the others move up and the file gets shorter. A game may end this at any point. The saved
+// index has the old places then, and a picture that isn't where it says is made again (ReadIcon looks at the id and the sum)
+static bool PackIcons(GameIndex* x, BYTE* room)         // room: THUMB_MAX
+{
+    DWORD used = 0, end = g_iconEnd, to = 0;
+    int i, n = 0;
+    for (i = 0; i < x->count; i++) if (x->games[i].icon > 1) { used += sizeof(IconHead) + ((x->games[i].iconLength + 15) & ~15); n++; }
+    if (end < used + 0x40000 || end - used < used / 8) return false;
+    GameRec** v = (GameRec**)malloc((x->count + 1) * sizeof(GameRec*));
+    HANDLE f = v ? OpenIcons(true) : INVALID_HANDLE_VALUE;
+    if (f != INVALID_HANDLE_VALUE) {
+        for (n = i = 0; i < x->count; i++) if (x->games[i].icon > 1 && x->games[i].icon < end) v[n++] = &x->games[i];
+        HeapSort((void**)v, n, ByPlace);
+        for (i = 0; i < n; i++) {
+            EnterCriticalSection(&g_iconFile);
+            MoveIcon(f, v[i], to, room);
+            LeaveCriticalSection(&g_iconFile);
+            if (!(i & 15)) Sleep(1);
+        }
+        EnterCriticalSection(&g_iconFile);              // and those that were added meanwhile
+        for (n = i = 0; i < x->count; i++) if (x->games[i].icon > end) v[n++] = &x->games[i];
+        HeapSort((void**)v, n, ByPlace);
+        for (i = 0; i < n; i++) MoveIcon(f, v[i], to, room);
+        g_iconEnd = to;
+        CutIcons(f);
+        LeaveCriticalSection(&g_iconFile);
+        CloseHandle(f);
+        LogNotify(0xE1000006, end, to);                 // bytes before, now
+    }
+    free(v);
+    return f != INVALID_HANDLE_VALUE;
 }
 
 // The rows on screen ask for their pictures as they come into view; the latest ones are kept
@@ -511,6 +562,7 @@ static void TendGames()
     BYTE* icon = malloc(THUMB_MAX);
     bool changed = false, icons = false;
     char path[300];
+    if (x && icon && PackIcons(x, icon)) SaveGames(x);
     for (int k = 0, from = GetTickCount() & 0x7FFFFFFF; x && icon && k < x->count; k++) {
         GameRec* g = &x->games[(from % x->count + k) % x->count];
         if (k >= 500 && g->icon) continue;  // opening a path is a search through the whole folder
@@ -558,7 +610,12 @@ static DWORD WINAPI GamesThread(LPVOID)
     g_iconEnd = 0;
     GameIndex* x = LoadFrom("games.idx");
     if (!x) x = LoadFrom("games.new");
-    if (x) { CheckIcons(x); PublishGames(x); }
+    if (x) CheckIcons(x);
+    if (!g_iconEnd) {                                   // no index, or another folder's: these are nobody's pictures
+        HANDLE f = OpenIcons(true);
+        if (f != INVALID_HANDLE_VALUE) { CutIcons(f); CloseHandle(f); }
+    }
+    if (x) PublishGames(x);
     LogNotify(0xE1000004, x ? x->count : 0, GetTickCount() - start);            // games, ms
     g_loaded = true;
     for (int i = 0; i < 600 && !g_home; i++) Sleep(50);                         // the home page first
