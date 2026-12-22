@@ -391,6 +391,11 @@ Mc* mc_open(const McIo* io)
 int mc_rate(const Mc* m) { return m->rate; }
 
 static int clip16(int v) { return v > 32767 ? 32767 : v < -32768 ? -32768 : v; }
+static inline int round16(float v)
+{
+    v *= 32768.0f;
+    return v >= 32767.0f ? 32767 : v > -32768.0f ? (int)(v < 0 ? v - 0.5f : v + 0.5f) : -32768;     /* nan too */
+}
 static int sample(const AVFrame* f, int ch, int i)
 {
     int planar = f->format >= AV_SAMPLE_FMT_U8P, k = planar ? i : i * f->ch_layout.nb_channels + ch;
@@ -398,10 +403,7 @@ static int sample(const AVFrame* f, int ch, int i)
     switch (planar ? f->format - AV_SAMPLE_FMT_U8P + AV_SAMPLE_FMT_U8 : f->format) {
     case AV_SAMPLE_FMT_S16: return ((const int16_t*)p)[k];
     case AV_SAMPLE_FMT_S32: return clip16((int)(((int64_t)((const int32_t*)p)[k] + 0x8000) >> 16));
-    case AV_SAMPLE_FMT_FLT: {
-        float v = ((const float*)p)[k] * 32768.0f;
-        return v >= 32767.0f ? 32767 : v > -32768.0f ? (int)(v < 0 ? v - 0.5f : v + 0.5f) : -32768;    /* nan too */
-    }
+    case AV_SAMPLE_FMT_FLT: return round16(((const float*)p)[k]);
     }
     return 0;
 }
@@ -417,7 +419,15 @@ int mc_read(Mc* m, short* to, int frames)
         }
         n = m->avail < frames - done ? m->avail : frames - done;
         ch = m->f->ch_layout.nb_channels;
-        for (i = 0; i < n; i++) {
+        i = 0;
+        if (ch == 2 && m->f->format == AV_SAMPLE_FMT_FLTP) {        /* Opus */
+            const float *a = (const float*)m->f->extended_data[0] + m->off, *b = (const float*)m->f->extended_data[1] + m->off;
+            for (; i < n; i++, to += 2) { to[0] = (short)round16(a[i]); to[1] = (short)round16(b[i]); }
+        } else if (ch == 2 && m->f->format == AV_SAMPLE_FMT_S16P) { /* 16 bit FLAC */
+            const int16_t *a = (const int16_t*)m->f->extended_data[0] + m->off, *b = (const int16_t*)m->f->extended_data[1] + m->off;
+            for (; i < n; i++, to += 2) { to[0] = a[i]; to[1] = b[i]; }
+        }
+        for (; i < n; i++) {
             int l = sample(m->f, 0, m->off + i), r = ch > 1 ? sample(m->f, 1, m->off + i) : l;
             if (ch > 2) {       /* front pair and centre at -3 dB */
                 int c = sample(m->f, 2, m->off + i) * 181 / 256;

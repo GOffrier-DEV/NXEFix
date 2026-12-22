@@ -4,6 +4,7 @@
 #include "plugin.h"
 #include "tags.h"
 #include "music.h"
+#include "pace.h"
 #include <ppcintrinsics.h>
 #include <string.h>
 
@@ -12,6 +13,10 @@ extern "C" {
     void RtlInitAnsiString(KSTR*, const char*);
     LONG ObCreateSymbolicLink(KSTR*, KSTR*);
     DWORD MmQueryAddressProtect(void*);
+    LONG KeSetBasePriorityThread(void*, LONG);
+    void ObReferenceObject(void*);
+    void ObDereferenceObject(void*);
+    LONG KeDelayExecutionThread(int, int, LARGE_INTEGER*);
     BOOL MmIsAddressValid(void*);
     void MmSetAddressProtect(void*, DWORD, DWORD);
 }
@@ -84,6 +89,52 @@ static int Sample(const Wav& w, const BYTE* p)              // to 16 bits
     return (int)(v.f * 32767.0f);
 }
 
+// ---- the player thread's priority, see pace.h ----
+static Pace g_pace;
+static void* g_player;                      // the thread, referenced: MusicPace may touch it after it has ended
+static volatile LONG g_paceLock;
+static void PaceLock()   { while (InterlockedCompareExchange(&g_paceLock, 1, 0)) Sleep(0); }
+static void PaceUnlock() { InterlockedExchange(&g_paceLock, 0); }
+static DWORD Ms() { return (DWORD)(__mftb() / 50000); }
+#define HIGH 8                              // level with ordinary title threads
+
+static __declspec(naked) void* CurrentThread()
+{
+    __asm {
+        lwz r3, 0x100(r13)
+        blr
+    }
+}
+static void Decide()                        // locked
+{
+    if (g_player && PaceDecide(g_pace, Ms())) KeSetBasePriorityThread(g_player, g_pace.high ? HIGH : 0);
+}
+static void PaceSong(int bytesPerSecond)    // a song starts on this thread; 0: ended
+{
+    void *now = bytesPerSecond ? CurrentThread() : NULL, *old;
+    if (now) ObReferenceObject(now);
+    PaceLock();
+    old = g_player;
+    if (old) KeSetBasePriorityThread(old, 0);
+    g_player = now;
+    g_pace.high = false;
+    if (now) {
+        PaceReset(g_pace, Ms(), bytesPerSecond);
+        g_pace.lowest = g_pace.full;
+        g_pace.raised = 0;
+        Decide();
+    }
+    PaceUnlock();
+    if (old) ObDereferenceObject(old);
+}
+// Every 10 ms from a thread that always gets to run: the player's own can't raise itself while it is kept waiting
+void MusicPace()
+{
+    if (!g_player || InterlockedCompareExchange(&g_paceLock, 1, 0)) return;
+    if (!g_pace.high) Decide();
+    PaceUnlock();
+}
+
 // ---- the codec: xam's PCM codec object (664 bytes) with our state behind it ----
 #define PCM_SIZE 664
 #define PCM_VT   0x8163AC30
@@ -99,7 +150,11 @@ static Song& Of(void* codec) { return *(Song*)((BYTE*)codec + PCM_SIZE); }
 
 static void Close(Song& s)
 {
-    if (s.frames) LogNotify(0xE7000005, (DWORD)(s.busy / 50000), (DWORD)(s.frames * 1000 / (s.rate / s.div)));     // ms of work, ms of music
+    if (s.frames) {
+        LogNotify(0xE7000006, g_pace.lowest, g_pace.raised);        // least music that was waiting, times it got urgent
+        LogNotify(0xE7000005, (DWORD)(s.busy / 50000), (DWORD)(s.frames * 1000 / (s.rate / s.div)));     // ms of work, ms of music
+        PaceSong(0);
+    }
     s.frames = s.busy = 0;
     mc_close(s.mc);
     s.mc = NULL;
@@ -140,6 +195,7 @@ static int SetSource(void* codec, void* stream)
     format[0x3C / 4] = s.rate / s.div;
     format[0x48 / 4] = 16;
     LogNotify(0xE7000002, s.rate, s.mc ? 0 : (s.w.channels << 16) | s.w.bits);
+    PaceSong(s.rate / s.div * s.channels * 2);
     return ((int (*)(void*, void*))0x819D1AD8)(codec, format);
 }
 
@@ -188,8 +244,12 @@ static int Decode(void* codec, DWORD room, DWORD* out)
     if (room > space) room = space;
     short* to = (short*)((void* (*)(void*))VT(sink, 76))(sink);
     const DWORD ch = s.channels, div = s.div;
-    DWORD left = room / (ch * 2), done = 0;
+    const DWORD rate = s.rate / div;
+    DWORD left = room / (ch * 2), done = 0, slice = 0;
     ULONGLONG start = __mftb();
+    PaceLock();
+    PaceEnter(g_pace, Ms());
+    PaceUnlock();
     short buf[1024];                        // whole groups of div frames
     while (left) {
         DWORD want = 1024 / (ch * div);
@@ -207,9 +267,33 @@ static int Decode(void* codec, DWORD room, DWORD* out)
         done += k;
         left -= k;
         if (got < want * div) break;
+
+        // what is waiting decides the priority; when raised, never more than about a millisecond in one go
+        slice += k;
+        bool rest = false;
+        if (slice >= rate / 50) {
+            PaceLock();
+            PaceMade(g_pace, Ms(), (int)((ULONGLONG)slice * 1000000 / rate));
+            Decide();
+            rest = g_pace.high;
+            PaceUnlock();
+            slice = 0;
+        }
+        if (rest && left) {
+            ULONGLONG t = __mftb();
+            LARGE_INTEGER ms;
+            ms.QuadPart = -10000;
+            KeDelayExecutionThread(0, FALSE, &ms);
+            start += __mftb() - t;
+        }
     }
     s.busy += __mftb() - start;
     s.frames += done;
+    PaceLock();
+    if (slice) PaceMade(g_pace, Ms(), (int)((ULONGLONG)slice * 1000000 / rate));
+    g_pace.left = Ms();
+    Decide();
+    PaceUnlock();
     if (!done) return 0;                                    // end of the song
     *out = done * ch * 2;
     return ((int (*)(void*, DWORD))VT(sink, 72))(sink, *out);
@@ -227,6 +311,10 @@ static int Seek(void* codec, DWORD ms, DWORD* actual)
         if (at + w.dataPos > 0x7FFFFFFF || !IoSeek(s.io.h, w.dataPos + (DWORD)at)) return FAIL;
         w.left = w.dataSize - (DWORD)at;
     }
+    PaceLock();                             // what was waiting is dropped
+    PaceReset(g_pace, Ms(), s.rate / s.div * s.channels * 2);
+    Decide();
+    PaceUnlock();
     if (actual) *actual = ms;
     return 0;
 }

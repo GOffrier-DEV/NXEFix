@@ -74,17 +74,29 @@ int swr_convert(SwrContext*s,uint8_t*const*out,int no,const uint8_t*const*in,int
 typedef struct{float re,im;}cf;
 struct AVTXContext{int l,n;float sc;cf*tw,*rot,*tmp;};
 static inline cf mul(cf a,cf b){cf r={a.re*b.re-a.im*b.im,a.re*b.im+a.im*b.re};return r;}
-static void fft(const cf*in,cf*out,int n,int st,int N,const cf*tw){
+/* n is 480, 240, 120 or 60: factors 5 and 3 first, then 4s, the last one 4 or 2 */
+static void fft(const cf*in,cf*out,int n,int st,const cf*tw){
+  if(n==4){
+    cf a=in[0],b=in[st],c=in[2*st],d=in[3*st],p={a.re+c.re,a.im+c.im},q={a.re-c.re,a.im-c.im},s={b.re+d.re,b.im+d.im},t={b.re-d.re,b.im-d.im};
+    out[0].re=p.re+s.re;out[0].im=p.im+s.im;out[2].re=p.re-s.re;out[2].im=p.im-s.im;out[1].re=q.re+t.im;out[1].im=q.im-t.re;out[3].re=q.re-t.im;out[3].im=q.im+t.re;return;}
+  if(n==2){cf a=in[0],b=in[st];out[0].re=a.re+b.re;out[0].im=a.im+b.im;out[1].re=a.re-b.re;out[1].im=a.im-b.im;return;}
   if(n==1){*out=*in;return;}
-  int r=n%5==0?5:n%3==0?3:n%4==0?4:2,m=n/r; for(int i=0;i<r;i++)fft(in+i*st,out+i*m,m,st*r,N,tw);
-  for(int k=0;k<m;k++){ cf a[5]; a[0]=out[k]; for(int i=1;i<r;i++)a[i]=mul(out[k+i*m],tw[i*k*st]);
-    if(r==2){out[k].re=a[0].re+a[1].re;out[k].im=a[0].im+a[1].im;out[k+m].re=a[0].re-a[1].re;out[k+m].im=a[0].im-a[1].im;}
-    else if(r==4){cf p={a[0].re+a[2].re,a[0].im+a[2].im},q={a[0].re-a[2].re,a[0].im-a[2].im},s={a[1].re+a[3].re,a[1].im+a[3].im},t={a[1].re-a[3].re,a[1].im-a[3].im};
-      out[k].re=p.re+s.re;out[k].im=p.im+s.im;out[k+2*m].re=p.re-s.re;out[k+2*m].im=p.im-s.im;out[k+m].re=q.re+t.im;out[k+m].im=q.im-t.re;out[k+3*m].re=q.re-t.im;out[k+3*m].im=q.im+t.re;}
-    else for(int j=0;j<r;j++){cf z=a[0];for(int i=1;i<r;i++){cf y=mul(a[i],tw[(i*j%r)*(N/r)]);z.re+=y.re;z.im+=y.im;}out[k+j*m]=z;} } }
+  int r=n%5==0?5:n%3==0?3:4,m=n/r; for(int i=0;i<r;i++)fft(in+i*st,out+i*m,m,st*r,tw);
+  const cf*w1=tw,*w2=tw,*w3=tw,*w4=tw; cf*o0=out,*o1=out+m,*o2=o1+m,*o3=o2+m,*o4=o3+m;
+  if(r==4)for(int k=0;k<m;k++,w1+=st,w2+=2*st,w3+=3*st){ cf a=o0[k],b=mul(o1[k],*w1),c=mul(o2[k],*w2),d=mul(o3[k],*w3);
+      cf p={a.re+c.re,a.im+c.im},q={a.re-c.re,a.im-c.im},s={b.re+d.re,b.im+d.im},t={b.re-d.re,b.im-d.im};
+      o0[k].re=p.re+s.re;o0[k].im=p.im+s.im;o2[k].re=p.re-s.re;o2[k].im=p.im-s.im;o1[k].re=q.re+t.im;o1[k].im=q.im-t.re;o3[k].re=q.re-t.im;o3[k].im=q.im+t.re;}
+  else if(r==3)for(int k=0;k<m;k++,w1+=st,w2+=2*st){ cf a=o0[k],b=mul(o1[k],*w1),c=mul(o2[k],*w2); const float h=0.866025403784f;
+      cf s={b.re+c.re,b.im+c.im},d={(b.im-c.im)*h,(c.re-b.re)*h},t={a.re-0.5f*s.re,a.im-0.5f*s.im};
+      o0[k].re=a.re+s.re;o0[k].im=a.im+s.im;o1[k].re=t.re+d.re;o1[k].im=t.im+d.im;o2[k].re=t.re-d.re;o2[k].im=t.im-d.im;}
+  else for(int k=0;k<m;k++,w1+=st,w2+=2*st,w3+=3*st,w4+=4*st){ cf a=o0[k],b=mul(o1[k],*w1),c=mul(o2[k],*w2),d=mul(o3[k],*w3),e=mul(o4[k],*w4);
+      const float c1=0.309016994375f,c2=-0.809016994375f,s1=0.951056516295f,s2=0.587785252292f;
+      cf p={b.re+e.re,b.im+e.im},q={c.re+d.re,c.im+d.im},u={b.re-e.re,b.im-e.im},v={c.re-d.re,c.im-d.im};
+      cf x={a.re+c1*p.re+c2*q.re,a.im+c1*p.im+c2*q.im},y={a.re+c2*p.re+c1*q.re,a.im+c2*p.im+c1*q.im},g={s1*u.im+s2*v.im,-(s1*u.re+s2*v.re)},h={s2*u.im-s1*v.im,-(s2*u.re-s1*v.re)};
+      o0[k].re=a.re+p.re+q.re;o0[k].im=a.im+p.im+q.im;o1[k].re=x.re+g.re;o1[k].im=x.im+g.im;o4[k].re=x.re-g.re;o4[k].im=x.im-g.im;o2[k].re=y.re+h.re;o2[k].im=y.im+h.im;o3[k].re=y.re-h.re;o3[k].im=y.im-h.im;} }
 static void imdct(AVTXContext*s,void*out,void*in,ptrdiff_t st){ const float*x=in;float*y=out;int l=s->l,n=s->n;cf*t=s->tmp,*u=t+n;st/=4;
   for(int k=0;k<n;k++){cf a={x[2*k*st],x[(l-1-2*k)*st]};t[k]=mul(a,s->rot[k]);}
-  fft(t,u,n,1,n,s->tw);
+  fft(t,u,n,1,s->tw);
   for(int k=0;k<n;k++){cf a=mul(u[k],s->rot[k]);y[l-1-2*k]=a.re*s->sc;y[2*k]=-a.im*s->sc;} }
 void av_tx_uninit(AVTXContext**s){if(*s){free((*s)->tw);free(*s);*s=0;}}
 int av_tx_init(AVTXContext**c,av_tx_fn*fn,enum AVTXType t,int inv,int len,const void*sc,uint64_t fl){AVTXContext*s=calloc(1,sizeof*s);int n=len/2;if(!s)return AVERROR(ENOMEM);*c=s;

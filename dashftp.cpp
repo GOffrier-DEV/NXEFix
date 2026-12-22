@@ -741,6 +741,7 @@ static DWORD WINAPI Watch(LPVOID)
             for (int i = 0; i < WORDS; ++i) Poke(kWords[i].at, kWords[i].value);
         }
         if (g_logon) { g_logon = false; StartLogon(); }
+        MusicPace();
         KeDelayExecutionThread(0, FALSE, &delay);
     }
 }
@@ -753,6 +754,6 @@ void DashStartPatcher()
     // loaded, and the tile came after the channel had been read.
     if ((LONG)ExCreateThread(&thread, 0x4000, &id, NULL, Watch, NULL, 2 | CREATE_SUSPENDED) < 0) return;     // 2: system thread
     XSetThreadProcessor(thread, 4);
-    SetThreadPriority(thread, THREAD_PRIORITY_HIGHEST);
+    SetThreadPriority(thread, THREAD_PRIORITY_TIME_CRITICAL);     // a few instructions every 10 ms, also under a busy game
     ResumeThread(thread);
 }
