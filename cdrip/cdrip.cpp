@@ -189,7 +189,7 @@ static bool OpenLookup(CdRip* r, uint32_t services)
     Lock lock(r);
     return !r->quit && !r->cancel && disc360_cd_lookup_open(&r->audio, services, &r->lookup) == S_OK;
 }
-static CdRipLookup AskFor(CdRip* r, LONG wanted)
+static CdRipLookup AskFor(CdRip* r, LONG wanted, bool more = false)      // more: about the edition it has
 {
     if (wanted == NOBODY) return CDRIP_NO_MATCH;
     // The identifier of a disc that starts with data isn't known to lib360disc
@@ -200,7 +200,7 @@ static CdRipLookup AskFor(CdRip* r, LONG wanted)
     for (bool told = false;;) {
         WaitForSingleObject(r->wake, 50);
         Lock lock(r);
-        if (r->again && !told && r->wanted >= 0) {
+        if (r->again && !told && !more && r->wanted >= 0) {
             wanted = r->wanted;                     // the answer this lookup is waiting for
             r->again = false;
         }
@@ -249,30 +249,86 @@ static void LookUp(CdRip* r)
     r->state.status = r->cancel ? CDRIP_CANCELLED : r->again ? CDRIP_LOOKING_UP : CDRIP_READY;
 }
 
+static void Complete(CdRip* r, DWORD time, bool starting)       // MusicBrainz is often busy: what it had no time for, people or all
+{
+    const DWORD began = GetTickCount();
+    while (r->album && r->album->incomplete && r->album->release_id[0] && GetTickCount() - began < time) {
+        if (WaitForSingleObject(r->stop, 2000) != WAIT_TIMEOUT || r->quit || r->cancel || r->again || (r->start && !starting)) return;
+        LONG index;
+        const uint8_t* cover;
+        uint32_t bytes, png;
+        {
+            Lock lock(r);
+            index = Find(r, r->album->release_id);
+            cover = r->album->cover;                // it stays with the new one
+            bytes = r->album->cover_bytes;
+            png = r->album->cover_is_png;
+            r->album->cover = NULL;
+        }
+        if (index >= 0) AskFor(r, index, true);
+        CloseLookup(r);
+        Lock lock(r);
+        r->album->cover = cover;
+        r->album->cover_bytes = bytes;
+        r->album->cover_is_png = png;
+        if (index < 0) return;
+    }
+}
+
 // ---- covers ----
+static bool ShownCover(CdRip* r)                    // the one the popup has of this edition
+{
+    disc360_musicbrainz_metadata* album = r->album;
+    Lock lock(r);
+    for (DWORD i = 0; i < r->state.editions; i++) {
+        if (strcmp(r->editions[i].release_id, album->release_id)) continue;
+        const bool large = r->big.index == (LONG)i && r->big.data;
+        const uint8_t* from = large ? r->big.data : r->covers[i].data;
+        const DWORD size = large ? r->big.size : r->covers[i].size;
+        auto* data = from ? (uint8_t*)malloc(size) : NULL;
+        if (!data) return false;
+        memcpy(data, from, size);
+        album->cover = data;
+        album->cover_bytes = size;
+        album->cover_is_png = data[0] == 0x89;
+        return true;
+    }
+    return false;
+}
 static void BestCover(CdRip* r)                     // for the files, while the user still looks at the names
 {
     disc360_musicbrainz_metadata* album = r->album;         // only this thread changes it
     if (!album || !album->release_id[0] || album->cover || album->cover_is_png == 2) return;
     static const uint32_t kPixels[] = { 1200, 500, 250 };   // the originals can have many megabytes, and every track gets it
-    for (int i = 0; i < 3; i++) {
-        uint8_t* data;
-        uint32_t bytes;
-        const HRESULT hr = disc360_cd_fetch_cover(album->release_id, kPixels[i], r->stop, &data, &bytes);
-        if (hr == E_ABORT) return;
-        if (hr != S_OK) continue;
-        album->cover = data;                        // malloc'd as well
-        album->cover_bytes = bytes;
-        album->cover_is_png = data[0] == 0x89;
-        return;
-    }
-    album->cover_is_png = 2;                        // there is none: don't ask again
+    const DWORD began = GetTickCount();
+    do {
+        int missing = 0;
+        for (int i = 0; i < 3; i++) {
+            uint8_t* data;
+            uint32_t bytes;
+            const HRESULT hr = disc360_cd_fetch_cover(album->release_id, kPixels[i], r->stop, &data, &bytes);
+            if (hr == E_ABORT) return;
+            if (hr == S_OK) {
+                album->cover = data;                // malloc'd as well
+                album->cover_bytes = bytes;
+                album->cover_is_png = data[0] == 0x89;
+                return;
+            }
+            if (hr == S_FALSE) missing++;
+            else if (ShownCover(r)) return;         // the server is slow or gone: better that one than none
+        }
+        if (missing == 3) {
+            album->cover_is_png = 2;                // there is none: don't ask again
+            return;
+        }
+    } while (GetTickCount() - began < 30000 && WaitForSingleObject(r->stop, 1000) == WAIT_TIMEOUT);
 }
 static DWORD WINAPI Covers(void* context)
 {
     auto* f = (CdRip::Fetcher*)context;
     CdRip* r = f->r;
     const bool large = f == &r->fetch[LARGE];
+    int tries = 0;
     for (;;) {
         char id[37];
         LONG index;
@@ -293,9 +349,11 @@ static DWORD WINAPI Covers(void* context)
         uint8_t* data;
         uint32_t size;
         const HRESULT hr = disc360_cd_fetch_cover(id, large ? 500 : 250, f->stop, &data, &size);
+        if (hr == E_FAIL && ++tries < 3 && WaitForSingleObject(f->stop, 1000) == WAIT_TIMEOUT) continue;
+        tries = 0;
         Lock lock(r);
         f->busy = false;
-        if (hr == E_ABORT) continue;                // given up for another one: it stays unknown
+        if (hr == E_ABORT || (hr == E_FAIL && f->wanted != index)) continue;     // given up for another one: it stays unknown
         if (large) {
             disc360_cd_free_cover(r->big.data);
             r->big.data = data;
@@ -492,6 +550,7 @@ static DWORD WINAPI Work(void* context)
         if (again) LookUp(r);
         if (again || start || !covered) {           // Start doesn't wait for it, the first track does
             covered = true;
+            Complete(r, start ? 20000 : 10000, start);
             BestCover(r);
         }
         if (start) {
