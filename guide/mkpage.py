@@ -1,7 +1,8 @@
-# 9199 system pages for xam 17559.   py -X utf8 -I mkpage.py NAME.. | skin | guide | all [lang]
+# 9199 system pages for xam 17559.   py -X utf8 -I mkpage.py NAME.. | skin | guide | toast | all [lang]
 #  NAME   hud\pg\NAME.bin/.hdr -> ag2\2\out\NAME.xex: same address, no xex imports, sections "imports" {count, entry, base, records} first, then the page's own
 #  skin   the visuals, images, sounds and Live texts that all pages and the Guide use -> ag2\2\out\skin.xex (section "skin")
 #  guide  m\hud9199.exe + m\hud.xzp without the skin and without the shared images -> ag2\2\out\guide.xex
+#  toast  9199's pop-ups and message box icons, the one file that stays in memory -> ag2\2\out\toast.xex (section "toast")
 #  lang   also one build per language, with only its texts -> ag2\2\out\<locale>\
 # Shared pictures of 9199 (sharedres://, xam://) go into the page's own archive under their plain names. LiveAll/LiveProfile/LiveAddressStrings
 # keep sharedres:// and are in skin.xex: guide.cpp's LoadTexts sends them there. Party and XMsgr aren't built: 17559 has its own.
@@ -11,10 +12,10 @@ from xur import *
 import fix8,cmp8
 H=os.path.dirname(os.path.abspath(__file__))
 SDK=r'C:\Program Files (x86)\Microsoft Xbox 360 SDK\bin\win32\imagexex.exe'
-PAGES='Friends Voicemail Quickchat Marketplace Feedback signin gamerprofile createprofile deviceselector vk minimediaplayer'.split()
+PAGES='Friends Voicemail Quickchat Marketplace Feedback signin gamerprofile createprofile deviceselector vk minimediaplayer AvatarMiniCreator'.split()
 LANGS='ja-jp zh-tw de-de es-es fr-fr it-it ko-kr pt-br zh-chs ru-ru pl-pl'.split()
 BUILDS=LANGS+['en-us']           # en-us: no translations at all
-SKINBASE=0x91B00000; SCHEME=''; HAS={}      # HAS: files of the page itself, small letters -> bytes
+SKINBASE=0x91B00000; TOASTBASE=0x91A80000; SCHEME=''; HAS={}      # HAS: files of the page itself, small letters -> bytes
 rd=lambda f:open(f,'rb').read()
 def mod(p,n):
     s=importlib.util.spec_from_file_location(n,p); m=importlib.util.module_from_spec(s); s.loader.exec_module(m); return m
@@ -106,8 +107,13 @@ def xzp(out):
         if b not in seen: seen[b]=n; D.append(b); n+=len(b)
         e=f.encode('latin1'); dirs+=struct.pack('>IIB',len(b),seen[b],len(e))+e
     r=b'XUIZ'+struct.pack('>IIIIH',3,22+len(dirs)+n,0,len(dirs),len(out))+dirs+b''.join(D); assert un(r,0)[1]==out; return r
+def parts(name,what): return [x for _,m in patches(name) for x in getattr(m,what,[])]
 def archive(b,off,name,need,r=None):
-    r=r or un(b,off)[1]; C5,C8=cmp8.T('x9199',name),cmp8.T('x17559',name); out={}; keys=0; dead={}
+    r=r or un(b,off)[1]; keep=parts(name,'SCENES')      # SCENES in patch.py: the only ones that are ever opened, the others and their texts stay out
+    if keep:
+        gone=[f for f in r if f.endswith('.xur') and f not in keep]; assert all(k in r for k in keep); x={f[:-4].lower() for f in gone}; n=len(r)
+        r={f:v for f,v in r.items() if f not in gone and not(f.lower().endswith('.xus') and f.split('\\')[-1][:-4].lower() in x)}; say('scenes that are never opened, left out:',len(gone),'files',n-len(r))
+    C5,C8=cmp8.T('x9199',name),cmp8.T('x17559',name); out={}; keys=0; dead={}
     cv=convert({f:x for f,x in r.items() if x[:4]==b'XUIB'},name); base={f[:-4].lower():f for f in cv}; num={f:(number(v[1]),number(v[2])) for f,v in cv.items()}
     for f,x in r.items():
         if f in cv:
@@ -123,7 +129,7 @@ def archive(b,off,name,need,r=None):
                 out[f],n=table_for(x,*num[base[q]],C5,C8,f); keys+=n
                 if not n: del out[f]
             else: dead.setdefault(f.split('\\')[-1],[]).append(f)        # 9199 has no such scene any more: nothing can load it
-        else: assert x[:4] in(b'\x89PNG',b'RIFF',b'RIFX') or f.lower().endswith('.xma'),(f,x[:4]); out[f]=x
+        else: assert x[:4] in(b'\x89PNG',b'RIFF',b'RIFX') or f.lower().endswith(('.xma','.bin')),(f,x[:4]); out[f]=x
     if dead: say('texts of scenes that 9199 no longer has, left out:',*dead)
     say('archive %x: %d files, %d scenes the same as 9199 (pool %d bytes), %d translation keys'%(off,len(r),len(cv),sum(v[3] for v in cv.values()),keys)); return out
 
@@ -281,7 +287,8 @@ def imports(I): return struct.pack('>III',len(I.imports),I.entry,I.base)+b''.joi
 def only(out,lang):                # one language: its texts, and English for what it doesn't have
     return {f:b for f,b in out.items() if '\\' not in f or f.split('\\')[0].lower()==lang}
 def build(name,need,langs):
-    print('##',name); REPORT.clear(); I=Image(name); HAS.clear(); [HAS.update({f.lower():x for f,x in un(bytes(I.b),a-I.base)[1].items()}) for _,a,_ in I.res]; common(I); own(I,need); urls(I,need); A=[(n,archive(bytes(I.b),a-I.base,name,need)) for n,a,z in I.res]
+    print('##',name); REPORT.clear(); I=Image(name); HAS.clear(); [HAS.update({f.lower():x for f,x in un(bytes(I.b),a-I.base)[1].items()}) for _,a,_ in I.res]; common(I); drop=parts(name,'NOSECTIONS'); own(I,need); urls(I,need); A=[(n,archive(bytes(I.b),a-I.base,name,need)) for n,a,z in I.res if n not in drop]
+    if drop: say('sections left out:',*drop)
     if need: A[-1][1].update({f:x for f,x in need.items() if f not in A[-1][1]}); say('shared pictures in its archive:',sum(map(len,need.values())),'bytes',*sorted(need))
     exe,end=pe(I); imp=imports(I); z,l,ex=link(exe,I.base,[('imports',imp)]+[(n,xzp(o)) for n,o in A],Z+'\\out\\'+name+'.xex',end); assert bool(ex)==bool(I.exports)
     was=len(I.b); r={'image':was,'now':z,'file':os.path.getsize(Z+'\\out\\'+name+'.xex')}; per={}
@@ -325,7 +332,7 @@ def wanted(vis):                   # visual -> who asks first
             if s in vis: add(s,n+' code')
         for _,a,_ in I.res:
             for f,x in un(bytes(I.b),a-I.base)[1].items():
-                if x[:4]==b'XUIB':
+                if x[:4]==b'XUIB' and f in (parts(n,'SCENES') or [f]):
                     for p,o in walk(tree5(x,n)):
                         for v in asks(o): add(v,n+' '+f+p)
     for v in XAMDRAWN: add(v,'drawn by xam')
@@ -339,6 +346,9 @@ def wanted(vis):                   # visual -> who asks first
     for o in load8(old['skin.xur'],cmp8.T('x17559','hud'))[0].kids:       # what the Guide's skin has now stays
         if ident(o) not in why: say('only in the Guide\'s present skin:',ident(o)); add(ident(o),'guide skin')
     return why,miss,old
+def hollow(base):                  # a module with nothing but a return-true
+    I=type('X',(),{})(); I.b=bytearray(0x3000); I.base=base; struct.pack_into('>II',I.b,0x1000,0x38600001,0x4E800020); I.end=0x2004; I.exports=[]; I.text=lambda:range(base+0x1000,base+0x1008,4); I.W=lambda a:U('>I',I.b,a-base)[0]
+    I.sec=[('.rdata',0x400,0x100,0x40000040),('.pdata',0x600,8,0x40000040),('.text',0x1000,8,0x60000020),('.data',0x2000,4,0xC0000040)]; return pe(I)
 def skin(known,langs):
     print('## skin'); REPORT.clear(); HAS.clear(); b5=rd('w/sk9/skin.xur'); a=tree5(b5,'hud'); vis={ident(o):o for o in a.kids}; why,miss,old=wanted(vis); drop=set(vis)-set(why)
     say('visuals in 9199:',len(vis),'needed:',len(why),'left out:',len(drop))
@@ -393,15 +403,12 @@ def skin(known,langs):
         else: put(f,x)
     from collections import Counter; c=Counter(); 
     for f,x in out.items(): c[f.rsplit('.',1)[1].lower()+(' in other languages' if '\\' in f else '')]+=len(x)
-    say('contents',dict(c)); e=0x80; h=bytearray(0x400)                # a module with nothing but a return-true
-    I2=type('X',(),{})(); I2.b=bytearray(0x3000); I2.base=SKINBASE; struct.pack_into('>II',I2.b,0x1000,0x38600001,0x4E800020); I2.sec=[('.rdata',0x400,0x100,0x40000040),('.pdata',0x600,0,0x40000040),('.text',0x1000,8,0x60000020),('.data',0x2000,4,0xC0000040)]; I2.end=0x2004; I2.exports=[]; I2.text=lambda:range(SKINBASE+0x1000,SKINBASE+0x1008,4); I2.W=lambda a:U('>I',I2.b,a-SKINBASE)[0]
-    I2.sec=[x for x in I2.sec if x[0]!='.pdata' ]; I2.sec.insert(1,('.pdata',0x600,8,0x40000040)); exe,end=pe(I2); z=link(exe,SKINBASE,[('skin',xzp(out))],Z+'\\out\\skin.xex',end)[0]; one=0
-    if GUIDE: say('guide_with_skin.xex, for guide.cpp as it is now: memory %dK'%(link(GUIDE['exe'],0x91A00000,GUIDE['secs']+[('skin',xzp(out))],Z+'\\out\\guide_with_skin.xex',0x25000)[0]>>10))
+    say('contents',dict(c))
+    exe,end=hollow(SKINBASE); z=link(exe,SKINBASE,[('skin',xzp(out))],Z+'\\out\\skin.xex',end)[0]; one=0
     for g in BUILDS:
         q=xzp(only(out,g)); one=max(one,end+len(q)+0xfff&~0xfff)
         if langs: link(exe,SKINBASE,[('skin',q)],Z+'\\out\\'+g+'\\skin.xex',end)
     say('memory %dK, one language at most %dK; file %dK; %d files'%(z>>10,one>>10,os.path.getsize(Z+'\\out\\skin.xex')>>10,len(out))); open(Z+'\\visuals.txt','w',encoding='utf-8').write('\n'.join('%s\t%s'%x for x in sorted(why.items()))+'\n\nleft out:\n'+'\n'.join(sorted(drop))); return {'report':list(REPORT),'now':z}
-GUIDE={}
 def guide(langs):                  # m\ as mkmod.py and pack4.py left it; only where the shared files are changes
     print('## guide'); REPORT.clear(); HAS.clear(); need={}; I=Image('hud'); HAS.update({f.lower():x for f,x in un(bytes(I.b),0x25000)[1].items()}); mine=archive(bytes(I.b),0x25000,'hud',need); was=un(rd('m/hud.xzp'),0)[1]; orig=un(bytes(I.b),0x25000)[1]; C=cmp8.T('x17559','hud')
     extra={f for f in was if f not in orig}; say('pictures of 9199\'s shared files, as in m\\hud.xzp:',*sorted(extra)); mine.update({f:was[f] for f in extra}); assert all(was.get(f)==x for f,x in need.items())
@@ -414,17 +421,20 @@ def guide(langs):                  # m\ as mkmod.py and pack4.py left it; only w
     for f in mine:
         if f not in was: say('made here, not in m\\hud.xzp',f)
     exe=bytearray(rd('m/hud9199.exe'))
-    td=H+'\\ag2\\8\\xamdrawn\\notify\\files'; toast={os.path.relpath(f,td):rd(f) for f in sorted(glob.glob(td+'\\**\\*',recursive=True)) if os.path.isfile(f)}      # 9199's pop-ups, for xamdrawn.cpp
-    say('toast:',len(toast),'files'); imp=rd('m/imports.bin'); z=link(bytes(exe),0x91A00000,[('imports',imp),('hud',xzp(mine)),('toast',xzp(toast))],Z+'\\out\\guide.xex',0x25000)[0]; one=0; GUIDE.update(exe=bytes(exe),secs=[('imports',imp),('hud',xzp(mine)),('toast',xzp(toast))])
+    imp=rd('m/imports.bin'); z=link(bytes(exe),0x91A00000,[('imports',imp),('hud',xzp(mine))],Z+'\\out\\guide.xex',0x25000)[0]; one=0
     for g in BUILDS:
-        q=xzp(only(mine,g)); tq=xzp(only(toast,g)); one=max(one,0x26000+len(q)+len(tq)+0xfff&~0xfff)
-        if langs: link(bytes(exe),0x91A00000,[('imports',imp),('hud',q),('toast',tq)],Z+'\\out\\'+g+'\\guide.xex',0x25000)
+        q=xzp(only(mine,g)); one=max(one,0x26000+len(q)+0xfff&~0xfff)
+        if langs: link(bytes(exe),0x91A00000,[('imports',imp),('hud',q)],Z+'\\out\\'+g+'\\guide.xex',0x25000)
     say('memory %dK with its small skin -> %dK without a skin, one language at most %dK'%(0x7e000>>10,z>>10,one>>10)); return sorted(need),{'report':list(REPORT),'now':z}
+def toast():                       # all languages in one: a few hundred bytes each
+    print('## toast'); REPORT.clear(); td=H+'\\ag2\\8\\xamdrawn\\notify\\files'; t={os.path.relpath(f,td):rd(f) for f in sorted(glob.glob(td+'\\**\\*',recursive=True)) if os.path.isfile(f)}
+    exe,end=hollow(TOASTBASE); z=link(exe,TOASTBASE,[('toast',xzp(t))],Z+'\\out\\toast.xex',end)[0]; say('memory %dK, %d files'%(z>>10,len(t))); return {'report':list(REPORT),'now':z}
 if __name__=='__main__':
     a=sys.argv[1:]; langs='lang' in a; a=[x for x in a if x!='lang']; R={}; J=Z+'\\need.json'
     known=json.load(open(J)) if os.path.exists(J) else {}
     for n in(PAGES if 'all' in a else a):
         if n in PAGES: need={}; R[n]=build(n,need,langs); known[n]=sorted(need)
     if 'guide' in a or 'all' in a: known['hud'],R['guide']=guide(langs)
+    if 'toast' in a or 'all' in a: R['toast']=toast()
     if 'skin' in a or 'all' in a: assert set(known)>=set(PAGES+['hud']),'run all first'; R['skin']=skin(known,langs)
     json.dump(known,open(J,'w'),indent=1); f=Z+'\\report.json'; r=json.load(open(f)) if os.path.exists(f) else {}; r.update(R); json.dump(r,open(f,'w'),indent=1)

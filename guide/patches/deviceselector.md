@@ -16,7 +16,8 @@
 
 Result: device id through the pointer (916D3438 = 916D4D70), then XMsgCompleteIORequest(overlapped, 1627 or 0, code): 0, 1223 back, 112 full. Same.
 
-17559's page is kept for: Kinect (+20h), data centre mode, and whenever the title could use the cloud (flag 40000h not set, content type allowed by
+17559's page is kept for: Kinect (+20h), data centre mode, flag 10000h (drives that aren't set up yet: 17559 leaves out bad ones and
+checks no size, 916D3CE8 and 916D6130; 9199 does neither), and whenever the title could use the cloud (flag 40000h not set, content type allowed by
 XamNetworkStorageIsSupportedContentType, title not hidden, XamNetworkStorageGetStatus 1, 2 or 4). Choosing the cloud needs its checks (sign in, privilege, sync; 916D5DF0).
 
 ## Structures

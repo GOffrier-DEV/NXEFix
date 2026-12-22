@@ -18,7 +18,8 @@ struct LzxCtx {
     unsigned int   r0, r1, r2;
     int            blockType;       // 0 = need a new block header
     int            blockLeft;
-    bool           headerRead;
+    bool           headerRead, odd; // odd: length of the block
+    unsigned int   e8Size;          // not 0: the frames need LzxE8
     unsigned char  mainLens[LZX_MAX_MAIN];
     unsigned char  lenLens[LZX_MAX_LEN];
     LzxHuff        mainT, lenT, alnT, preT;
@@ -27,3 +28,5 @@ struct LzxCtx {
 bool LzxInit(LzxCtx* c, unsigned char* window, unsigned int winSize);
 // decodes outLen (<= 0x8000) bytes from one chunk; returns where they sit in the window, or 0 on a corrupt stream
 const unsigned char* LzxChunk(LzxCtx* c, const unsigned char* in, unsigned int inLen, unsigned int outLen);
+// undoes the E8 (x86 call) translation of a copy of the frame at image offset pos; 2005 files have it, PowerPC or not
+void LzxE8(unsigned char* p, unsigned int len, unsigned int pos, unsigned int size);

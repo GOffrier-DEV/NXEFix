@@ -5,4 +5,4 @@ Image 496 KB, 72 xam calls, none missing, argument registers equal. Image 901000
 Saving: XamAvatarSetManifest (1508), message 600009h, 1004 bytes in both. Then, only when signed in to LIVE, it sends avatar-body.png to the server
 (operation E13h, same in both schemas): without a server the "updating" scene ends with the request's error; the avatar is saved before that.
 Not checked: that all 12 built-in avatars' parts (avatar_metadata00..11.bin, 1000 bytes) are in 17559's avatar files.
-"More" starts AvatarEditor.xex: kAvatarMiniCreator.
+"More" starts AvatarEditor.xex: kEditor in pages\host.inl. skin.xex has to be built with this page (List_AvatarFullBody).

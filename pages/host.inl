@@ -1,4 +1,4 @@
-// ---- shared by signin, createprofile, deviceselector ----
+// ---- shared by several pages ----
 // 17559 answers XM_GET_CURSEL (2007) and XM_GET_ITEMCONTROL (2009) with 28 bytes, 9199's pages have room for 8 (the message is
 // right behind it on their stack). The first two words are the same: item, sub item / control.
 struct PageMessage { DWORD size, id; BOOL handled; DWORD dataSize; DWORD* data; };
@@ -18,8 +18,9 @@ static int SendMessage28(HANDLE object, PageMessage* m)
     return r;
 }
 // The avatar programs are not packages with these names any more. createprofile and signin of 17559 ask for the size of
-// Guide.AvatarMiniCreator.xex and call XamLaunchAvatarEditor.
-static DWORD g_editorUser;
+// Guide.AvatarMiniCreator.xex and call XamLaunchAvatarEditor. The launch data is the same: 'EPIX', user, 0, page (128 letters,
+// "Marketplace" from the Guide's Avatar Marketplace, else none).
+static struct { DWORD user, flags; WCHAR page[129]; } g_editor;
 static int FindPackage(const char* name, char* path, DWORD room, BOOL* found)
 {
     if (!_stricmp(name, "avatarminicreator.xex"))
@@ -29,11 +30,13 @@ static int FindPackage(const char* name, char* path, DWORD room, BOOL* found)
 }
 static int SetLaunchData(const DWORD* data, DWORD size)
 {
-    if (size == 268 && data[0] == 0x45504958) { g_editorUser = data[1]; return 0; }     // XamLaunchAvatarEditor makes its own
+    if (size == 268 && data[0] == 0x45504958) { memcpy(&g_editor, data + 1, 264); return 0; }     // XamLaunchAvatarEditor makes its own
     return ((int (*)(const void*, DWORD))0x8169F4A8)(data, size);
 }
 static int LaunchImage(const char* path, const char* name)
 {
-    if (!_stricmp(name, "AvatarEditor.xex")) return ((int (*)(DWORD, DWORD, const WCHAR*))0x816E2ED0)(g_editorUser, 0, NULL);
+    if (!_stricmp(name, "AvatarEditor.xex")) return ((int (*)(DWORD, DWORD, const WCHAR*))0x816E2ED0)(g_editor.user, g_editor.flags, g_editor.page[0] ? g_editor.page : NULL);
     return ((int (*)(const char*, const char*))0x816F0108)(path, name);
 }
+#define EDITOR { 422, (void*)SetLaunchData }, { 599, (void*)LaunchImage }, { 1600, (void*)FindPackage }
+static const Shim kEditor[] = { EDITOR };                  // avatarminicreator.xex needs nothing else

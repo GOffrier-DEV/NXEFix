@@ -18,7 +18,7 @@ static LONG LoadProgram(const char* name, DWORD flags, DWORD version, HANDLE* mo
 {
     if (strcmp(name, "vk.xex")) return XexLoadImage(name, flags, version, module);
     HANDLE m = NULL;
-    if (XexLoadImage(FOLDER "vk.xex", 8, 0, &m) >= 0) {
+    if (LoadOwn("vk", &m) >= 0) {
         if (!Connect(m, kKeys, COUNT(kKeys), true) && Main(m, 1)) {
             g_keys = *module = m;
             g_keysOurs = true;

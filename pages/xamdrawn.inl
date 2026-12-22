@@ -1,5 +1,5 @@
 // What xam 17559 draws itself, with 9199's looks: toasts and message boxes. Included by guide.cpp behind Reframe().
-// The files are the section "toast" of guide.xex, which stays in memory.
+// The files are the section "toast" of toast.xex, which stays in memory.
 
 // ---- toasts ----
 // xam 816AA470 makes every toast from its notify.xur: a scene with one control, whose visual "scr_Notification" is all there
@@ -24,6 +24,7 @@ static const WORD kToastTexts[] = { 63, 117, 118, 112, 288, 131, 73, 133, 129, 1
 static WCHAR g_toastPaths[COUNT(kToastImages)][64];
 static DWORD g_toastWas[TOAST_COUNT];
 static bool g_toasts;                       // 9199's now
+static bool g_toastFont;                    // the typeface is 9199's for a toast alone: ToastStep puts it back
 
 static void ToastLook(bool ours)            // on xam's toast thread only
 {
@@ -32,7 +33,7 @@ static void ToastLook(bool ours)            // on xam's toast thread only
         DWORD* entry = (DWORD*)(TOASTS + 16 * i);
         for (int k = 0; k < COUNT(kToastTypes); k++) if (kToastTypes[k].type == entry[0]) {
             WCHAR* path = g_toastPaths[kToastTypes[k].image];
-            if (!path[0]) DynamicLocator(0, g_module, L"toast", kToastImages[kToastTypes[k].image], path, 64);
+            if (!path[0]) DynamicLocator(0, g_toastModule, L"toast", kToastImages[kToastTypes[k].image], path, 64);
             if (!g_toastWas[i]) g_toastWas[i] = entry[1];
             XamPut((DWORD)(entry + 1), ours ? (DWORD)path : g_toastWas[i]);
         }
@@ -47,7 +48,7 @@ static bool ToastVisual()
     RtlLeaveCriticalSection((RTL_CRITICAL_SECTION*)0x81ACA17C);
     if (there >= 0 || failed) return there >= 0;
     WCHAR file[64];
-    DynamicLocator(0, g_module, L"toast", L"toast.xur", file, 64);
+    DynamicLocator(0, g_toastModule, L"toast", L"toast.xur", file, 64);
     int r = ((int (*)(const WCHAR*, const WCHAR*))0x817C62C0)(file, L"nxt_");
     failed = r < 0;
     LogNotify(0xE9000020, r, 0);
@@ -57,9 +58,11 @@ static bool ToastVisual()
 static bool ToastScene(const WCHAR* base, const WCHAR* file, void* init, HANDLE* scene, int* result)
 {
     if (!file || base || !wcsstr(file, L"notify.xur")) return false;
-    if (g_ready && Allowed() && ToastVisual()) {
+    if (g_ready && g_toastModule && Allowed() && ToastVisual()) {
         WCHAR ours[64];
-        DynamicLocator(0, g_module, L"toast", L"notify.xur", ours, 64);
+        const DWORD* hud = (const DWORD*)0x81AA20E0;        // xam's Guide: +00 what it does, +40 the program, +A8 in sight
+        if (!hud[0] && !hud[0x40 / 4] && !hud[0xA8 / 4]) { g_toastFont = true; Font(true); }
+        DynamicLocator(0, g_toastModule, L"toast", L"notify.xur", ours, 64);
         *result = ((int (*)(const WCHAR*, const WCHAR*, void*, DWORD, DWORD, HANDLE*))0x817C47D8)(NULL, ours, init, 0, 0, scene);
         if (*result >= 0) { ToastLook(true); return true; }
     }
@@ -70,12 +73,18 @@ static bool ToastScene(const WCHAR* base, const WCHAR* file, void* init, HANDLE*
 static const WCHAR* ToastText(DWORD number)
 {
     static void* table;
+    static DWORD language;                  // of the table
     static bool failed;
     for (int i = 0; g_toasts && !failed && i < COUNT(kToastTexts); i++) {
         if (kToastTexts[i] != number) continue;
+        if (table && language != Language()) {
+            ((void (*)(void*))0x817BE048)(table);
+            table = NULL;
+        }
         if (!table) {
+            language = Language();
             WCHAR file[64];
-            DynamicLocator(0, g_module, L"toast", L"Toast.xus", file, 64);
+            DynamicLocator(0, g_toastModule, L"toast", L"Toast.xus", file, 64);
             failed = ((int (*)(const WCHAR*, void**))0x817C18E0)(file, &table) < 0 || !table;
         }
         const WCHAR* text = failed ? NULL : ((const WCHAR* (*)(void*, DWORD))0x817BE098)(table, i);
@@ -88,7 +97,7 @@ static const WCHAR* ToastText(DWORD number)
 // xam 816923FC: the error, warning and alert icons. Their fourth, "information", is new in 17559.
 static int IconLocator(const WCHAR* name, WCHAR* to, DWORD room)
 {
-    if (g_framed && !wcsstr(name, L"information")) return DynamicLocator(0, g_module, L"toast", name, to, room);
+    if (g_framed && g_toastModule && !wcsstr(name, L"information")) return DynamicLocator(0, g_toastModule, L"toast", name, to, room);
     return ((int (*)(const WCHAR*, WCHAR*, DWORD))0x816C8C30)(name, to, room);
 }
 // The Guide's page 1 writes the button through the caller's pointer (913EDFB4), which may be NULL since 17559.

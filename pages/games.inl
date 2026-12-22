@@ -1,0 +1,114 @@
+// The Guide and the pages while a game is running. Included by guide.cpp behind kPages.
+// The one switch is the line InGames=1 in HDD:\NXEfix\nxefix.ini, read once per power-on (GuideStart). Without it 17559's
+// Guide opens in games and nothing in here does anything. g_memory.inGames is the setting (pages/memory.inl).
+
+// ---- is there room ----
+// The game can't take the system's memory, but what xam does for a game (voice, party, music, downloads) comes from the same pool.
+// Pages of 4 KB: the program, and every picture in its file as a texture (32 aligned, 4 bytes a pixel). Nothing shows all of
+// them at once, so this is more than is ever used: opening the Guide took 91 pages on the console, skin included.
+static const struct { const char* file; WORD program, pictures; } kSizes[] = {
+    { "guide", 96, 141 },
+    { "friends", 153, 255 }, { "quickchat", 70, 98 }, { "voicemail", 59, 27 }, { "feedback", 53, 24 }, { "gamerprofile", 74, 34 },
+    { "signin", 40, 0 }, { "createprofile", 32, 57 }, { "deviceselector", 15, 20 }, { "vk", 32, 16 }, { "minimediaplayer", 33, 11 },
+    { "marketplace", 224, 226 },
+};
+#define SKIN_PROGRAM  56
+#define SKIN_PICTURES 132
+#define ANY_PAGE      450                   // one that isn't in the list: as much as the largest
+#define SPARE         128                   // left over for: the keyboard on top (48), gamer pictures (4 each), glyphs, a pop-up
+#define ONE_PIECE     0x40000               // the largest picture needs 208 KB in one piece
+#define XUI_FREE      0x80000               // heap 4. All scenes of skin and Guide are 120 KB as files, four times that as objects
+#define XAM_FREE      0x20000               // heap 1: lists and messages
+
+static bool Enough(const Page* page)
+{
+    if (DashRunning()) return true;         // as it was
+    DWORD need = ANY_PAGE;
+    for (int i = 0; i < COUNT(kSizes); i++) if (!strcmp(kSizes[i].file, page->file)) need = kSizes[i].program + kSizes[i].pictures;
+    need += SKIN_PICTURES + SPARE;
+    if (!g_skinModule) need += SKIN_PROGRAM;
+    g_memory.page = page - kPages;
+    const MemoryNote& n = Note(0xE9000051, g_memory.page);
+    DWORD why = 0;
+    if (n.pool < need) why |= 1;
+    if (n.xui < XUI_FREE) why |= 2;
+    if (n.xam < XAM_FREE) why |= 4;
+    if (!why) {                             // textures are contiguous
+        void* p = MmAllocatePhysicalMemoryEx(2, ONE_PIECE, PAGE_READWRITE, 0, 0xFFFFFFFF, 0x1000);
+        if (p) MmFreePhysicalMemory(2, p); else why = 8;
+    }
+    LogNotify(0xE9000051, need, n.pool);
+    if (why) { Note(0xE9000052, why << 16 | need); LogNotify(0xE9000052, why, page - kPages); }       // 17559's opens
+    return !why;
+}
+static bool Allowed()                       // for pop-ups too
+{
+    if (DashRunning()) return true;
+    if (!g_memory.inGames) return false;
+    DWORD s[26] = { sizeof(s) };
+    return MmQueryStatistics(s) >= 0 && s[14] >= SPARE;
+}
+
+// ---- to the dash ----
+// Xbox Dashboard, Library, Settings, Family, Account Management: the command goes into the launch data and xam is asked for
+// "the dash" (hud.xex 9199 913EA904 and all pages; 17559's own 816A13FC). With a command DashLaunch leaves that as the one in
+// flash. So the 9199 dash is started by its path; launch data survives that as it does for any title.
+struct KString { USHORT length, room; const char* text; };
+extern "C" {
+    extern char* ExLoadedImageName;         // the running title's file, a \Device path
+    void RtlInitAnsiString(KString*, const char*);
+    LONG ObCreateSymbolicLink(KString*, KString*);
+    LONG ObDeleteSymbolicLink(KString*);
+}
+static char g_dash[80];                     // PrsmD:\dash.xex
+void GuideDashPath()                        // from dashftp.cpp when the 9199 dash has its home page up
+{
+    static char folder[260];
+    const char* name = ExLoadedImageName;
+    g_dash[0] = 0;
+    if (!MmIsAddressValid((void*)name) || strncmp(name, "\\Device\\", 8) || !strncmp(name, "\\Device\\Flash", 13)) return;
+    const char* file = strrchr(name, '\\') + 1;
+    if (file - name >= sizeof(folder) || strlen(file) >= sizeof(g_dash) - 8) return;
+    memcpy(folder, name, file - name - 1);
+    folder[file - name - 1] = 0;
+    KString link, target;
+    RtlInitAnsiString(&target, folder);
+    RtlInitAnsiString(&link, "\\System??\\PrsmD:");        // stays when the title goes, and the Guide's thread looks here
+    ObDeleteSymbolicLink(&link);
+    LONG r = ObCreateSymbolicLink(&link, &target);
+    if (r >= 0) strcat(strcpy(g_dash, "PrsmD:\\"), file);
+    LogNotify(0xE9000053, r, g_memory.inGames);
+}
+static LONG LaunchTitle(const char* path, const char* mount, const char* arguments, DWORD flags)
+{
+    // 2: whatever is in the drive; 1000: the right trigger is held, xam's way to the dash in flash
+    if (!path && !(flags & 0x1002) && g_dash[0] && g_memory.inGames && !DashRunning() && ((int (*)())0x81A721C4)() == 2) {
+        LogNotify(0xE9000054, flags, 0);
+        path = g_dash;
+    }
+    return ((LONG (*)(const char*, const char*, const char*, DWORD))0x816A0D70)(path, mount, arguments, flags);
+}
+
+// 660, Friends: joins a session in another game that is installed (9010BB68, flags 8000). As LaunchContent() for the game folders
+static int LaunchContentEx(BYTE* item, const char* file, DWORD flags)
+{
+    if (!memcmp(item + 264, "PRISM_", 6)) return PackageLaunch((const char*)item + 264, flags) ? 0 : 2;
+    return ((int (*)(BYTE*, const char*, DWORD))0x816F00E8)(item, file, flags);
+}
+
+// ---- the switch ----
+static void ReadSettings()                  // on a thread that can do file I/O
+{
+    char text[1024];
+    DWORD got = 0;
+    HANDLE f = CreateFileA("PrsmM:\\NXEfix\\nxefix.ini", GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, 0, NULL);
+    if (f == INVALID_HANDLE_VALUE) return;
+    ReadFile(f, text, sizeof(text) - 1, &got, NULL);
+    CloseHandle(f);
+    text[got] = 0;
+    for (char* line = text; line; ) {
+        if (!_strnicmp(line, "InGames=", 8)) g_memory.inGames = line[8] == '1';
+        line = strchr(line, '\n');
+        if (line) line++;
+    }
+}

@@ -145,6 +145,7 @@ struct Song {
     Mc* mc;                                 // FLAC, Opus
     DWORD rate, channels, div;              // of the source, channels 1 or 2; every div samples become one
     ULONGLONG busy, frames;                 // time spent decoding (50 MHz ticks), frames made
+    bool paced;                             // PaceSong was told of it
 };
 static Song& Of(void* codec) { return *(Song*)((BYTE*)codec + PCM_SIZE); }
 
@@ -153,8 +154,9 @@ static void Close(Song& s)
     if (s.frames) {
         LogNotify(0xE7000006, g_pace.lowest, g_pace.raised);        // least music that was waiting, times it got urgent
         LogNotify(0xE7000005, (DWORD)(s.busy / 50000), (DWORD)(s.frames * 1000 / (s.rate / s.div)));     // ms of work, ms of music
-        PaceSong(0);
     }
+    if (s.paced) PaceSong(0);               // also when nothing was played of it: the thread's priority is raised from the start
+    s.paced = false;
     s.frames = s.busy = 0;
     mc_close(s.mc);
     s.mc = NULL;
@@ -196,6 +198,7 @@ static int SetSource(void* codec, void* stream)
     format[0x48 / 4] = 16;
     LogNotify(0xE7000002, s.rate, s.mc ? 0 : (s.w.channels << 16) | s.w.bits);
     PaceSong(s.rate / s.div * s.channels * 2);
+    s.paced = true;
     return ((int (*)(void*, void*))0x819D1AD8)(codec, format);
 }
 
@@ -345,7 +348,9 @@ static bool g_ours;                         // the song the player is opening is
 static int OpenHook(BYTE* entry, int type, void** stream, void* format)
 {
     g_ours = IsOurs((const WCHAR*)(entry + 48));
-    return ((int (*)(BYTE*, int, void**, void*))0x81706A38)(entry, type, stream, format);
+    int r = ((int (*)(BYTE*, int, void**, void*))0x81706A38)(entry, type, stream, format);
+    if (r < 0) g_ours = false;              // CodecHook isn't called for it, but may be for a song that doesn't come through here
+    return r;
 }
 
 // sub_8170D3C0: the decoder for a type; cache is {codec, type}

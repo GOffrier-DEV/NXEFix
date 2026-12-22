@@ -1,7 +1,7 @@
 // The 9199 (NXE) Guide and system pages in place of 17559's.
 // HDD:\NXEfix\guide.xex is hud.xex 9199 moved to a free address, with its scenes in 17559's format and without imports
-// (see guide\README.md). It is loaded once and its calls into xam and the kernel are connected here. xam keeps
-// the stock hud.xex and one pointer to its message procedure; ours goes there and picks which Guide answers.
+// (see guide\README.md). It is in memory only while the Guide is open; its calls into xam and the kernel are connected here. xam
+// keeps the stock hud.xex and one pointer to its message procedure; ours goes there and picks which Guide answers.
 // The other pages (friends, sign in, keyboard, ..) are files of the same kind, one each, at the address they had in 9199.
 // xam loads and unloads one program at a time for them; for those in guide_pages.inl whose file is there it gets ours.
 // Without the files, or when anything about one fails, 17559's own opens.
@@ -28,8 +28,10 @@ struct Import { DWORD at; BYTE slot, kernel; WORD ordinal; };       // slot 0: a
 
 typedef int (*Proc)(DWORD message, DWORD* a, DWORD b);
 static Proc g_stock, g_nxe;
-static HANDLE g_module;
+static HANDLE volatile g_module;            // guide.xex, while the Guide is open
+static HANDLE g_toastModule;                // toast.xex: 9199's pop-ups and message box icons, always there
 static volatile bool g_ready;
+#include "pages/files.inl"
 
 // ---- threads that are in 9199 code: the Guide's and the ones that load pages and build tabs ----
 static volatile LONG g_inside[4];
@@ -46,56 +48,74 @@ static bool Inside()
     LONG me = (LONG)GetCurrentThreadId();
     return g_inside[0] == me || g_inside[1] == me || g_inside[2] == me || g_inside[3] == me;
 }
+static void Alone()                         // a broadcast may still be in a module that is about to go (one second at most)
+{
+    LONG me = (LONG)GetCurrentThreadId();
+    for (int n = 0, i = 0; n < 200 && i < 4; n++) {
+        for (i = 0; i < 4 && (!g_inside[i] || g_inside[i] == me); i++);
+        if (i < 4) Sleep(5);
+    }
+}
 
 // ---- calls that changed or are gone ----
 // ---- skin.xex: 9199's visuals, frame, sounds and shared texts, in memory only while something of 9199's is open ----
 static HANDLE g_skinModule;
-static volatile LONG g_skinLock, g_skinWanted;
+static volatile LONG g_skinLock;
+static bool g_skinWanted, g_skinTask;       // these and the next two are for the holder of the lock
+static DWORD g_skinClosed, g_skinLanguage;
 static HANDLE SkinModule() { return g_skinModule; }
-static void Task(void (*function)(void*))
+static bool Task(void (*function)(void*))
 {
     DWORD attributes[2] = { 0x04000000, 0 };
     HANDLE task = NULL;
     LONG r = ((LONG (*)(void (*)(void*), void*, const DWORD*, HANDLE*))0x816BA440)(function, NULL, attributes, &task);
     if (r < 0) LogNotify(0xE9000000, r, 0);
     else if (task) ((void (*)(HANDLE))0x816B7B80)(task);
+    return r >= 0;
 }
 static void SkinLock() { while (InterlockedCompareExchange(&g_skinLock, 1, 0)) Sleep(5); }
-static void Memory(DWORD when)              // free pages of 4 KB: the title's, the system's
+#include "pages/memory.inl"
+static void SkinUnlock() { InterlockedExchange(&g_skinLock, 0); }
+static void SkinDrop()
 {
-    DWORD s[26] = { sizeof(s) };
-    if (MmQueryStatistics(s) >= 0) LogNotify(when, s[3], s[14]);
+    LONG r = XexUnloadImage(g_skinModule);
+    LogNotify(0xE9000018, r, 0);
+    g_skinModule = NULL;
 }
-static void SkinGone(void*)                 // a while after closing: the closing sound is from it
+static void SkinGone(void*)                 // three seconds after the last closing: the closing sound is from it
 {
-    Sleep(3000);
-    SkinLock();
-    if (!g_skinWanted && g_skinModule) {
-        LONG r = XexUnloadImage(g_skinModule);
-        LogNotify(0xE9000018, r, 0);
-        g_skinModule = NULL;
+    for (;;) {
+        SkinLock();
+        if (g_skinWanted || GetTickCount() - g_skinClosed >= 3000) break;
+        SkinUnlock();
+        Sleep(250);
     }
-    g_skinLock = 0;
+    if (!g_skinWanted && g_skinModule) SkinDrop();
+    g_skinTask = false;
+    SkinUnlock();
     Memory(0xE9000017);
 }
 static bool SkinFile(bool wanted)
 {
-    if (!wanted) {
-        if (InterlockedExchange(&g_skinWanted, 0)) Task(SkinGone);
-        return true;
-    }
     SkinLock();
-    g_skinWanted = 1;
-    if (!g_skinModule) {
-        HANDLE module = NULL;
-        LONG r = XexLoadImage(FOLDER "skin.xex", 8, 0, &module);
-        if (r >= 0) {
-            if (*(WORD*)((BYTE*)module + 0x40) == 0xFFFF) *(WORD*)((BYTE*)module + 0x40) = 1;     // load count, see PageLoad
-            g_skinModule = module;
-        } else LogNotify(0xE9000018, r, 1);
+    if (!wanted) {
+        if (g_skinWanted) {
+            g_skinWanted = false;
+            g_skinClosed = GetTickCount();
+            if (!g_skinTask) g_skinTask = Task(SkinGone);       // one of them at a time
+        }
+    } else {
+        if (g_skinModule && !g_skinWanted && g_skinLanguage != Language()) SkinDrop();
+        g_skinWanted = true;
+        if (!g_skinModule) {
+            HANDLE module = NULL;
+            LONG r = LoadOwn("skin", &module);
+            if (r >= 0) { g_skinModule = module; g_skinLanguage = Language(); }
+            else LogNotify(0xE9000018, r, 1);
+        }
     }
-    g_skinLock = 0;
-    return g_skinModule != NULL;
+    SkinUnlock();
+    return !wanted || g_skinModule != NULL;
 }
 
 #define SCENES 16
@@ -207,18 +227,24 @@ static int DepartmentList(DWORD, void**, void*, DWORD* overlapped)
     return 1627;
 }
 static int ShowMessenger(DWORD user, DWORD) { return ((int (*)(DWORD))0x816C2210)(user); }                                  // quick chat
-static int ShowStore(DWORD user, DWORD)     // r7 and r8 were left as they were
+// 9199 (819169C0): message 21021h, hud.xex with {user, 7, tab}. 17559 opens hud.xex with a word in front for 21014h (816C77C8)
+static int ShowStore(DWORD user, DWORD tab)                 // the store picker: 0 games, 1 videos
 {
-    return ((int (*)(DWORD, DWORD, ULONGLONG, DWORD, DWORD, DWORD))0x816C6D30)(user, 0, 0, ~0u, ~0u, 0);
+    DWORD p[4] = { 0, user, 7, tab };
+    if (!((BOOL (*)(int))0x816CAC60)(2)) return 5;
+    int r = ((int (*)(DWORD, DWORD, void*, DWORD))0x816A2FF8)(0xFE, 0x21014, p, sizeof(p));
+    return ((int (*)(int, int))0x816C16C8)(r, 0);
 }
 
 struct Shim { WORD ordinal; void* to; };
+static LONG LaunchTitle(const char* path, const char* mount, const char* arguments, DWORD flags);       // pages/games.inl
+static int LaunchContentEx(BYTE* item, const char* file, DWORD flags);
 #include "pages/host.inl"
 #define COUNT(table) (sizeof(table) / sizeof(table[0]))
 static const Shim kOurs[] = {                               // for every module
     { 842, (void*)RegisterClass_ }, { 798, (void*)DynamicLocator }, { 834, (void*)LoadTexts },
     { 487, (void*)FormatTime }, { 488, (void*)FormatDate }, { 500, (void*)InProcessCall }, { 503, (void*)StartRequest }, { 863, (void*)SendMessage28 },
-    { 550, (void*)Zero }, { 766, (void*)ShowMessenger }, { 957, (void*)ShowStore },
+    { 421, (void*)LaunchTitle }, { 660, (void*)LaunchContentEx }, { 550, (void*)Zero }, { 766, (void*)ShowMessenger }, { 957, (void*)ShowStore },
     { 1400, (void*)NotFound }, { 1403, (void*)NotFound }, { 1404, (void*)NotFound },
     { 1801, (void*)LiveSetting }, { 1900, (void*)DepartmentList }, { 1901, (void*)Failed },
 };
@@ -322,23 +348,27 @@ static void Skin(bool load)                 // in memory only while a 9199 page 
     }
 }
 
-// 9199's typeface. Same letters in both of its files; the small one has no Japanese and no Korean.
+// 9199's typeface. 9199 (81919AF8) takes XenonJKLatin for every language but Traditional Chinese. The latin, greek and cyrillic letters
+// are the same in both files; XenonCLatin has no Japanese, no Korean and fewer signs, but its index is 114 KB smaller (in xam's
+// XUI heap, while something is open). So the big one is used where it is: with its two files in HDD:\NXEfix.
+static bool g_jk;
 static void Font(bool ours)
 {
-    static bool known, used;
+    static DWORD known;                     // the language it was registered for
+    static bool used;
     if (ours == used) return;
     if (ours) {                             // a font is made each time to see that the file can be read: without one there is no text
         MusicScanLink();                    // the title that was running then may be gone, and its drives with it
         HANDLE font = NULL;
         int r = 0;
-        if (!known) {
-            int language = ((int (*)(DWORD))0x81699010)(0);
-            bool jk = language == 2 || language == 7;
+        DWORD language = Language();
+        if (known != language) {            // xam replaces one of the same name
+            bool jk = language == 2 || language == 7 || (g_jk && language != 8 && ((DWORD (*)())0x816FB270)() != 0x102);   // China: XenonSCLatin
             struct { const WCHAR* name; const WCHAR* file; const WCHAR* patch; DWORD adjust; const WCHAR* fallback; } face = { L"nxe",
                 jk ? L"file://PrsmM:/NXEfix/XenonJKLatin.xtt" : L"file://PrsmM:/NXEfix/XenonCLatin.xtt",
                 jk ? L"file://PrsmM:/NXEfix/XenonJKLatin.xttp1" : L"file://PrsmM:/NXEfix/XenonCLatin.xttp1", 0, NULL };
             r = ((int (*)(void*, BOOL))0x817DEA18)(&face, FALSE);
-            known = r >= 0;
+            known = r >= 0 ? language : 0;
         }
         if (r >= 0) r = ((int (*)(const WCHAR*, float, DWORD, DWORD, HANDLE*))0x81792D88)(L"nxe", 10.0f, 0, 0, &font);
         LogNotify(0xE900000C, r, (DWORD)font);
@@ -412,8 +442,8 @@ static const DWORD kNo = 0;
 static bool g_there[PAGES];                 // has a file
 static BYTE g_failed[PAGES];                // twice: 17559's until the next power-on
 static const Page* g_now;                   // the application that is being opened or is open: ours, or NULL
-static bool g_inGames = false;              // the one switch for pages while a game is running
-static bool Allowed() { return g_inGames || DashRunning(); }
+#include "pages/games.inl"
+static volatile bool g_opening;             // a program is being opened: until it has shown its first page
 
 // xam's object for an application: +08 module, +0C procedure, +18 what was saved, +20 name (32 bytes), +48 flags.
 // The end of the name's room says which 9199 page it is, so that it gets back what it saved itself.
@@ -434,7 +464,8 @@ static const Page* Find(const BYTE* app, const DWORD* p)
     if (!g_ready || !Allowed()) return NULL;
     for (int i = 0; i < PAGES; i++) {
         DWORD room[ROOM] = { 0 };
-        if (g_there[i] && g_failed[i] < 2 && !strcmp((const char*)app + 0x20, kPages[i].stock) && kPages[i].open(p, room) != No) return &kPages[i];
+        if (g_there[i] && g_failed[i] < 2 && !strcmp((const char*)app + 0x20, kPages[i].stock) && kPages[i].open(p, room) != No)
+            return Enough(&kPages[i]) ? &kPages[i] : NULL;
     }
     return NULL;
 }
@@ -451,7 +482,7 @@ static bool Look(bool ours)                 // on the Guide's thread only, while
             if (Reframe(true)) { Font(true); CardScore(true); Memory(0xE9000017); return true; }
         }
     }
-    Reframe(false);
+    if (!Reframe(false)) return false;      // the frame is still made of the skin's files
     CardScore(false);
     Font(false);
     Skin(false);
@@ -463,6 +494,7 @@ static bool Look(bool ours)                 // on the Guide's thread only, while
 static void OpeningHook(void* hud, DWORD user)
 {
     BYTE* app = *(BYTE**)0x81AA20F4;
+    g_opening = true;
     if (*(DWORD*)0x81AA2100) {              // back to one that was saved: only the one that saved it can read it
         g_now = app ? Marked(app) : NULL;
         Look(g_now != NULL);
@@ -482,12 +514,48 @@ static int ShowingHook(void* app, DWORD message, DWORD* a, DWORD* b)
 // xam: after the closing animation
 static void ClosedHook()
 {
+    bool ours = g_framed;
     Look(false);
     g_now = NULL;
+    if (ours) ((void (*)(BOOL))0x8177E228)(TRUE);           // 948: XUI keeps up to 768 KB of pictures nobody uses (816C8328)
     ((void (*)())0x816C9AB8)();
 }
 
 // ---- the Guide ----
+// In 9199 hud.xex was always in memory, but between 80000005 and the next 80000004 there is nothing in it that counts: its one object
+// is made and deleted with these (913E6430), waits for its two tasks (913F7688, 913FDDA8), and its DllMain only registers the procedure.
+static bool GuideLoad()                     // on the loader's thread
+{
+    if (g_module) return true;              // it refused to close
+    HANDLE module = NULL;
+    LONG r = LoadOwn("guide", &module);
+    LogNotify(0xE9000000, r, (DWORD)module);
+    if (r < 0) return false;
+    const Imports* head = Head(module);
+    int missing = head && head->base == BASE ? Connect(module, kPages[0].shims, kPages[0].count, false) : -4, ok = 0;
+    g_nxe = NULL;
+    if (!missing) ok = Main(module, 1);
+    if (ok && g_nxe) {
+        Locator(module, g_ours[0]);
+        g_module = module;
+        return true;
+    }
+    LogNotify(0xE9000006, missing, ok);
+    if (ok) Main(module, 0);
+    XexUnloadImage(module);
+    return false;
+}
+static void GuideGone()
+{
+    HANDLE module = g_module;
+    if (!module || *(void**)(BASE + 0x23F70)) return;       // its object is still there: it didn't close
+    g_module = NULL;
+    g_ours[0][0] = 0;
+    Alone();
+    Main(module, 0);
+    g_nxe = NULL;
+    LogNotify(0xE9000007, XexUnloadImage(module), 0);
+}
 static int GuideProc(DWORD message, DWORD* a, DWORD b)
 {
     static bool nxe;                        // the Guide that is open, or was last
@@ -495,11 +563,14 @@ static int GuideProc(DWORD message, DWORD* a, DWORD b)
         bool fresh = (a[0] & 1) != 0;
         nxe = g_now == &kPages[0];
         if (nxe) {
-            DWORD room[ROOM] = { 0 };
-            DWORD open[4] = { a[0], fresh ? (DWORD)g_now->open((const DWORD*)a[1], room) : a[1], (DWORD)g_module, a[3] };
-            int r = Call(g_nxe, message, open, b);
-            LogNotify(0xE9000002, r, a[0]);
-            if (r >= 0) MessageBoxResult();
+            int r = (int)0x80004005;
+            if (GuideLoad()) {
+                DWORD room[ROOM] = { 0 };
+                DWORD open[4] = { a[0], fresh ? (DWORD)g_now->open((const DWORD*)a[1], room) : a[1], (DWORD)g_module, a[3] };
+                r = Call(g_nxe, message, open, b);
+                LogNotify(0xE9000002, r, a[0]);
+                if (r >= 0) MessageBoxResult(); else GuideGone();
+            }
             if (r >= 0 || !fresh) return r;
             Failed_(g_now);
             g_now = NULL;                   // its look goes at ShowingHook
@@ -509,18 +580,24 @@ static int GuideProc(DWORD message, DWORD* a, DWORD b)
         return g_stock(message, a, b);
     }
     if (!nxe) return g_stock(message, a, b);
-    if (message == 0x80000008) {
+    if (message == 0x80000008 && g_module) {
         LogNotify(0xE9000003, 0, 0);
         DWORD user = ((DWORD (*)())0x81692440)();           // 17559 asks again who has the Guide, 9199 doesn't
         BYTE* guide = *(BYTE**)(BASE + 0x23F70);
         if (guide && user < 4) *(DWORD*)(guide + 0x48) = user;
     }
-    // Its application object is missing when a broadcast comes before the open: it would read through NULL
-    int r = *(void* volatile*)(BASE + 0x23F70) ? Call(g_nxe, message, a, b) : 0;
-    if (message == 0x80000005) memset(g_scenes, 0, sizeof(g_scenes));       // they are gone. The look stays: OpeningHook, ClosedHook
+    // Its application object is missing when a broadcast comes before the open: it would read through NULL.
+    // 80000005 comes with xam's lock on the application, when no broadcast is in here (816BCF60)
+    int r = g_module && *(void* volatile*)(BASE + 0x23F70) ? Call(g_nxe, message, a, b) : 0;
+    if (message == 0x80000005) {
+        memset(g_scenes, 0, sizeof(g_scenes));              // they are gone. The look stays: OpeningHook, ClosedHook
+        GuideGone();
+    }
+    if (message == 0x80000008) g_opening = false;
     if (message == 0x80000008 || message == 0x80000005) {
         LogNotify(message == 0x80000008 ? 0xE9000004 : 0xE9000005, r, 0);
         if (r < 0 && message == 0x80000008) g_failed[0] = 2;                // the stock one from the next press on
+        if (r >= 0 && message == 0x80000008) Memory(0xE9000050);
     }
     return r;
 }
@@ -556,7 +633,9 @@ static int PageProc(DWORD message, DWORD* a, DWORD b)
         memset(g_scenes, 0, sizeof(g_scenes));
     }
     if (message == 0x80000008) {
+        g_opening = false;
         LogNotify(0xE9000014, r, 0);
+        Memory(0xE9000050);
         if (g_now) { if (r < 0) Failed_(g_now); else g_failed[g_now - kPages] = 0; }
     }
     return r;
@@ -578,14 +657,10 @@ static void PageGone(bool attached)         // before the module goes: its entry
 }
 static bool PageLoad(BYTE* app, const Page* page)           // on the loader's thread, a xam task: the module is the system's
 {
-    char path[96] = FOLDER;
     HANDLE module = NULL;
-    strcat(strcat(path, page->file), ".xex");
-    LONG r = XexLoadImage(path, 8, 0, &module);
+    LONG r = LoadOwn(page->file, &module);
     LogNotify(0xE9000010, r, page - kPages);
     if (r < 0) return false;
-    if (*(WORD*)((BYTE*)module + 0x40) == 0xFFFF) *(WORD*)((BYTE*)module + 0x40) = 1;    // load count: the kernel keeps files like
-                                            // ours for good, and the next page needs the same address. xam's own have 1
     g_page.app = app;
     g_page.module = module;
     int missing = Connect(module, page->shims, page->count, true), ok = 0;
@@ -637,6 +712,7 @@ static int OpenHook(BYTE* app, DWORD message, DWORD* a, DWORD* b)
     if (g_now) Failed_(g_now);
     g_now = NULL;
     SetMark(app, NULL);
+    Alone();
     PageGone(true);
     *(Proc*)(app + 12) = NULL;
     *(HANDLE*)(app + 8) = NULL;
@@ -659,15 +735,20 @@ static LONG UnloadHook(HANDLE module)
     return r;
 }
 
+#include "pages/app.inl"
+#include "pages/dashlink.inl"
+
 // ---- installing ----
 static const struct { DWORD at, original; void* to; DWORD call; } kHooks[] = {
     { 0x817E1CF0, 0x7D8802A6, (void*)PrefixHook, 0 }, { 0x817C4A58, 0x7CC83378, (void*)SceneCreate, 0 },
     { 0x816CE4A0, 0x4BFC5969, (void*)OpeningHook, 1 }, { 0x816CE3B4, 0x4BFFB705, (void*)ClosedHook, 1 },
-    { 0x816CE5E8, 0x4BFD45A9, (void*)ShowingHook, 1 },
+    { 0x816CE5E8, 0x4BFD45A9, (void*)ShowingHook, 1 }, { 0x816A13FC, 0x4BFFF975, (void*)LaunchTitle, 1 },
     { 0x816AA664, 0x4803658D, (void*)ToastText, 1 }, { 0x816AA6A4, 0x4803654D, (void*)ToastText, 1 },
     { 0x816AA784, 0x4803646D, (void*)ToastText, 1 }, { 0x816923FC, 0x48036835, (void*)IconLocator, 1 },
     { 0x816BCD70, 0x48138AA9, (void*)SizeHook, 1 }, { 0x816BCDC8, 0x483B54ED, (void*)LoadHook, 1 },
     { 0x816BCED8, 0x4BFE5CB9, (void*)OpenHook, 1 },
+    { 0x81693F78, 0x48129E71, (void*)FrameName, 1 }, { 0x81693F9C, 0x48129E4D, (void*)FrameName, 1 },
+    { 0x816C1774, 0x4801B9A5, (void*)SigninGateHook, 1 }, { 0x816CD3F4, 0x4BFDDEB5, (void*)ToastStep, 1 },
     { 0x816BCF14, 0x483B5381, (void*)UnloadHook, 1 }, { 0x816BD010, 0x483B5285, (void*)UnloadHook, 1 },
 };
 #define HOOKS (sizeof(kHooks) / sizeof(kHooks[0]))
@@ -688,20 +769,15 @@ static bool Hook()
     return true;
 }
 
-static void Load(void*)                     // a xam task: the module belongs to the system, not to the dash
+static void Load(void*)                     // a xam task: the modules belong to the system, not to the dash
 {
     const DWORD* stock = (const DWORD*)STOCK_PROC;
     for (int i = 0; i < 100 && !(stock[0] && stock[1]); i++) Sleep(100);
     if (stock[0] != STOCK_VALUE || !stock[1]) { LogNotify(0xE9000000, 1, stock[0]); return; }
-    LONG r = XexLoadImage(FOLDER "guide.xex", 8, 0, &g_module);
-    LogNotify(0xE9000000, r, (DWORD)g_module);
-    if (r < 0) return;
-    int missing = Connect(g_module, kPages[0].shims, kPages[0].count, false);
-    if (missing) { LogNotify(0xE9000006, missing, 0); return; }
-    int ok = Main(g_module, 1);
-    LogNotify(0xE9000007, ok, (DWORD)g_nxe);
-    if (!ok || !g_nxe) return;
-    Locator(g_module, g_ours[0]);
+    HANDLE module = NULL;
+    LONG r = LoadOwn("toast", &module);     // without it the pop-ups stay 17559's
+    LogNotify(0xE9000021, r, (DWORD)module);
+    if (r >= 0) g_toastModule = module;
     g_stock = (Proc)stock[0];
     if (!Hook()) { LogNotify(0xE9000006, 0, 1); return; }
     XamPut(STOCK_PROC, (DWORD)GuideProc);
@@ -712,11 +788,13 @@ static void Load(void*)                     // a xam task: the module belongs to
 void GuideStart()
 {
     MusicScanLink();
-    for (int i = 0; i < PAGES; i++) {
-        char path[64] = "PrsmM:\\NXEfix\\";
-        strcat(strcat(path, kPages[i].file), ".xex");
-        g_there[i] = GetFileAttributesA(path) != (DWORD)-1;
+    for (int i = 0; i < PAGES * 2; i++) {   // with all languages or with the console's
+        char path[64];
+        FileName(path, "PrsmM:\\NXEfix\\", kPages[i / 2].file, i & 1 ? Language() : 0);
+        if (GetFileAttributesA(path) != (DWORD)-1) g_there[i / 2] = true;
     }
-    if (!g_there[0]) return;                // the skin is in there
+    g_jk = GetFileAttributesA("PrsmM:\\NXEfix\\XenonJKLatin.xtt") != (DWORD)-1 && GetFileAttributesA("PrsmM:\\NXEfix\\XenonJKLatin.xttp1") != (DWORD)-1;
+    if (!g_there[0]) return;
+    ReadSettings();
     Task(Load);
 }

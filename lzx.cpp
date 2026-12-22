@@ -98,6 +98,7 @@ static bool ReadLens(Bits& b, LzxCtx* c, unsigned char* lens, int first, int las
         else if (z == 19) {
             y = Read(b, 1) + 4;
             z = Decode(b, &c->preT); if (z < 0) return false;
+            if (z > 16) return false;
             z = lens[x] - z; if (z < 0) z += 17;
             if (x + y > last) y = last - x;
             while (y--) lens[x++] = (unsigned char)z;
@@ -117,7 +118,7 @@ bool LzxInit(LzxCtx* c, unsigned char* window, unsigned int winSize)
     c->win = window; c->winSize = winSize; c->wpos = 0;
     c->slots = bits == 20 ? 42 : bits == 21 ? 50 : bits * 2;
     c->r0 = c->r1 = c->r2 = 1;
-    c->blockType = 0; c->blockLeft = 0; c->headerRead = false;
+    c->blockType = 0; c->blockLeft = 0; c->headerRead = false; c->e8Size = 0;
     for (int i = 0; i < LZX_MAX_MAIN; i++) c->mainLens[i] = 0;
     for (int i = 0; i < LZX_MAX_LEN; i++) c->lenLens[i] = 0;
     for (unsigned int i = 0; i < winSize; i++) window[i] = 0;
@@ -134,17 +135,15 @@ const unsigned char* LzxChunk(LzxCtx* c, const unsigned char* in, unsigned int i
 
     if (!c->headerRead) {
         c->headerRead = true;
-        if (Read(b, 1)) { Read(b, 16); Read(b, 16); }
+        if (Read(b, 1)) { c->e8Size = Read(b, 16) << 16; c->e8Size |= Read(b, 16); }
     }
 
     while (todo > 0) {
         if (c->blockLeft == 0) {
-            if (c->blockType == 3) {                     // uncompressed block: skip the odd pad byte
-                // chunks reset the bit reader, so nothing to realign
-            }
+            if (c->blockType == 3 && c->odd) b.p++;          // uncompressed block: skip the odd pad byte
             int t = Read(b, 3);
             unsigned int hi = Read(b, 16), lo = Read(b, 8);
-            c->blockLeft = (hi << 8) | lo;
+            c->blockLeft = (hi << 8) | lo; c->odd = (lo & 1) != 0;
             if (t < 1 || t > 3) return 0;
             c->blockType = t;
             if (t == 2) {
@@ -159,9 +158,9 @@ const unsigned char* LzxChunk(LzxCtx* c, const unsigned char* in, unsigned int i
                 if (!ReadLens(b, c, c->lenLens, 0, 249)) return 0;
                 if (!Build(&c->lenT, c->lenLens, 249)) return 0;
             } else {
-                // align to the next 16-bit word, give back whole buffered words
-                b.bl -= b.bl & 15;
-                b.p -= (b.bl >> 4) * 2; b.bl = 0; b.bb = 0;
+                // align to the next 16-bit word (1 to 16 bits, never 0); at most 15 are buffered here
+                if (!b.bl) b.p += 2;
+                b.bl = 0; b.bb = 0;
                 if (b.p + 12 > b.end) return 0;
                 c->r0 = b.p[0] | (b.p[1] << 8) | (b.p[2] << 16) | ((unsigned int)b.p[3] << 24);
                 c->r1 = b.p[4] | (b.p[5] << 8) | (b.p[6] << 16) | ((unsigned int)b.p[7] << 24);
@@ -211,7 +210,7 @@ const unsigned char* LzxChunk(LzxCtx* c, const unsigned char* in, unsigned int i
             unsigned int dp = pos & mask, sp = s & mask;
             if (dp + len <= c->winSize && sp + len <= c->winSize) {
                 unsigned char* d = win + dp; const unsigned char* sr = win + sp;
-                if (off >= len) memcpy(d, sr, len);
+                if (off >= len && off + len <= c->winSize) memcpy(d, sr, len);     // else they overlap
                 else for (unsigned int i = 0; i < len; i++) d[i] = sr[i];
             } else {
                 for (unsigned int i = 0; i < len; i++) win[(pos + i) & mask] = win[(s + i) & mask];
@@ -222,4 +221,18 @@ const unsigned char* LzxChunk(LzxCtx* c, const unsigned char* in, unsigned int i
     }
     c->wpos = pos & mask;
     return win + (start & mask);
+}
+
+void LzxE8(unsigned char* p, unsigned int len, unsigned int pos, unsigned int size)
+{
+    if (len <= 10) return;
+    for (unsigned int i = 0; i < len - 10; i++) {
+        if (p[i] != 0xE8) continue;
+        int cur = (int)(pos + i), v = p[i + 1] | (p[i + 2] << 8) | (p[i + 3] << 16) | ((unsigned int)p[i + 4] << 24);
+        if (v >= -cur && v < (int)size) {
+            v = v >= 0 ? v - cur : v + (int)size;
+            p[i + 1] = (unsigned char)v; p[i + 2] = (unsigned char)(v >> 8); p[i + 3] = (unsigned char)(v >> 16); p[i + 4] = (unsigned char)(v >> 24);
+        }
+        i += 4;
+    }
 }

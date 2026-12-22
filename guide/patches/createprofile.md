@@ -22,5 +22,5 @@ Here NO word was put in front: {user +0, what +4, e-mail +10h ..} against {user 
 - Device: enumerator (10000h, flags 0, 2 items), needs 1 MB, limits 32 profiles on type 1, 8 on 2 and 16: same (901081E8). More than one device: selector with 40200h
   (17559's flag against the cloud) in place of 200h. CONFIRMED
 
-Keyboard inside the page: vk.xex ordinals 1..4 are the same functions; the structure lost the word at +0C (XamShowKeyboardUI 819152A0 / 816C1F38): five patches.
-The page loads \flash's vk.xex itself, so this keyboard is 17559's. With 9199's: its kernel calls 409/407/417 must lead to our module, and VK17 stays unpatched.
+Keyboard inside the page: vk.xex ordinals 1..4 are the same functions; the structure lost the word at +0C (XamShowKeyboardUI 819152A0 / 816C1F38): pages/keys.inl
+gives the page 9199's keyboard (its kernel calls 409/407/417) and turns the structure round when it has to fall back on 17559's. No patches for it.

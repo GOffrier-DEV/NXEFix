@@ -10,6 +10,8 @@ extern "C" {
     DWORD MmQueryAddressProtect(void*);
     void MmSetAddressProtect(void*, DWORD, DWORD);
     LONG KeDelayExecutionThread(int, int, LARGE_INTEGER*);
+    void XamResetInactivity();
+    BOOL XamIsUIActive();
     DWORD ExCreateThread(HANDLE*, DWORD, DWORD*, void*, LPTHREAD_START_ROUTINE, void*, DWORD);
 }
 
@@ -446,6 +448,7 @@ static void FtpScreen()
             const DWORD bytes = FtpBytes();
             rate = (DWORD)(((unsigned __int64)(bytes - lastBytes) * 10000) / ((now - sample) * 1048576ull) );
             if (bytes != lastBytes && !rate) rate = 1;
+            if (rate) XamResetInactivity();     // or auto-off ends a long transfer: nobody touches a controller
             lastBytes = bytes;
             sample = now;
         }
@@ -455,6 +458,7 @@ static void FtpScreen()
         bool held = BHeld();
         if (held && released) break;
         if (!held) released = true;
+        if (XamIsUIActive()) released = false;      // the B that closes the Guide is not for this screen
         Sleep(1);
     }
     Unhide();
@@ -632,6 +636,7 @@ static void ChannelTickHook(void* manager)      // the channel page's 20 ms time
     if (g_liveSync && ChannelReady) {
         g_liveSync = false;
         LibraryScan();
+        GuideDashPath();
         LogNotify(0xE4000000, *(volatile DWORD*)0x92828CEC, *(volatile DWORD*)0x92800F84);     // caller: launch data type
         // as sub_92141DA0 sends it: the handler reads the XUID through the pointer
         DWORD user = *(volatile DWORD*)(0x92800DF8 + 300);
@@ -661,6 +666,7 @@ static const Word kWords[] = {
 };
 #define WORDS (sizeof(kWords) / sizeof(kWords[0]))
 
+#include "pages/dashcalls.inl"
 struct Patch { DWORD at, original; void* hook; };
 
 static const Patch kPatches[] = {
@@ -679,6 +685,7 @@ static const Patch kPatches[] = {
     { 0x922C04A4, 0x48481461, (void*)EnumIntHook },
     { 0x922D81D0, 0x4BFF64C1, (void*)ChannelTickHook },
     { 0x92141E2C, 0x48187C7D, (void*)SignInEventHook },
+    DASH_CALLS
 };
 #define PATCHES (sizeof(kPatches) / sizeof(kPatches[0]))
 

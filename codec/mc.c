@@ -111,9 +111,9 @@ static int flac_open(Mc* m)     /* after "fLaC" */
     uint8_t h[4], si[34];
     int last = 0, have = 0, i, k, bps;
     int64_t worst;
-    while (!last) {
+    for (i = 0; !last; i++) {
         int t, n;
-        if (get(m, h, 4) < 4) return 0;
+        if (i == 128 || get(m, h, 4) < 4) return 0;     /* a zero-filled file has empty blocks to its end */
         last = h[0] >> 7;
         t = h[0] & 127;
         n = h[1] << 16 | h[2] << 8 | h[3];
@@ -218,12 +218,32 @@ static int flac_seek(Mc* m, int64_t target)
 }
 
 /* ---- Ogg Opus ---- */
+static int resync(Mc* m, uint32_t from)     /* to the next page at or after a file position */
+{
+    uint8_t b[512];
+    int n = 0, i, g, want;
+    if (!go(m, from)) return 0;
+    for (;;) {
+        want = sizeof(b) - n;
+        g = get(m, b + n, want);
+        n += g;
+        for (i = 0; i + 4 <= n; i++) if (b[i] == 'O' && !memcmp(b + i, "OggS", 4)) return go(m, m->pos - n + i);
+        if (g < want) return 0;
+        memmove(b, b + n - 3, 3);
+        n = 3;
+    }
+}
+
 static int page(Mc* m, int64_t* granule, int* flags)    /* header of the page at the file position; other streams are passed over */
 {
     uint8_t h[27];
     for (;;) {
         int i, t = 0;
-        if (get(m, h, 27) < 27 || memcmp(h, "OggS", 4)) return 0;
+        if (get(m, h, 27) < 27) return 0;
+        if (memcmp(h, "OggS", 4)) {                     /* damaged: go on at the next one */
+            if (!resync(m, m->pos - 26)) return 0;
+            continue;
+        }
         m->ns = h[26];
         m->si = 0;
         if (get(m, m->seg, m->ns) < m->ns) return 0;

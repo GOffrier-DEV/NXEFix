@@ -467,7 +467,9 @@ static void Transfer(Session& s, const char* arg, bool store)
         Reply(s, "425 Data connection failed");
         return;
     }
-    FtpXfer& x = g_xfer[(InterlockedIncrement(&g_xferN) - 1) % FTP_RECENT];
+    const LONG mine = InterlockedIncrement(&g_xferN);
+    FtpXfer& x = g_xfer[(mine - 1) % FTP_RECENT];
+    #define LISTED (g_xferN - mine < FTP_RECENT)    // later transfers take the place of a long one
     memset(&x, 0, sizeof(x));
     {
         const char* base = path;
@@ -510,7 +512,7 @@ static void Transfer(Session& s, const char* arg, bool store)
                 have += r;
             }
             total += have;
-            x.bytes = total;
+            if (LISTED) x.bytes = total;
             p.len[i] = have;
             ReleaseSemaphore(p.filled, 1, NULL);
             if (r <= 0 || p.failed || g_stop) {
@@ -537,7 +539,7 @@ static void Transfer(Session& s, const char* arg, bool store)
                 break;
             }
             total += n;
-            x.bytes = total;
+            if (LISTED) x.bytes = total;
             ReleaseSemaphore(p.empty, 1, NULL);
         }
     }
@@ -550,7 +552,7 @@ static void Transfer(Session& s, const char* arg, bool store)
     if (p.empty) CloseHandle(p.empty);
     CloseHandle(file);
     Close(s.data);
-    x.done = ok;
+    if (LISTED) x.done = ok;
     if (!ok) { Reply(s, "426 Transfer aborted"); return; }
     MEMORYSTATUS memory;
     GlobalMemoryStatus(&memory);
@@ -686,6 +688,12 @@ static void Drives(bool mount)
 
 const char* FtpStart(char* ip)
 {
+    // FtpStop clears these. Still set, they belong to a dash that ended with the screen open: its handles are gone,
+    // and may be somebody else's by now.
+    g_accept = NULL;
+    memset(g_thread, 0, sizeof(g_thread));
+    g_listen = INVALID_SOCKET;
+    g_net = false;
     g_stop = 0;
     g_xferN = 0;
     g_clients = 0;

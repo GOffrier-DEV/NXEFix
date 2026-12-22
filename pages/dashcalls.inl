@@ -1,0 +1,116 @@
+// The 9199 dash's calls into xam that 17559 no longer has or that changed. Included by dashftp.cpp; DASH_CALLS go into kPatches.
+// The kernel lets a missing call through as "do nothing": it returns with r3 as it was, the first argument. xam 9199 addresses in brackets.
+#include <string.h>
+
+#define WELCOME 0x4E584538             // first word of its request for the welcome page; the same in guide_pages.inl
+bool GuideReady();                      // this and the next: pages/dashlink.inl
+int DashMessenger(DWORD user, DWORD conversation);
+int DashMessengerSignIn(DWORD user, DWORD on);
+int DashPasswordSaved(DWORD user, DWORD* on);
+int DashSavePassword(DWORD user, DWORD on);
+int DashSaveLiveId(DWORD user, const WCHAR* mail, const WCHAR* password, void* overlapped);
+int DashServiceCall(DWORD app, DWORD message, void* data, void* more);
+int DashServiceStart(DWORD app, DWORD message, DWORD* overlapped, void* data, DWORD size);
+int DashPartyInvite(DWORD user, const ULONGLONG* xuids, DWORD count, const WCHAR* text);
+
+struct KNAME { USHORT len, max; const char* buf; };
+struct KOBJECT { HANDLE root; KNAME* name; ULONG attributes; };
+extern "C" {
+    void RtlInitAnsiString(KNAME*, const char*);
+    LONG NtQueryFullAttributesFile(KOBJECT*, void* information);
+    LONG ExGetXConfigSetting(WORD category, WORD setting, void* to, WORD room, WORD* size);
+}
+
+// ---- 9199's own system update packages, as Microsoft made them, in HDD:\NXEfix ----
+// 17559 has other ones, so the dash finds no livepack.xex (its Friends channel, video chat, themes), no first run video and no
+// membership pictures. It asks xam which package a file is in and opens that one: for those files it is one of these, if it is there.
+#define UPDATE(n) "\\Device\\Harddisk0\\Partition1\\NXEfix\\FFFE07DF0000000" n
+static int FindPackageHook(const char* name, char* path, DWORD room, DWORD* flags)      // 1600
+{
+    int r = ((int (*)(const char*, char*, DWORD, DWORD*))0x816E8D40)(name, path, room, flags);
+    if (r >= 0 || !name || !path) return r;
+    const char* package = !_stricmp(name, "livepack.xex") ? UPDATE("6") : !_stricmp(name, "MigrationVideo.wmv") ? UPDATE("7") :
+        !_strnicmp(name, "crown", 5) || !_strnicmp(name, "milestone", 9) ? UPDATE("1") : NULL;
+    if (!package || strlen(package) >= room) return r;
+    KNAME file;
+    KOBJECT object = { NULL, &file, 0x40 };                 // OBJ_CASE_INSENSITIVE
+    __declspec(align(8)) BYTE information[56];
+    RtlInitAnsiString(&file, package);
+    LONG there = NtQueryFullAttributesFile(&object, information);
+    LogNotify(0xE6000000, there, *(const DWORD*)name);
+    if (there < 0) return r;
+    strcpy(path, package);
+    return 0;
+}
+static int LivePackHook()                                   // 921446A0, once while the dash starts
+{
+    int r = ((int (*)())0x921446A0)();
+    LogNotify(0xE6000001, *(volatile DWORD*)0x92801730, r); // its module, 0: not loaded
+    return r;
+}
+
+// ---- first run ----
+// 2001 (81932230), asked each time the home page is made: does the welcome to the new dashboard have to be shown? As a missing call it
+// said yes to every start and to every command from the Guide: the dash dropped the command, turned the Guide off (context 7) and
+// started its page again with "play the video" (54). 9199 says yes for a console that last ran 2.0.7199 or older. Here only if
+// its video is there too: the video's end is what writes the version down, without it the welcome would come back every time.
+static BOOL FirstRunHook()
+{
+    DWORD last = 0, mode = 0;
+    WORD size = 0;
+    char path[260];
+    BOOL run = ExGetXConfigSetting(10, 2, &last, 4, &size) >= 0 && last - 1 <= 0x201C1FFE &&
+        ((int (*)(DWORD*))0x816E9AC0)(&mode) >= 0 && (mode & 2) && FindPackageHook("MigrationVideo.wmv", path, sizeof(path), &mode) >= 0;
+    LogNotify(0xE6000002, last, run);
+    return run;
+}
+static int WelcomeHook(XOVERLAPPED* overlapped)             // 2008 (81916A38): page 8 of 9199's hud.xex, see OpenHud
+{
+    if (!GuideReady()) return -1;                           // the dash goes on without it (922ECF84)
+    DWORD p[4] = { WELCOME, 255, 8, (DWORD)overlapped };
+    if (!((int (*)(int))0x816CAC60)(1)) return 5;
+    int r = ((int (*)(DWORD, DWORD, XOVERLAPPED*, void*, DWORD))0x816A2F80)(0xFE, 0x21014, overlapped, p, sizeof(p));
+    return ((int (*)(int, DWORD))0x816C16C8)(r, 997);
+}
+
+// ---- changed ----
+// 1605 got a third argument, a second result. The dash's r5 is whatever was in it: 17559 writes there
+static int ExtendedPartitionHook(DWORD device, DWORD* has)
+{
+    DWORD size;
+    return ((int (*)(DWORD, DWORD*, DWORD*))0x816E8DF8)(device, has, &size);
+}
+// 487, 488: 9199 passes the user first
+static int DashTime(DWORD, ULONGLONG time, WCHAR* to, DWORD room) { return ((int (*)(ULONGLONG, WCHAR*, DWORD))0x816BF0E8)(time, to, room); }
+static int DashDate(DWORD, ULONGLONG time, WCHAR* to, DWORD room) { return ((int (*)(ULONGLONG, WCHAR*, DWORD))0x816BED50)(time, to, room); }
+// "Customize Avatar" (922E8F98) looks for 9199's package of the editor. 17559 has a call that starts its own
+static int AvatarHook()
+{
+    int r = ((int (*)())0x922E8F98)();
+    return r < 0 ? ((int (*)(DWORD, DWORD, const WCHAR*))0x816E2ED0)(((DWORD (*)())0x921F7260)(), 0, NULL) : r;
+}
+
+#define DASH_CALLS \
+    { 0x921421A4, 0x480024FD, (void*)LivePackHook }, \
+    { 0x92143F54, 0x485FD011, (void*)FindPackageHook }, { 0x921446C8, 0x485FC89D, (void*)FindPackageHook }, \
+    { 0x922E7D98, 0x484591CD, (void*)FindPackageHook }, { 0x922E8BFC, 0x48458369, (void*)FindPackageHook }, \
+    { 0x922ECD98, 0x484541CD, (void*)FindPackageHook }, { 0x922FF8C4, 0x484416A1, (void*)FindPackageHook }, \
+    { 0x92143018, 0x485FDEAD, (void*)FirstRunHook }, { 0x922ECB4C, 0x48454378, (void*)FirstRunHook }, \
+    { 0x922ECF38, 0x48454AFD, (void*)WelcomeHook }, \
+    { 0x92201888, 0x4853FB3D, (void*)ExtendedPartitionHook }, { 0x922AA6BC, 0x48496D09, (void*)ExtendedPartitionHook }, \
+    { 0x922ADF58, 0x4849346D, (void*)ExtendedPartitionHook }, { 0x922AE240, 0x48493185, (void*)ExtendedPartitionHook }, \
+    { 0x9221AD20, 0x48526815, (void*)DashTime }, { 0x9221B0C8, 0x4852646D, (void*)DashTime }, \
+    { 0x9221DABC, 0x48523A79, (void*)DashTime }, { 0x922B23C4, 0x4848F171, (void*)DashTime }, \
+    { 0x9221ACEC, 0x48526859, (void*)DashDate }, { 0x9221DAA8, 0x48523A9D, (void*)DashDate }, \
+    { 0x922620C4, 0x484DF481, (void*)DashDate }, { 0x92262110, 0x484DF435, (void*)DashDate }, \
+    { 0x922B23A8, 0x4848F19D, (void*)DashDate }, { 0x922E7230, 0x4845A315, (void*)DashDate }, \
+    { 0x922EE728, 0x48452E1D, (void*)DashDate }, \
+    { 0x922E9188, 0x4BFFFE11, (void*)AvatarHook }, \
+    { 0x92264484, 0x484DD271, (void*)DashMessenger }, \
+    { 0x92266AB0, 0x484DAC75, (void*)DashMessengerSignIn }, \
+    { 0x92263F64, 0x484DD781, (void*)DashPasswordSaved }, { 0x922665D8, 0x484DB10D, (void*)DashPasswordSaved }, \
+    { 0x92266AD0, 0x484DAC45, (void*)DashSavePassword }, { 0x922F4BD4, 0x4844CB41, (void*)DashSavePassword }, \
+    { 0x92266B08, 0x484DABFD, (void*)DashSaveLiveId }, { 0x922F4914, 0x4844CDF1, (void*)DashSaveLiveId }, \
+    { 0x92468D6C, 0x482D8409, (void*)DashServiceCall }, \
+    { 0x92468D88, 0x482D83DD, (void*)DashServiceStart }, \
+    { 0x92202A6C, 0x4853E9E9, (void*)DashPartyInvite },

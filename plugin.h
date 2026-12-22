@@ -12,11 +12,12 @@ void NotifyLogStart();
 void PackagesStart();
 void PackagesReset();
 void GuideStart();                      // the 9199 Guide (guide.cpp)
+void GuideDashPath();                   // the 9199 dash is up: the Guide keeps where it is (pages/games.inl)
 void LibraryScan();                     // looks for changes in HDD:\Music, in the background (library.cpp)
 void LibraryReset();
 void LibraryDatabaseChanged();
 void MusicPace();
 void MusicStart();                      // HDD:\Music in the music library (music.cpp)
-bool PackageLaunch(const char* name);   // starts the game folder a PRISM_ package stands for
+bool PackageLaunch(const char* name, DWORD flags = 0);      // starts the game folder a PRISM_ package stands for
 void LiveStatus(DWORD status);          // Live connection status, from the notify hook
 extern "C" void LogNotify(DWORD id, DWORD param, DWORD caller);

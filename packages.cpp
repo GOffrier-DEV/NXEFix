@@ -51,7 +51,7 @@ struct Xex {
     BYTE* hdr;
     DWORD peoff, load, titleId, mediaId, nblocks, resVa, resSize;
     bool enc, basic, lzx, started, have;
-    DWORD winSize, firstBlock;                       // LZX: window size, size of the first block
+    DWORD winSize, firstBlock, imgSize;              // LZX: window size, size of the first block, size of the image
     DWORD cpos, cs, bend, bnext, imgNext, cacheOff;  // LZX stream position: next chunk, its size, block end, next block's size, next image offset, offset of the cached chunk
     LzxCtx* lz; BYTE* lzWin; BYTE* lzBuf; const BYTE* cache;
     const BYTE* blocks;
@@ -121,8 +121,16 @@ static bool LzxNext(Xex& x)
     }
     if (x.cs > 0x10000) return false;
     if (!ReadFile2(x, x.cpos + 2, x.lzBuf, x.cs)) return false;
-    const BYTE* r = LzxChunk(x.lz, x.lzBuf, x.cs, 0x8000);
+    if (x.imgNext >= x.imgSize) return false;
+    DWORD len = x.imgSize - x.imgNext;                 // the last frame can be short
+    if (len > 0x8000) len = 0x8000;
+    const BYTE* r = LzxChunk(x.lz, x.lzBuf, x.cs, len);
     if (!r) return false;
+    if (x.lz->e8Size) {                                // not in the window: later matches need it as it is
+        memcpy(x.lzBuf, r, len);
+        LzxE8(x.lzBuf, len, x.imgNext, x.lz->e8Size);
+        r = x.lzBuf;
+    }
     x.cache = r; x.have = true; x.cacheOff = x.imgNext; x.imgNext += 0x8000;
     x.cpos += 2 + x.cs;
     return LzxLoadCs(x);
@@ -132,7 +140,7 @@ static bool LzxNext(Xex& x)
 static bool ReadImage(Xex& x, DWORD imgOff, BYTE* out, DWORD n)
 {
     if (x.lzx) {
-        if (!x.lz) return false;
+        if (!x.lz || imgOff > x.imgSize || n > x.imgSize - imgOff) return false;
         if (!x.started || (x.have && imgOff < x.cacheOff)) { if (!LzxRewind(x)) return false; }
         while (n) {
             while (!x.have || imgOff >= x.cacheOff + 0x8000) { if (!LzxNext(x)) return false; }
@@ -177,12 +185,13 @@ static bool OpenXex(const char* path, Xex& x)
     x.hdr = (BYTE*)malloc(x.peoff);
     if (!x.hdr || !ReadAt(x.file, 0, x.hdr, x.peoff)) return false;
     DWORD sec = B32(x.hdr + 0x10), count = B32(x.hdr + 0x14);
-    if (sec + 0x160 > x.peoff || count > 64) return false;
+    if (sec > x.peoff - 0x160 || count > 64 || 0x18 + count * 8 > x.peoff) return false;
+    x.imgSize = B32(x.hdr + sec + 4);
     x.load = B32(x.hdr + sec + 0x110);
     DWORD res = 0;
     for (DWORD i = 0; i < count; i++) {
         DWORD key = B32(x.hdr + 0x18 + i * 8), val = B32(x.hdr + 0x1C + i * 8);
-        if (val + 0x20 > x.peoff) continue;
+        if (val > x.peoff - 0x20) continue;
         if (key == 0x40006) { x.mediaId = B32(x.hdr + val); x.titleId = B32(x.hdr + val + 0xC); }
         else if (key == 0x3FF) {
             x.enc = (B32(x.hdr + val + 4) >> 16) == 1;
@@ -196,8 +205,9 @@ static bool OpenXex(const char* path, Xex& x)
                 continue;
             }
             x.blocks = x.hdr + val + 8;
+            if (B32(x.hdr + val) < 8) return false;
             x.nblocks = (B32(x.hdr + val) - 8) / 8;
-            if (val + 8 + x.nblocks * 8 > x.peoff) return false;
+            if (x.nblocks > (x.peoff - val - 8) / 8) return false;
         }
         else if (key == 0x2FF) res = val;
     }
@@ -363,8 +373,8 @@ done:
     free(icon);
 }
 
-// delete the packages (and my earlier test one) whose game is gone, remember the ones that are already there
-static void Sweep()
+// remember the packages that are already there; when the whole Games folder was read, delete those whose game is gone
+static void Sweep(bool all)
 {
     char pattern[300], path[300];
     WIN32_FIND_DATAA tid, file;
@@ -380,12 +390,18 @@ static void Sweep()
         HANDLE hf = FindFirstFileA(pattern, &file);
         if (hf == INVALID_HANDLE_VALUE) continue;
         do {
-            bool mine = !memcmp(file.cFileName, PREFIX, 6) && strlen(file.cFileName) == 14;
-            if (!mine && strcmp(file.cFileName, "SC360TEST")) continue;
-            DWORD hash = mine ? ParseHex8(file.cFileName + 6) : 0;
+            // only what Create can have written: PRISM_ + 8 hex digits, never larger than a package
+            if (memcmp(file.cFileName, PREFIX, 6) || strlen(file.cFileName) != 14 || (file.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) ||
+                file.nFileSizeHigh || file.nFileSizeLow > PKG_SIZE) continue;
+            DWORD hash = ParseHex8(file.cFileName + 6);
+            char hex[9];
+            Hex8(hex, hash);
+            if (strcmp(hex, file.cFileName + 6)) continue;
             int i = 0;
-            while (mine && i < g_count && g_games[i].hash != hash) i++;
-            if (mine && i < g_count) { g_games[i].have = true; continue; }
+            while (i < g_count && g_games[i].hash != hash) i++;
+            // a short one was cut off while it was written: Create writes it again
+            if (i < g_count) { if (file.nFileSizeLow == PKG_SIZE) g_games[i].have = true; continue; }
+            if (!all) continue;
             memcpy(path, pattern, dir - pattern);
             Cat(path + (dir - pattern), file.cFileName);
             DeleteFileA(path);
@@ -405,6 +421,7 @@ static void Link()                                  // ROOT; goes away with the 
     ObCreateSymbolicLink(&link, &device);
 }
 
+static volatile bool g_finished;                    // Generate got to its end
 static DWORD WINAPI Generate(LPVOID)
 {
     LARGE_INTEGER delay;
@@ -413,8 +430,9 @@ static DWORD WINAPI Generate(LPVOID)
     Link();
     delay.QuadPart = -10000000;                     // 1 s
     for (int i = 0; i < 15 && !Exists(ROOT "Content"); i++) KeDelayExecutionThread(0, FALSE, &delay);
-    if (!Exists(ROOT "Content")) return 0;
+    if (!Exists(ROOT "Content")) { g_finished = true; return 0; }
     WIN32_FIND_DATAA fd;
+    DWORD error;
     HANDLE h = FindFirstFileA(ROOT "Games\\*", &fd);
     if (h != INVALID_HANDLE_VALUE) {
         do {
@@ -430,13 +448,16 @@ static DWORD WINAPI Generate(LPVOID)
                 g_count++;
             }
         } while (FindNextFileA(h, &fd));
+        error = GetLastError();
         FindClose(h);
-    }
-    Sweep();
+    } else error = GetLastError();
+    // after a read error the list isn't complete: no reason to delete anything
+    Sweep(error == ERROR_NO_MORE_FILES || error == ERROR_FILE_NOT_FOUND || error == ERROR_PATH_NOT_FOUND);
     for (int i = 0; i < g_count; i++)
         if (!g_games[i].have) Create(g_games[i]);
     MusicStart();
     GuideStart();
+    g_finished = true;
     return 0;
 }
 
@@ -465,14 +486,14 @@ void PackagesStart()
     }
 }
 
-// a new dash is starting: a run its predecessor didn't live to finish starts over
+// a new dash is starting: a run its predecessor didn't live to finish starts over, also one PackagesStart gave up waiting for
 void PackagesReset()
 {
-    if (g_state == 1) { g_worker = 0; g_state = 0; }
+    if (g_state && !g_finished) { g_worker = 0; g_state = 0; }
 }
 
 // the dash is launching one of our packages: start the game folder it stands for
-bool PackageLaunch(const char* name)
+bool PackageLaunch(const char* name, DWORD flags)       // flags: XamLoaderLaunchTitle's, from the Guide only
 {
     if (memcmp(name, PREFIX, 6) || strlen(name) != 14) return false;
     DWORD want = ParseHex8(name + 6);
@@ -487,7 +508,7 @@ bool PackageLaunch(const char* name)
         Cat(p, "\\default.xex");
         Link();                                     // Generate ran once, maybe in an earlier run of the dash
         // XLaunchNewImage never comes back: it ends with the title it was called in. The Guide's thread isn't the title's
-        if (KeGetCurrentProcessType() == 2) return ((LONG (*)(const char*, DWORD))0x816A1820)(path, 0) >= 0;     // 420 XamLoaderLaunchTitle
+        if (KeGetCurrentProcessType() == 2) return ((LONG (*)(const char*, DWORD))0x816A1820)(path, flags) >= 0;     // 420 XamLoaderLaunchTitle
         XLaunchNewImage(path, 0);
         return true;
     }

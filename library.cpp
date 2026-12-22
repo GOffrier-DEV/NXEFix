@@ -11,10 +11,24 @@
 extern "C" {
     BOOL MmIsAddressValid(void*);
     int KeGetCurrentProcessType();
-    void* __cdecl malloc(size_t);           // codec/compat.cpp: system memory, it outlives the dash
+    void* __cdecl malloc(size_t);           // codec/compat.cpp: xam's allocator. On a thread of the title it is the title's memory
     void __cdecl free(void*);
     void* __cdecl realloc(void*, size_t);
+    LONG MmQueryStatistics(DWORD* statistics);
 }
+// Pages of the system's pool, for what must still be there in the next title: the index, and the lists of songs that play on.
+// spare: free pages that must be left. free() takes these too.
+static void* PageAlloc(DWORD size, DWORD spare)
+{
+    DWORD s[26] = { sizeof(s) };
+    if (size > 0x4000000 || MmQueryStatistics(s) < 0 || s[14] < (size + 16 + 4095) / 4096 + spare) return NULL;
+    char* p = ((char* (*)(DWORD, DWORD))0x816E69E0)(size + 16, 0xA08C8014);
+    if (!p) return NULL;
+    *(DWORD*)p = size;                      // as malloc() does
+    return p + 16;
+}
+#define INDEX_SPARE 640                     // the 9199 Guide wants up to 457 in a game (pages/games.inl), its Friends more
+#define LIST_SPARE  128
 typedef unsigned short U16;
 
 #define SOURCE   0x81AE4A48                 // the Hard Drive object
@@ -49,8 +63,12 @@ struct Song {
     U16 track, format;
     int in[KINDS];                          // groups, -1 none
 };
+// A scan makes the index in the dash's memory, where there is plenty. A game ends that, so the index is then read back from the
+// saved file into the system's pages, exactly as large as needed. A library that is too big for those stays in the dash's memory:
+// it is there in the dash as always, and not in games.
 struct Index {
     volatile LONG refs;
+    bool pages;
     DWORD generation;
     Song* songs;
     int count, room;
@@ -60,11 +78,16 @@ struct Index {
     BYTE* block;                            // strings: a chain of blocks
     DWORD used;
 };
-#define BLOCK 0x4000
+#define BLOCK 0x3FF0                        // with PageAlloc's 16 bytes: four pages
 static Index* volatile g_index;
 static volatile LONG g_lock, g_scanning;
 static volatile DWORD g_scanTick;
 static volatile bool g_databaseChanged;
+static bool g_kept;                         // g_index is in the system's pages
+static volatile DWORD g_dashes;             // counts LibraryReset
+// What a scan has in the system's pages, for LibraryReset: starting a game ends its thread anywhere. The rest goes with the title's memory
+static Index *volatile g_loading, *volatile g_held;
+static bool Kept(const void* p) { return (DWORD)p >= 0xA0000000; }
 
 static void Lock()   { while (InterlockedCompareExchange(&g_lock, 1, 0)) Sleep(0); }
 static void Unlock() { InterlockedExchange(&g_lock, 0); }
@@ -79,17 +102,18 @@ static void Put(Index* x)
 static Index* Grab()
 {
     Lock();
-    Index* x = g_index;
+    Index* x = g_kept || DashRunning() ? g_index : NULL;
     if (x) InterlockedIncrement(&x->refs);
     Unlock();
     return x;
 }
 
+static void* Room(const Index* x, DWORD size) { return x->pages ? PageAlloc(size, INDEX_SPARE) : malloc(size); }
 static void* Keep(Index* x, const void* p, DWORD size)      // NULL: no memory
 {
     size = (size + 3) & ~3;
     if (!x->block || x->used + size > BLOCK) {
-        BYTE* b = (BYTE*)malloc(BLOCK);
+        BYTE* b = (BYTE*)Room(x, BLOCK);
         if (!b) return NULL;
         *(BYTE**)b = x->block;
         x->block = b;
@@ -108,7 +132,7 @@ static const U16* KeepText(Index* x, const U16* s)
     t[n] = 0;
     return (const U16*)Keep(x, t, (n + 1) * 2);
 }
-static bool Grow(void** list, int* room, int count, int size)
+static bool Grow(void** list, int* room, int count, int size)      // of an index that is being made: never in pages
 {
     if (count < *room) return true;
     int n = *room ? *room * 2 : 64;
@@ -269,6 +293,7 @@ static void AddFile(Scan& s, const WIN32_FIND_DATAA& fd)
     n.in[ARTIST] = FindGroup(x, ARTIST, albumArtist, albumArtist);
     n.in[ALBUM] = FindGroup(x, ALBUM, album, albumArtist);
     n.in[GENRE] = FindGroup(x, GENRE, genre, genre);
+    if ((n.in[ARTIST] < 0 && albumArtist[0]) || (n.in[ALBUM] < 0 && album[0]) || (n.in[GENRE] < 0 && genre[0])) { s.failed = true; return; }
     if (n.in[ALBUM] >= 0) {
         Group& g = x->groups[ALBUM][n.in[ALBUM]];
         g.parent = n.in[ARTIST];
@@ -418,10 +443,11 @@ static const U16* GetText(File& f, Index* x)
     return s;
 }
 
-static void Save(const Index* x)
+static bool Save(const Index* x)
 {
+    bool ok = false;
     File* f = (File*)malloc(sizeof(File));
-    if (!f) return;
+    if (!f) return false;
     memset(f, 0, sizeof(File));
     CreateDirectoryA(CACHE_FOLDER, NULL);
     f->h = CreateFileA(CACHE_NEW, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, 0, NULL);
@@ -455,26 +481,29 @@ static void Save(const Index* x)
         if (f->bad) DeleteFileA(CACHE_NEW);
         else {
             DeleteFileA(CACHE);
-            MoveFileA(CACHE_NEW, CACHE);
+            ok = MoveFileA(CACHE_NEW, CACHE) != 0;
         }
     }
     free(f);
+    return ok;
 }
 
-static Index* NewIndex()
+static Index* NewIndex(bool pages)
 {
-    Index* x = (Index*)malloc(sizeof(Index));
+    Index* x = (Index*)(pages ? PageAlloc(sizeof(Index), INDEX_SPARE) : malloc(sizeof(Index)));
     if (!x) return NULL;
     memset(x, 0, sizeof(Index));
     x->refs = 1;
+    x->pages = pages;
     return x;
 }
 
-static Index* Load()
+static Index* Load(bool pages)
 {
     File* f = (File*)malloc(sizeof(File));
-    Index* x = NewIndex();
+    Index* x = NewIndex(pages);
     bool ok = false;
+    if (pages) g_loading = x;
     if (f) memset(f, 0, sizeof(File));
     if (f && x && (f->h = CreateFileA(CACHE, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, 0, NULL)) != INVALID_HANDLE_VALUE) {
         DWORD head[5];
@@ -482,12 +511,12 @@ static Index* Load()
         Get(*f, head, sizeof(head));
         ok = !f->bad && head[0] == CACHE_MAGIC && head[1] <= MOST && head[2] <= MOST && head[3] <= MOST && head[4] <= MOST;
         for (k = 0; ok && k < KINDS; k++) {
-            x->groups[k] = (Group*)malloc((head[2 + k] + 1) * sizeof(Group));
+            x->groups[k] = (Group*)Room(x, (head[2 + k] + 1) * sizeof(Group));
             if (!x->groups[k]) ok = false;
             else x->groupRoom[k] = head[2 + k] + 1;
         }
         if (ok) {
-            x->songs = (Song*)malloc((head[1] + 1) * sizeof(Song));
+            x->songs = (Song*)Room(x, (head[1] + 1) * sizeof(Song));
             x->room = head[1] + 1;
             ok = x->songs != NULL;
         }
@@ -509,7 +538,7 @@ static Index* Load()
         for (i = 0; ok && i < (int)head[1]; i++) {
             Song& s = x->songs[i];
             U16 n = 0;
-            char path[260];
+            char path[300];                 // as in Scan
             DWORD v[5];
             Get(*f, &n, 2);
             ok = n > 0 && n < sizeof(path);
@@ -540,20 +569,22 @@ static Index* Load()
         CloseHandle(f->h);
     }
     free(f);
+    g_loading = NULL;
     if (!ok && x) { Put(x); x = NULL; }
     return x;
 }
 
-static void Publish(Index* x)
+static void Publish(Index* x, bool same)    // same: what is there already, elsewhere in memory
 {
     static DWORD generation;
-    x->generation = ++generation & 0xFF;
+    x->generation = (same ? generation : ++generation) & 0xFF;
     Lock();
     Index* old = g_index;
     g_index = x;
+    g_kept = x->pages;
     Unlock();
     Put(old);
-    ((void (*)(DWORD, DWORD))0x816A93C8)(0x8A000006, 0);    // the library changed: the dash reads it again
+    if (!same) ((void (*)(DWORD, DWORD))0x816A93C8)(0x8A000006, 0);         // the library changed: the dash reads it again
 }
 
 static DWORD WINAPI ScanThread(LPVOID)
@@ -561,32 +592,39 @@ static DWORD WINAPI ScanThread(LPVOID)
     DWORD start = GetTickCount();
     MusicScanLink();
     if (!g_index) {                         // first since power-on: what the last scan found, until this one is done
-        Index* x = Load();
+        Index* x = Load(true);
+        if (!x) x = Load(false);
         LogNotify(0xE8000001, x ? x->count : 0, GetTickCount() - start);
-        if (x) Publish(x);
+        if (x) { LogNotify(0xE8000004, x->pages, 0); Publish(x, false); }
     }
     start = GetTickCount();
     Scan* s = (Scan*)malloc(sizeof(Scan));
     if (s) {
         memset(s, 0, sizeof(Scan));
         strcpy(s->path, SCAN_ROOT);
-        s->old = Grab();
+        g_held = s->old = Grab();
         if (s->old && HashOld(*s)) {
             Walk(*s, s->path + SCAN_SKIP);
             if (!s->changed && (s->seen < MOST ? s->seen : MOST) != s->old->count) s->changed = true;
         } else s->changed = true;
-        if (s->changed && (s->x = NewIndex()) != NULL) {
+        if (s->changed && (s->x = NewIndex(false)) != NULL) {
             s->changed = false;
             s->seen = 0;
             Walk(*s, s->path + SCAN_SKIP);
             LogNotify(0xE8000000, s->x->count, GetTickCount() - start);     // songs, ms
             if (!s->failed && Arrange(s->x)) {
                 InterlockedIncrement(&s->x->refs);
-                Publish(s->x);
-                Save(s->x);
+                Publish(s->x, false);
+                g_held = NULL;              // makes room for the new one
+                Put(s->old);
+                s->old = NULL;
+                Index* x = Save(s->x) ? Load(true) : NULL;
+                LogNotify(0xE8000004, x != NULL, 0);        // 0: not in games
+                if (x) Publish(x, true);
             } else LogNotify(0xE8000002, 0, 0);     // no memory: the old index stays
-            Put(s->x);
         } else LogNotify(0xE8000003, s->seen, GetTickCount() - start);      // nothing changed
+        g_held = NULL;
+        Put(s->x);
         Put(s->old);
         free(s->table);
         free(s);
@@ -607,7 +645,16 @@ void LibraryScan()
     ResumeThread(t);
     CloseHandle(t);
 }
-void LibraryReset() { g_scanning = g_lock = 0; }    // a new dash: the last one's threads are gone, whatever they held
+void LibraryReset()                         // a new dash: the last one's threads and memory are gone, whatever they held
+{
+    g_scanning = g_lock = 0;
+    g_dashes++;
+    if (!g_kept) g_index = NULL;
+    Index *x = g_loading, *held = g_held;
+    g_loading = g_held = NULL;
+    Put(x);
+    if (Kept(held)) Put(held);
+}
 void LibraryDatabaseChanged() { g_databaseChanged = true; }
 
 // ---- merged lists ----
@@ -616,6 +663,7 @@ struct Merge {                              // behind the stock state (11 words)
     DWORD magic;
     bool stock, info;                       // the database is open; stock songs are read one by one
     Index* x;
+    DWORD dash;                             // g_dashes
     DWORD* refs;                            // OURS | index into x, or position in the stock list
     DWORD* ids;                             // the stock list's record ids
     DWORD total, pos, last, flags;
@@ -624,13 +672,14 @@ struct Merge {                              // behind the stock state (11 words)
 };
 #define OURS 0x80000000
 static Merge& Of(DWORD* st) { return *(Merge*)(st + 16); }
+static bool Alive(const Merge& m) { return Kept(m.x) || (m.dash == g_dashes && DashRunning()); }      // a list can outlive the dash
 static void Drop(DWORD* st)
 {
     Merge& m = Of(st);
     if (m.magic != MAGIC) return;
     free(m.refs);
     free(m.ids);
-    Put(m.x);
+    if (Alive(m)) Put(m.x);
     memset(&m, 0, sizeof(m));
 }
 
@@ -774,8 +823,8 @@ static int Open(void* self, const DWORD* c, DWORD mask, DWORD kind, DWORD sort, 
     mc.x = x; mc.list = list; mc.count = n; mc.kind = what;
     mc.order = what < KINDS ? 0 : filter == ALBUM ? 1 : filter == ARTIST && sort == 4 ? 2 : 0;
     if (mc.order) Sort(x, 0, list, n, mc.order == 1 ? ByTrack : ByAlbum);
-    DWORD* refs = (DWORD*)malloc((stock + n + 1) * 4);
-    mc.ids = (DWORD*)malloc((stock + 1) * 4);
+    DWORD* refs = (DWORD*)PageAlloc((stock + n + 1) * 4, LIST_SPARE);
+    mc.ids = (DWORD*)PageAlloc((stock + 1) * 4, LIST_SPARE);
     mc.before = (int*)malloc((stock + 1) * 4);
     bool ok = list && refs && mc.ids && mc.before;
     if (ok && stock) ok = ReadStock(self, st, ItemSize(what), stock, MergeEach, &mc);
@@ -800,6 +849,7 @@ static int Open(void* self, const DWORD* c, DWORD mask, DWORD kind, DWORD sort, 
     m.stock = open;
     m.info = mc.order == 2;
     m.x = x;
+    m.dash = g_dashes;
     m.refs = refs;
     m.ids = mc.ids;
     m.total = at;
@@ -898,7 +948,7 @@ static int Fill(void* self, DWORD* st, int forward, BYTE* items, DWORD n, DWORD*
     if (m.magic != MAGIC) return StockFill(size)(self, st, forward, items, n, got);
     *got = 0;
     if ((m.kind == KINDS) == (size == 820)) return E_ARG;
-    if (!m.total || !n) return 1;
+    if (!m.total || !n || !Alive(m)) return 1;
     if (m.flags & 2) {                      // one at random
         int r = Emit(self, st, m, (__mftb32() >> 4) % m.total, 1, items, size);
         if (r >= 0) *got = 1;

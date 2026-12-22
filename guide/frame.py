@@ -35,8 +35,6 @@ for l17 in T17.findall('Timeline'):
             if p=='Show': v.text='false'
             if p=='Opacity': v.text='0.000000'
         n.append(k); [n.append(q) for q in late]; continue
-    if i=='AppHostElementId':   # the page itself: 17559 has the new one in here when the animation starts, 9199 shows it for 20 frames first
-        T9.insert(list(T9).index(l9),copy.deepcopy(l17)); T9.remove(l9); continue
     p9=props(l9)
     if p9!=p17:
         assert p17[:len(p9)]==p9 and p17[len(p9):]==['TextColor'],(i,p9,p17); x=E.Element('TimelineProp'); x.text='TextColor'; l9.insert(1+len(p9),x)
@@ -53,5 +51,20 @@ for l17 in T17.findall('Timeline'):
         for k in l9.findall('KeyFrame'):
             v=k.findall('Prop')[0]
             if time(k)<=CUT and v.text: v.text=v.text.split('/')[-1]
+# HalfToFull twice. 9199's keys keep what is in the half panel in sight for 20 frames: its tabs fold away in them (GuideMain's '1Open') when a
+# page of the same program follows (Quick Launch, Preferences). When another program's page is what grows the panel, the old one is gone and
+# the new one already sits in there: it would show, vanish and show again. 17559's keys for the page hide it, everything else is the same.
+# guide.cpp's FrameName takes this one for a program's first page.
+AT,FIRST,LAST=500,35,74
+for name,t,stop in(('HalfToFullNew',AT,0),('EndHalfToFullNew',AT+LAST-FIRST,1)):
+    x=copy.deepcopy(next(x for x in nf if x.findtext('Name')==('EndHalfToFull' if stop else 'HalfToFull'))); x.find('Name').text=name; x.find('Time').text=str(t); nf.append(x)
+for l in T9.findall('Timeline'):
+    K=(line(T17,'AppHostElementId') if l.findtext('Id')=='AppHostElementId' else l).findall('KeyFrame'); before=[k for k in K if time(k)<=FIRST][-1]
+    new=[k for k in K if FIRST<time(k)<=LAST]
+    if time(before)<FIRST: assert not new and (before.findtext('Interpolation')=='1' or all(a.text==b.text for a,b in zip(before.findall('Prop'),K[K.index(before)+1].findall('Prop')))),l.findtext('Id')
+    l.findall('KeyFrame')[-1].find('Interpolation').text='1'
+    for n,k in enumerate([before]+new):
+        k=copy.deepcopy(k); k.find('Time').text=str(AT+max(time(k),FIRST)-FIRST); l.append(k)
+        if n==len(new): k.find('Interpolation').text='1'
 for l in list(T9.findall('Timeline')): assert [time(k) for k in l.findall('KeyFrame')]==sorted(time(k) for k in l.findall('KeyFrame'))
 t9.write(W+'frame.xui',encoding='utf-8'); print('elements',[Id(k) for k in s9 if k.tag not in('Properties','Timelines')])
