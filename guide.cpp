@@ -1,8 +1,10 @@
-// The 9199 (NXE) Guide beside 17559's own.
+// The 9199 (NXE) Guide and system pages in place of 17559's.
 // HDD:\NXEfix\guide.xex is hud.xex 9199 moved to a free address, with its scenes in 17559's format and without imports
 // (see guide\README.md). It is loaded once and its calls into xam and the kernel are connected here. xam keeps
 // the stock hud.xex and one pointer to its message procedure; ours goes there and picks which Guide answers.
-// Without the file nothing is changed.
+// The other pages (friends, sign in, keyboard, ..) are files of the same kind, one each, at the address they had in 9199.
+// xam loads and unloads one program at a time for them; for those in guide_pages.inl whose file is there it gets ours.
+// Without the files, or when anything about one fails, 17559's own opens.
 #include "plugin.h"
 #include "music.h"
 #include <string.h>
@@ -12,12 +14,15 @@ extern "C" {
     LONG XexLoadImage(const char* name, DWORD flags, DWORD version, HANDLE* module);
     LONG XexGetModuleHandle(const char* name, HANDLE* module);
     LONG XexGetProcedureAddress(HANDLE module, DWORD ordinal, void** address);
+    LONG XexUnloadImage(HANDLE module);
+    LONG XexGetModuleSection(HANDLE module, const char* name, void** data, DWORD* size);
 }
 
-#define BASE        0x91A00000
-#define IMPORTS     0x91A25000              // {count, entry, base}, then {address, kind, library, ordinal}
+#define FOLDER      "\\Device\\Harddisk0\\Partition1\\NXEfix\\"
+#define BASE        0x91A00000              // guide.xex
 #define STOCK_PROC  0x81AA0B58              // xam: hud.xex's procedure, its module handle behind it
 #define STOCK_VALUE 0x913E5930
+struct Imports { DWORD count, entry, base; };                       // the section "imports", then the list:
 struct Import { DWORD at; BYTE slot, kernel; WORD ordinal; };       // slot 0: an address, 1: a call stub of four words
 
 typedef int (*Proc)(DWORD message, DWORD* a, DWORD b);
@@ -25,7 +30,7 @@ static Proc g_stock, g_nxe;
 static HANDLE g_module;
 static volatile bool g_ready;
 
-// ---- threads that are in the 9199 Guide: its own and the ones that build its tabs ----
+// ---- threads that are in 9199 code: the Guide's and the ones that load pages and build tabs ----
 static volatile LONG g_inside[4];
 static LONG* Enter()                        // NULL: it already is in
 {
@@ -51,8 +56,23 @@ static void Remember(HANDLE scene)          // in the place of one that is gone,
     while (i < SCENES && g_scenes[i] && ((HANDLE (*)(HANDLE))0x817AF168)(g_scenes[i])) i++;    // XuiGetOuter: NULL for dead handles
     g_scenes[i < SCENES ? i : g_nextScene++ % SCENES] = scene;
 }
-static WCHAR g_ours[32];                    // "section://<our module>,", what the locators of its files begin with
+static WCHAR g_ours[2][32];                 // "section://<module>,", what the locators of its files begin with: the Guide, the open page
+static void Locator(HANDLE module, WCHAR* to)
+{
+    WCHAR file[64];
+    ((int (*)(HANDLE, const WCHAR*, const WCHAR*, WCHAR*, DWORD))0x816C8A48)(module, L"", L"", file, 64);
+    const WCHAR* end = wcschr(file, ',');
+    int length = end && end - file < 31 ? end + 1 - file : 0;
+    wcsncpy(to, file, length);
+    to[length] = 0;
+}
+static bool Ours(const WCHAR* name)
+{
+    for (int i = 0; name && i < 2; i++) if (g_ours[i][0] && !wcsncmp(name, g_ours[i], wcslen(g_ours[i]))) return true;
+    return false;
+}
 static bool g_makeFrame;
+#include "pages/card.inl"
 static int SceneCreate(const WCHAR* base, const WCHAR* file, void* init, HANDLE* scene)     // for all of xam
 {
     WCHAR frame[64];
@@ -63,8 +83,9 @@ static int SceneCreate(const WCHAR* base, const WCHAR* file, void* init, HANDLE*
         Leave(slot);
         return r;                           // not one of the Guide's scenes: 17559's pages sit in it too
     }
-    int length = wcslen(g_ours);
-    bool ours = length && ((base && !wcsncmp(base, g_ours, length)) || (file && !wcsncmp(file, g_ours, length)));
+    WCHAR card[64];
+    if (file && Inside() && CardFile(file, card)) file = card;
+    bool ours = Ours(base) || Ours(file);
     LONG* slot = ours ? Enter() : NULL;
     int r = ((int (*)(const WCHAR*, const WCHAR*, void*, DWORD, DWORD, HANDLE*))0x817C47D8)(base, file, init, 0, 0, scene);
     Leave(slot);
@@ -104,13 +125,22 @@ static int LiveSetting(const WCHAR* name, WCHAR* value, DWORD room, DWORD a, voi
     return ((int (*)(const WCHAR*, WCHAR*, DWORD, DWORD, void*, DWORD))0x8169AED8)(name, value, room, a, b, c);
 }
 // ---- requests ----
+#include "pages/messenger.inl"
 static int StartRequest(DWORD app, DWORD message, DWORD* overlapped, void* data, DWORD size)
 {
+    if (MsgOurs(app, message)) return MessengerStart(message, overlapped, data);
     if (app == 0xFC && message == 0x5804C) {        // FindGameOffers: 17559 refuses it and never completes it
         if (overlapped) { overlapped[0] = 1627; overlapped[1] = 0; overlapped[6] = 0x80004001; }
         return (int)0x80004001;
     }
     return ((int (*)(DWORD, DWORD, DWORD*, void*, DWORD))0x816A2F80)(app, message, overlapped, data, size);
+}
+static int InProcessCall(DWORD app, DWORD message, DWORD* data, DWORD size)
+{
+    int r = MessengerCall(app, message, data, (void*)size);
+    if (MsgOurs(app, message) && r < 0) LogNotify(0xE9000016, r, message);
+    // how the logon to Xbox LIVE went: 17559's programs take any success but "disconnected" for connected, 9199's this one alone
+    return app == 0xFC && message == 0x58003 && r >= 0 && r != 0x001510F1 ? 0x001510F0 : r;
 }
 // 9199 passes the user first, 17559 doesn't have that argument
 static int FormatTime(DWORD, ULONGLONG time, WCHAR* to, DWORD room) { return ((int (*)(ULONGLONG, WCHAR*, DWORD))0x816BF0E8)(time, to, room); }
@@ -129,26 +159,49 @@ static int ShowStore(DWORD user, DWORD)     // r7 and r8 were left as they were
     return ((int (*)(DWORD, DWORD, ULONGLONG, DWORD, DWORD, DWORD))0x816C6D30)(user, 0, 0, ~0u, ~0u, 0);
 }
 
-static const struct { WORD ordinal; void* to; } kOurs[] = {
-    { 842, (void*)RegisterClass_ }, { 587, (void*)RegisterSysApp }, { 588, (void*)UnregisterSysApp }, { 798, (void*)DynamicLocator }, { 834, (void*)LoadTexts },
-    { 487, (void*)FormatTime }, { 488, (void*)FormatDate }, { 503, (void*)StartRequest },
+struct Shim { WORD ordinal; void* to; };
+#include "pages/host.inl"
+#define COUNT(table) (sizeof(table) / sizeof(table[0]))
+static const Shim kOurs[] = {                               // for every module
+    { 842, (void*)RegisterClass_ }, { 798, (void*)DynamicLocator }, { 834, (void*)LoadTexts },
+    { 487, (void*)FormatTime }, { 488, (void*)FormatDate }, { 500, (void*)InProcessCall }, { 503, (void*)StartRequest }, { 863, (void*)SendMessage28 },
     { 550, (void*)Zero }, { 766, (void*)ShowMessenger }, { 957, (void*)ShowStore },
     { 1400, (void*)NotFound }, { 1403, (void*)NotFound }, { 1404, (void*)NotFound },
     { 1801, (void*)LiveSetting }, { 1900, (void*)DepartmentList }, { 1901, (void*)Failed },
 };
+static const Shim kGuide[] = { { 587, (void*)RegisterSysApp }, { 588, (void*)UnregisterSysApp } };
+static int PageRegister(HANDLE, DWORD, Proc, DWORD);
+static const Shim kPage[] = { { 587, (void*)PageRegister } };           // 588: xam's
 
-static int Connect()                        // how many couldn't be
+static void* Lookup(const Shim* table, int count, WORD ordinal)
 {
-    const DWORD* head = (const DWORD*)IMPORTS;
-    if (!MmIsAddressValid((void*)head) || head[2] != BASE || head[0] > 1000) return -1;
+    for (int i = 0; i < count; i++) if (table[i].ordinal == ordinal) return table[i].to;
+    return NULL;
+}
+static const Imports* Head(HANDLE module)
+{
+    void* p = NULL;
+    DWORD size = 0;
+    if (XexGetModuleSection(module, "imports", &p, &size) < 0 || !p || size < sizeof(Imports)) return NULL;
+    const Imports* head = (const Imports*)p;
+    return head->count <= (size - sizeof(Imports)) / sizeof(Import) && head->base < (DWORD)p && head->entry > head->base &&
+        head->entry < (DWORD)p && MmIsAddressValid((void*)head->entry) ? head : NULL;
+}
+static int Connect(HANDLE module, const Shim* own, int count, bool page)        // how many couldn't be; its own table wins
+{
+    const Imports* head = Head(module);
     HANDLE xam = NULL, kernel = NULL;
+    if (!head) return -1;
     if (XexGetModuleHandle("xam.xex", &xam) < 0 || XexGetModuleHandle("xboxkrnl.exe", &kernel) < 0) return -2;
-    const Import* list = (const Import*)(head + 3);
+    const Import* list = (const Import*)(head + 1);
     int missing = 0;
-    for (DWORD i = 0; i < head[0]; i++) {
+    for (DWORD i = 0; i < head->count; i++) {
         const Import& m = list[i];
-        void* to = NULL;
-        for (int k = 0; !m.kernel && k < sizeof(kOurs) / sizeof(kOurs[0]); k++) if (kOurs[k].ordinal == m.ordinal) to = kOurs[k].to;
+        void* to = m.kernel ? Lookup(own, count, (WORD)(m.ordinal | 0x8000)) : NULL;
+        if (m.at < head->base || m.at >= (DWORD)head) return -3;
+        if (!m.kernel && !(to = Lookup(own, count, m.ordinal)) &&
+            !(to = page ? Lookup(kPage, COUNT(kPage), m.ordinal) : Lookup(kGuide, COUNT(kGuide), m.ordinal)))
+            to = Lookup(kOurs, COUNT(kOurs), m.ordinal);
         if (!to && (XexGetProcedureAddress(m.kernel ? kernel : xam, m.ordinal, &to) < 0 || !to)) {
             LogNotify(0xE9000001, (m.kernel << 16) | m.ordinal, m.at);
             missing++;
@@ -162,11 +215,16 @@ static int Connect()                        // how many couldn't be
     }
     return missing;
 }
+static int Main(HANDLE module, DWORD reason)                // its DllMain
+{
+    const Imports* head = Head(module);
+    return head ? ((int (*)(HANDLE, DWORD, DWORD))head->entry)(module, reason, 0) : 0;
+}
 
 // ---- its skin ----
 // xam's XUI looks a visual up as prefix + name first and as plain name after. The prefix is asked from the scene around
 // the control, which 9199's can't answer: it is ours while the 9199 Guide is running and below the scenes it made
-// (its tabs are filled from timers).
+// (its tabs are filled from timers). The same for the other pages.
 static const WCHAR kPrefix[] = L"nxe_";
 static bool g_skin;
 #define HUD_OBJECT 0x81AA2160               // xam's Guide host; its frame scene's object
@@ -195,20 +253,7 @@ static const WCHAR* PrefixHook(HANDLE object)
     return ((int (*)(HANDLE, void*))0x817B3D98)(outer, message) < 0 ? NULL : prefix;
 }
 
-static bool Hook(DWORD at, DWORD original, DWORD stub, void* function, DWORD call = 0)     // stubs: behind music.cpp's
-{
-    const DWORD* s = (const DWORD*)stub;
-    if (*(DWORD*)at != original || s[0] || s[1] || s[2] || s[3]) return false;
-    DWORD to = (DWORD)function;
-    XamPut(stub, 0x3D600000 | (to >> 16));
-    XamPut(stub + 4, 0x616B0000 | (to & 0xFFFF));
-    XamPut(stub + 8, 0x7D6903A6);
-    XamPut(stub + 12, 0x4E800420);
-    XamPut(at, 0x48000000 | ((stub - at) & 0x03FFFFFC) | call);
-    return true;
-}
-
-static void Skin(bool load)                 // in memory only while the Guide is open
+static void Skin(bool load)                 // in memory only while a 9199 page is open
 {
     if (g_skin == load) return;
     if (load) {
@@ -256,8 +301,8 @@ static void Font(bool ours)
 
 // ---- xam's frame ----
 // The panel, button legend, clock, gamer picture and sounds around every system page are one scene of xam's own. xam makes
-// it at its start and keeps it. For the 9199 Guide it makes it again from 9199's file (with the Kinect part and two elements
-// its code can't do without), and from its own when that closes or a 17559 page is opened from it. No page sits in it then.
+// it at its start and keeps it. For the 9199 pages it makes it again from 9199's file (with the Kinect part and two elements
+// its code can't do without), and from its own when they close or a 17559 page is opened from one. No page sits in it then.
 static bool g_framed;                       // the scene is 9199's
 static bool Reframe(bool ours)
 {
@@ -282,95 +327,303 @@ static bool Reframe(bool ours)
         ((int (*)(HANDLE))0x817C0008)(g_panel);             // takes its visual again, 9199's now
     return true;
 }
-static int Nxe(DWORD message, DWORD* a, DWORD b)
+static int Call(Proc proc, DWORD message, DWORD* a, DWORD b)
 {
     LONG* slot = Enter();
-    int r = g_nxe(message, a, b);
+    int r = proc(message, a, b);
     Leave(slot);
     return r;
 }
 
 // ---- which one answers ----
-// xam opens an application like this (xam 17559, 816CE108 and 816CD988): opening animation, 80000004 on a loader thread,
-// 8000000C there, then on the Guide's thread 8000000B, 80000008 and 8000000A once per frame. When another one is opened
-// on top: 80000009 (save), 80000003, 80000005, and later 80000004 again with what was saved. Closing: 80000003,
-// 80000005, closing animation. Everything else is a broadcast and comes on any thread: no XUI calls for those.
-#define SAVED_OURS  0x4E580000              // in the first word (the page) of what 80000009 saves
-static bool g_next;                         // the application that is being opened becomes ours
-static int g_failures;
+// xam opens an application like this (xam 17559, 816CE108 on the Guide's thread and 816CD988 on a loader thread): opening
+// animation, load the program, 80000004 there, 8000000C there, then on the Guide's thread 8000000B, 80000008 and 8000000A
+// once per frame. When another one is opened on top: 80000009 (save), 80000003, 80000005, unload, and later all of it again
+// with what was saved. Closing: 80000003, 80000005, unload, closing animation. Only one is loaded at any time. Everything
+// else is a broadcast and comes on any thread: no XUI calls for those.
+struct Page {
+    const char* stock;                      // 17559's program
+    const char* file;                       // 9199's, in HDD:\NXEfix
+    const DWORD* (*open)(const DWORD* p, DWORD* room);      // 17559's open parameters (or NULL) as 9199 wants them. Refused: No
+    const Shim* shims;                      // calls that only this one needs changed: SHIMS(table) or NONE
+    int count;
+};
+#define ROOM 412                            // words, zero before each call (friends has 1616 bytes)
+static const DWORD kNo = 0;
+#define No (&kNo)
+#define SHIMS(table) table, COUNT(table)
+#define NONE NULL, 0
+#include "guide_pages.inl"                  // kPages: the Guide first
+#define PAGES (sizeof(kPages) / sizeof(kPages[0]))
+
+static bool g_there[PAGES];                 // has a file
+static BYTE g_failed[PAGES];                // twice: 17559's until the next power-on
+static const Page* g_now;                   // the application that is being opened or is open: ours, or NULL
+static bool g_inGames = false;              // the one switch for pages while a game is running
+static bool Allowed() { return g_inGames || DashRunning(); }
+
+// xam's object for an application: +08 module, +0C procedure, +18 what was saved, +20 name (32 bytes), +48 flags.
+// The end of the name's room says which 9199 page it is, so that it gets back what it saved itself.
+static void SetMark(BYTE* app, const Page* page)
+{
+    if (strlen((const char*)app + 0x20) >= 0x1C) return;                // no page of ours has such a long name
+    app[0x3C] = 0;
+    app[0x3D] = page ? (BYTE)(page - kPages + 1) : 0;
+    app[0x3E] = (BYTE)~app[0x3D];
+}
+static const Page* Marked(const BYTE* app)
+{
+    if (strlen((const char*)app + 0x20) >= 0x1C || app[0x3C] || app[0x3E] != (BYTE)~app[0x3D]) return NULL;
+    return app[0x3D] && app[0x3D] <= PAGES ? &kPages[app[0x3D] - 1] : NULL;
+}
+static const Page* Find(const BYTE* app, const DWORD* p)
+{
+    if (!g_ready || !Allowed()) return NULL;
+    for (int i = 0; i < PAGES; i++) {
+        DWORD room[ROOM] = { 0 };
+        if (g_there[i] && g_failed[i] < 2 && !strcmp((const char*)app + 0x20, kPages[i].stock) && kPages[i].open(p, room) != No) return &kPages[i];
+    }
+    return NULL;
+}
+static void Failed_(const Page* page) { BYTE& f = g_failed[page - kPages]; if (f < 2) f++; }
 
 static bool Look(bool ours)                 // on the Guide's thread only, while no page is in the frame
 {
     if (ours) {
         Skin(true);
-        if (Reframe(true)) { Font(true); return true; }
+        if (Reframe(true)) { Font(true); CardScore(true); return true; }
     }
     Reframe(false);
+    CardScore(false);
     Font(false);
     Skin(false);
     return !ours;
 }
 
-// xam: before the opening animation, and before an application on top of another one is loaded
+// xam: before the opening animation, and before every application that is loaded with or without one
 static void OpeningHook(void* hud, DWORD user)
 {
-    const BYTE* app = *(const BYTE**)0x81AA20F4;
-    const DWORD* p = *(const DWORD**)0x81AA20F8;            // {?, user, page, ..} or NULL: the Guide button
-    g_next = g_ready && g_failures < 2 && app && !strcmp((const char*)app + 0x20, "hud.xex") && (!p || p[2] == 0) && DashRunning();
-    if (!Look(g_next)) g_next = false;
+    BYTE* app = *(BYTE**)0x81AA20F4;
+    if (*(DWORD*)0x81AA2100) {              // back to one that was saved: only the one that saved it can read it
+        g_now = app ? Marked(app) : NULL;
+        Look(g_now != NULL);
+    } else {
+        g_now = app ? Find(app, *(const DWORD**)0x81AA20F8) : NULL;
+        if (!Look(g_now != NULL)) g_now = NULL;
+        if (app) SetMark(app, g_now);
+    }
     ((void (*)(void*, DWORD))0x81693E08)(hud, user);        // the gamer picture: of the new frame
+}
+// xam: loaded, about to be shown. The look changes here only if ours didn't load (the loader is the wrong thread for it)
+static int ShowingHook(void* app, DWORD message, DWORD* a, DWORD* b)
+{
+    Look(g_now != NULL);
+    return ((int (*)(void*, DWORD, DWORD*, DWORD*))0x816A2B90)(app, message, a, b);
 }
 // xam: after the closing animation
 static void ClosedHook()
 {
     Look(false);
+    g_now = NULL;
     ((void (*)())0x816C9AB8)();
 }
 
+// ---- the Guide ----
 static int GuideProc(DWORD message, DWORD* a, DWORD b)
 {
     static bool nxe;                        // the Guide that is open, or was last
     if (message == 0x80000004) {            // open: {1 new or 2 as it was, parameters or what was saved, module, user}
-        DWORD* p = (DWORD*)a[1];
         bool fresh = (a[0] & 1) != 0;
-        if (fresh) nxe = g_next;
-        else {                              // another page of hud.xex may have been open in between
-            nxe = p && (p[0] & 0xFFFF0000) == SAVED_OURS;
-            if (nxe) p[0] &= 0xFFFF;
-        }
-        g_next = false;
+        nxe = g_now == &kPages[0];
         if (nxe) {
-            DWORD open[4] = { a[0], (DWORD)(fresh && p ? p + 1 : p), (DWORD)g_module, a[3] };
-            int r = Nxe(message, open, b);
+            DWORD room[ROOM] = { 0 };
+            DWORD open[4] = { a[0], fresh ? (DWORD)g_now->open((const DWORD*)a[1], room) : a[1], (DWORD)g_module, a[3] };
+            int r = Call(g_nxe, message, open, b);
             LogNotify(0xE9000002, r, a[0]);
             if (r >= 0 || !fresh) return r;
-            g_failures++;
-            nxe = false;                    // its look goes at 8000000B, this is the wrong thread
+            Failed_(g_now);
+            g_now = NULL;                   // its look goes at ShowingHook
+            nxe = false;
+            SetMark(*(BYTE**)0x81AA20F4, NULL);
         }
         return g_stock(message, a, b);
     }
-    if (message == 0x8000000B) Look(nxe);
     if (!nxe) return g_stock(message, a, b);
     if (message == 0x80000008) {
         LogNotify(0xE9000003, 0, 0);
         DWORD user = ((DWORD (*)())0x81692440)();           // 17559 asks again who has the Guide, 9199 doesn't
-        BYTE* guide = *(BYTE**)0x91A23F70;
+        BYTE* guide = *(BYTE**)(BASE + 0x23F70);
         if (guide && user < 4) *(DWORD*)(guide + 0x48) = user;
     }
     // Its application object is missing when a broadcast comes before the open: it would read through NULL
-    int r = *(void* volatile*)(BASE + 0x23F70) ? Nxe(message, a, b) : 0;
-    if (message == 0x80000009 && r >= 0 && a) a[0] |= SAVED_OURS;
-    if (message == 0x80000005) {
-        memset(g_scenes, 0, sizeof(g_scenes));
-        // Back to an application below this one: nothing asks us if that is not a hud.xex page.
-        // Something opened on top: OpeningHook decides. Closing: ClosedHook, after the animation.
-        if (!*(DWORD*)0x81AA210C && *(DWORD*)0x81AA20E0 == 16 && *(DWORD*)0x81AA2128) Look(false);
-    }
+    int r = *(void* volatile*)(BASE + 0x23F70) ? Call(g_nxe, message, a, b) : 0;
+    if (message == 0x80000005) memset(g_scenes, 0, sizeof(g_scenes));       // they are gone. The look stays: OpeningHook, ClosedHook
     if (message == 0x80000008 || message == 0x80000005) {
         LogNotify(message == 0x80000008 ? 0xE9000004 : 0xE9000005, r, 0);
-        if (r < 0 && message == 0x80000008) g_failures = 2;     // the stock one from the next press on
+        if (r < 0 && message == 0x80000008) g_failed[0] = 2;                // the stock one from the next press on
     }
     return r;
+}
+
+// ---- the other pages ----
+static struct {
+    BYTE* app;                              // xam's object it was loaded for
+    HANDLE module;
+    Proc proc;
+    volatile bool open;
+} g_page;
+
+static int PageProc(DWORD message, DWORD* a, DWORD b)
+{
+    Proc proc = g_page.proc;
+    if (!proc) return (int)0x80004005;
+    if (message == 0x80000004) {
+        const Page* page = g_now;
+        static DWORD room[ROOM];            // one page at a time; it may keep the address
+        memset(room, 0, sizeof(room));
+        DWORD open[4] = { a[0], a[1], (DWORD)g_page.module, a[3] };
+        if (page && (a[0] & 1)) open[1] = (DWORD)page->open((const DWORD*)a[1], room);
+        g_page.open = true;                 // it may ask xam for things that answer with a message
+        int r = Call(proc, message, open, b);
+        if (r < 0) g_page.open = false;
+        LogNotify(0xE9000012, r, a[0]);
+        return r;
+    }
+    if (!g_page.open) return (int)0x80004005;               // a broadcast before it was opened: as if it wasn't there yet
+    int r = Call(proc, message, a, b);
+    if (message == 0x80000005) {
+        g_page.open = false;
+        memset(g_scenes, 0, sizeof(g_scenes));
+    }
+    if (message == 0x80000008) {
+        LogNotify(0xE9000014, r, 0);
+        if (g_now) { if (r < 0) Failed_(g_now); else g_failed[g_now - kPages] = 0; }
+    }
+    return r;
+}
+static int PageRegister(HANDLE module, DWORD id, Proc proc, DWORD number)       // the numbers are the same in 17559
+{
+    g_page.proc = proc;
+    return ((int (*)(HANDLE, DWORD, Proc, DWORD))0x816BC9D0)(module, id, PageProc, number);
+}
+static void PageGone(bool attached)         // before the module goes: its entry point is a stub, its own DllMain is ours to call
+{
+    HANDLE module = g_page.module;
+    if (attached) Main(module, 0);
+    g_page.open = false;
+    g_page.proc = NULL;
+    g_page.module = NULL;
+    g_page.app = NULL;
+    g_ours[1][0] = 0;
+}
+static bool PageLoad(BYTE* app, const Page* page)           // on the loader's thread, a xam task: the module is the system's
+{
+    char path[96] = FOLDER;
+    HANDLE module = NULL;
+    strcat(strcat(path, page->file), ".xex");
+    LONG r = XexLoadImage(path, 8, 0, &module);
+    LogNotify(0xE9000010, r, page - kPages);
+    if (r < 0) return false;
+    if (*(WORD*)((BYTE*)module + 0x40) == 0xFFFF) *(WORD*)((BYTE*)module + 0x40) = 1;    // load count: the kernel keeps files like
+                                            // ours for good, and the next page needs the same address. xam's own have 1
+    g_page.app = app;
+    g_page.module = module;
+    int missing = Connect(module, page->shims, page->count, true), ok = 0;
+    if (!missing) {
+        Locator(module, g_ours[1]);
+        *(HANDLE*)(app + 8) = module;       // 588 compares it
+        ok = Main(module, 1);
+        if (ok && *(Proc*)(app + 12) == PageProc && g_page.proc) return true;
+    }
+    LogNotify(0xE9000011, missing, ok);
+    PageGone(ok != 0);
+    *(HANDLE*)(app + 8) = NULL;
+    *(Proc*)(app + 12) = NULL;
+    XexUnloadImage(module);
+    return false;
+}
+
+// xam 816BCD08 loads an application: is it one that can be downloaded (817F5818), the program itself, 80000004.
+static int SizeHook(const char* name, DWORD* size)          // the first question. No: it goes on to LoadHook
+{
+    BYTE* app = (BYTE*)name - 0x20;
+    const Page* page = g_now;
+    if (app == *(BYTE**)0x81AA20F4 && app == *(BYTE**)0x81AA0B98 && page && page != &kPages[0]) {
+        if (PageLoad(app, page)) return (int)0x80004005;
+        Failed_(page);
+        if (!*(DWORD*)0x81AA2100) {         // what a 9199 page saved is nothing for 17559's: then it fails there
+            g_now = NULL;
+            SetMark(app, NULL);
+        } else return (int)0x80004005;
+    }
+    return ((int (*)(const char*, DWORD*))0x817F5818)(name, size);
+}
+static LONG LoadHook(const char* name, DWORD flags, DWORD version, HANDLE* module)
+{
+    BYTE* app = (BYTE*)name - 0x20;
+    if (app == *(BYTE**)0x81AA20F4 && app == *(BYTE**)0x81AA0B98 && g_now && g_now != &kPages[0]) {
+        if (g_page.module && g_page.app == app) { *module = g_page.module; return 0; }
+        return (LONG)0xC0000135;            // could not be loaded again
+    }
+    return XexLoadImage(name, flags, version, module);
+}
+static int OpenHook(BYTE* app, DWORD message, DWORD* a, DWORD* b)
+{
+    int (*send)(void*, DWORD, DWORD*, DWORD*) = (int (*)(void*, DWORD, DWORD*, DWORD*))0x816A2B90;
+    int r = send(app, message, a, b);
+    if (r >= 0 || !g_page.module || g_page.app != app || !(a[0] & 1)) return r;
+    // 9199's page doesn't want to: 17559's instead, loaded the way xam does it
+    HANDLE module = g_page.module;
+    if (g_now) Failed_(g_now);
+    g_now = NULL;
+    SetMark(app, NULL);
+    PageGone(true);
+    *(Proc*)(app + 12) = NULL;
+    *(HANDLE*)(app + 8) = NULL;
+    XexUnloadImage(module);
+    DWORD size;
+    LONG l = ((int (*)(const char*, DWORD*))0x817F5818)((const char*)app + 0x20, &size) >= 0 ? ((LONG (*)(BYTE*))0x816BC5C0)(app)
+        : XexLoadImage((const char*)app + 0x20, 0x40000008, ((DWORD (*)())0x816E0250)(), (HANDLE*)(app + 8));
+    if (l < 0) return l | 0x10000000;
+    a[2] = *(DWORD*)(app + 8);
+    b[0] = 0;
+    return send(app, message, a, b);
+}
+static LONG UnloadHook(HANDLE module)
+{
+    if (!module) return 0;                  // OpenHook found nothing to put in its place
+    bool ours = module == g_page.module;
+    if (ours) PageGone(true);
+    LONG r = XexUnloadImage(module);
+    if (ours) LogNotify(0xE9000015, r, MmIsAddressValid((void*)0x90100000));
+    return r;
+}
+
+// ---- installing ----
+static const struct { DWORD at, original; void* to; DWORD call; } kHooks[] = {
+    { 0x817E1CF0, 0x7D8802A6, (void*)PrefixHook, 0 }, { 0x817C4A58, 0x7CC83378, (void*)SceneCreate, 0 },
+    { 0x816CE4A0, 0x4BFC5969, (void*)OpeningHook, 1 }, { 0x816CE3B4, 0x4BFFB705, (void*)ClosedHook, 1 },
+    { 0x816CE5E8, 0x4BFD45A9, (void*)ShowingHook, 1 },
+    { 0x816BCD70, 0x48138AA9, (void*)SizeHook, 1 }, { 0x816BCDC8, 0x483B54ED, (void*)LoadHook, 1 },
+    { 0x816BCED8, 0x4BFE5CB9, (void*)OpenHook, 1 },
+    { 0x816BCF14, 0x483B5381, (void*)UnloadHook, 1 }, { 0x816BD010, 0x483B5285, (void*)UnloadHook, 1 },
+};
+#define HOOKS (sizeof(kHooks) / sizeof(kHooks[0]))
+#define STUBS 0x81A7F400                    // behind music.cpp's
+static bool Hook()
+{
+    int i;
+    for (i = 0; i < HOOKS; i++) if (*(DWORD*)kHooks[i].at != kHooks[i].original) return false;
+    for (i = 0; i < HOOKS * 4; i++) if (((const DWORD*)STUBS)[i]) return false;
+    for (i = 0; i < HOOKS; i++) {
+        DWORD s = STUBS + i * 16, to = (DWORD)kHooks[i].to;
+        XamPut(s, 0x3D600000 | (to >> 16));
+        XamPut(s + 4, 0x616B0000 | (to & 0xFFFF));
+        XamPut(s + 8, 0x7D6903A6);
+        XamPut(s + 12, 0x4E800420);
+    }
+    for (i = 0; i < HOOKS; i++) XamPut(kHooks[i].at, 0x48000000 | ((STUBS + i * 16 - kHooks[i].at) & 0x03FFFFFC) | kHooks[i].call);
+    return true;
 }
 
 static void Load(void*)                     // a xam task: the module belongs to the system, not to the dash
@@ -378,32 +631,31 @@ static void Load(void*)                     // a xam task: the module belongs to
     const DWORD* stock = (const DWORD*)STOCK_PROC;
     for (int i = 0; i < 100 && !(stock[0] && stock[1]); i++) Sleep(100);
     if (stock[0] != STOCK_VALUE || !stock[1]) { LogNotify(0xE9000000, 1, stock[0]); return; }
-    LONG r = XexLoadImage("\\Device\\Harddisk0\\Partition1\\NXEfix\\guide.xex", 8, 0, &g_module);
+    LONG r = XexLoadImage(FOLDER "guide.xex", 8, 0, &g_module);
     LogNotify(0xE9000000, r, (DWORD)g_module);
     if (r < 0) return;
-    int missing = Connect();
+    int missing = Connect(g_module, kPages[0].shims, kPages[0].count, false);
     if (missing) { LogNotify(0xE9000006, missing, 0); return; }
-    int ok = ((int (*)(HANDLE, DWORD, DWORD))((const DWORD*)IMPORTS)[1])(g_module, 1, 0);       // its DllMain
+    int ok = Main(g_module, 1);
     LogNotify(0xE9000007, ok, (DWORD)g_nxe);
     if (!ok || !g_nxe) return;
-    WCHAR file[64];
-    DynamicLocator(0, g_module, L"", L"", file, 64);
-    wcsncpy(g_ours, file, wcschr(file, ',') + 1 - file);
-    if (!Hook(0x817E1CF0, 0x7D8802A6, 0x81A7F400, PrefixHook) || !Hook(0x817C4A58, 0x7CC83378, 0x81A7F410, SceneCreate) ||
-        !Hook(0x816CE4A0, 0x4BFC5969, 0x81A7F420, OpeningHook, 1) || !Hook(0x816CE3B4, 0x4BFFB705, 0x81A7F430, ClosedHook, 1)) {
-        LogNotify(0xE9000006, 0, 1);
-        return;
-    }
+    Locator(g_module, g_ours[0]);
     g_stock = (Proc)stock[0];
-    g_ready = true;
+    if (!Hook()) { LogNotify(0xE9000006, 0, 1); return; }
     XamPut(STOCK_PROC, (DWORD)GuideProc);
+    g_ready = true;
 }
 
 // Once per power-on, from a thread that can do file I/O
 void GuideStart()
 {
     MusicScanLink();
-    if (GetFileAttributesA("PrsmM:\\NXEfix\\guide.xex") == (DWORD)-1) return;
+    for (int i = 0; i < PAGES; i++) {
+        char path[64] = "PrsmM:\\NXEfix\\";
+        strcat(strcat(path, kPages[i].file), ".xex");
+        g_there[i] = GetFileAttributesA(path) != (DWORD)-1;
+    }
+    if (!g_there[0]) return;                // the skin is in there
     DWORD attributes[2] = { 0x04000000, 0 };
     HANDLE task = NULL;
     LONG r = ((LONG (*)(void (*)(void*), void*, const DWORD*, HANDLE*))0x816BA440)(Load, NULL, attributes, &task);

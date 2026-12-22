@@ -9,6 +9,7 @@
 
 struct KSTR { USHORT len, max; const char* buf; };
 extern "C" {
+    int KeGetCurrentProcessType();
     void RtlInitAnsiString(KSTR*, const char*);
     LONG ObCreateSymbolicLink(KSTR*, KSTR*);
     LONG KeDelayExecutionThread(int, int, LARGE_INTEGER*);
@@ -400,6 +401,8 @@ static void Link()                                  // ROOT; goes away with the 
     RtlInitAnsiString(&link, "\\??\\PrsmP:");
     RtlInitAnsiString(&device, "\\Device\\Harddisk0\\Partition1");
     ObCreateSymbolicLink(&link, &device);
+    RtlInitAnsiString(&link, "\\System??\\PrsmP:");       // the Guide's thread is a system one: it looks here
+    ObCreateSymbolicLink(&link, &device);
 }
 
 static DWORD WINAPI Generate(LPVOID)
@@ -483,6 +486,8 @@ bool PackageLaunch(const char* name)
         p = Cat(p, g_games[i].name);
         Cat(p, "\\default.xex");
         Link();                                     // Generate ran once, maybe in an earlier run of the dash
+        // XLaunchNewImage never comes back: it ends with the title it was called in. The Guide's thread isn't the title's
+        if (KeGetCurrentProcessType() == 2) return ((LONG (*)(const char*, DWORD))0x816A1820)(path, 0) >= 0;     // 420 XamLoaderLaunchTitle
         XLaunchNewImage(path, 0);
         return true;
     }

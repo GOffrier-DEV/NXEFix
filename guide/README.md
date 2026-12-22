@@ -22,3 +22,10 @@ The scripts were written in a work folder and still have its relative paths.
 What changed between 9199 and 17559 and is handled: `XUIClass` (two members), `AsyncTaskManager` (+4), the open parameters
 (one more word in front), `XuiControl` (two properties in the middle), XUI message 5 is now 6, `XM_GET_CURSEL` has 28 bytes,
 `XamFormatTimeString`/`XamFormatDateString` lost their first argument, the marketplace request 0x5804C is gone.
+
+## The other system pages
+`mkpage.py NAME` builds one of 9199's page programs (friends, gamerprofile, quickchat, voicemail, feedback, ..) into
+`HDD:\NXEfix\name.xex`: same address, no imports, pages in 17559's format, the word patches from `patches\NAME.py`. The loader in
+`..\guide.cpp` gives them to xam in place of 17559's programs (`..\guide_pages.inl`), with each page's changed calls in
+`..\pages\`. `patches\NAME.md` has how a page is opened in both versions. A missing or failing file means 17559's page.
+Party and XMsgr are services, not pages: 17559 runs its own party service, `..\pages\messenger.inl` answers for the messenger.
