@@ -84,7 +84,7 @@ CXX = COMMON + ['-std=c++14', '-fno-exceptions', '-fno-rtti', '-fno-unwind-table
 BEARSSL = COMMON + ['-std=c11'] + PICOLIBC + ['-I' + ROOT + r'\deps\bearssl\inc', '-I' + ROOT + r'\deps\bearssl\src', '-DBR_64=0', '-DBR_USE_UNIX_TIME=0',
     '-DBR_USE_WIN32_TIME=0', '-DBR_USE_URANDOM=0', '-DBR_USE_GETENTROPY=0', '-DBR_RDRAND=0']
 
-LIBOPUS = COMMON + ['-std=c11', '-fno-math-errno', '-DHAVE_CONFIG_H', '-I' + ROOT + r'\port\xbox360\opus'] + PICOLIBC + [
+LIBOPUS = COMMON + ['-std=c11', '-fno-math-errno', '-fno-inline-functions', '-DHAVE_CONFIG_H', '-I' + ROOT + r'\port\xbox360\opus'] + PICOLIBC + [
     '-I' + os.path.join(OPUSDIR, d) for d in ('include', 'celt', 'silk', r'silk\float', 'src', '')]
 
 jobs, objects, archive, opus_objects = [], [], [], []

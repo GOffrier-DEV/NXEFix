@@ -23,7 +23,7 @@ The build stops when the image has a path or user name of this machine, C stdio,
 
 ## How it is put together
 
-- `cdrip.cpp`: the interface and one thread that leads through disc, lookup and ripping; `names.h`: file names FATX takes
+- `cdrip.cpp`: the interface and one thread that leads through disc, lookup and ripping (the drive on hardware thread 5; Opus in pieces of six seconds on 2, 3 and 4); `names.h`: file names FATX takes
 - `module.cpp`, `text.h`, `compat.h`: entry point, a heap that is created with the module and goes with it, and the few C library functions that
   the objects need. No thread local storage, no static constructors, no C stdio: files are only touched with CreateFile, WriteFile and so on
 - clang objects are linked to one (`ld.lld -r`), converted by `../codec/elf2coff.py` and linked by the XDK as a DLL of the title at 9E000000:

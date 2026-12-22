@@ -8,7 +8,7 @@
 #include <string.h>
 #include "names.h"
 
-enum { READ_THREAD = 5, ENCODE_THREAD = 4 };        // hardware threads: the dash draws on core 0
+enum { READ_THREAD = 5, ENCODE_THREAD = 4, OPUS_THREADS = 1 << 2 | 1 << 3 | 1 << 4 };      // hardware threads: the dash draws on core 0
 enum { MOST = 64, ASK = -2, NOBODY = -1, SMALL = 0, LARGE = 1 };
 
 struct CdRip {
@@ -388,9 +388,13 @@ static HRESULT Rip(CdRip* r, Plan& p)
     bool madeRoot, madeArtist = false, madeAlbum = false;
     HRESULT hr = Folder(r->root, &madeRoot);
     if (hr != S_OK) return hr;
-    // One name for whatever is being written: after a power cut the next start finds it again
+    // One name for whatever is being written, and one with a 2 for the next song, which begins while this one is finished:
+    // after a power cut the next start finds them again
     sprintf_s(p.partial, sizeof(p.partial), "%s\\cdrip.part", r->root);
+    char second[MAX_PATH + 1];
+    sprintf_s(second, sizeof(second), "%s2", p.partial);
     DeleteFileA(p.partial);
+    DeleteFileA(second);
     ULARGE_INTEGER room;
     const ULONGLONG need = r->format == CDRIP_WAV ? sectors * 2352 : r->format == CDRIP_OPUS ? sectors * 320 : 0;
     if (GetDiskFreeSpaceExA(r->root, &room, NULL, NULL) && room.QuadPart < need) return HRESULT_FROM_WIN32(ERROR_DISK_FULL);
@@ -421,7 +425,8 @@ static HRESULT Rip(CdRip* r, Plan& p)
         p.plan.tracks = p.tracks;
         p.plan.track_count = count;
         p.plan.read_processor = READ_THREAD;
-        p.plan.encode_processor = ENCODE_THREAD;
+        p.plan.encode_processor = ENCODE_THREAD;      // never the reader's: the drive would wait for it
+        p.plan.opus_processors = OPUS_THREADS;
         p.plan.partial_path = p.partial;
         Lock lock(r);
         hr = r->cancel ? S_FALSE : disc360_cd_extract_open_plan(&r->toc, &p.plan, &r->job);
@@ -434,7 +439,8 @@ static HRESULT Rip(CdRip* r, Plan& p)
                 Lock lock(r);
                 disc360_cd_extract_get_state(r->job, &s);
                 r->state.track = s.track;
-                r->state.trackPercent = s.track_percent;
+                // the drive is at the next song already while this one is finished
+                r->state.trackPercent = s.track && s.completed_tracks < count && s.track != p.tracks[s.completed_tracks].number ? 99 : s.track_percent;
                 r->state.discPercent = s.disc_percent;
                 while (r->reports < s.completed_tracks &&
                     disc360_cd_extract_get_track_report(r->job, r->reports, &r->report[r->reports]) == S_OK) r->reports++;
