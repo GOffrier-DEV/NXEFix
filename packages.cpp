@@ -1,6 +1,6 @@
 // Fake NXE entries for the games in HDD:\Games, in the style of Shortcut 360.
-// Each game folder gets a header-only STFS package (type 0x80000) named PRISM_<hash of the folder name> under
-// Content\0000000000000000\<title id>\00080000. The dash lists it as a game (see dashftp.cpp) with the game's own
+// Each game folder gets a header-only STFS package (type 0x7000) named PRISM_<hash of the folder name> under
+// Content\0000000000000000\<title id>\00007000. The dash lists it as a game (see dashftp.cpp) with the game's own
 // icon, and the launch hook starts the real default.xex. A package is written once; packages whose game is gone
 // are deleted at the next boot.
 #include "plugin.h"
@@ -275,7 +275,7 @@ static void BuildPackage(BYTE* t, const char* name, DWORD titleId, DWORD mediaId
     memcpy(t, "LIVE", 4);
     memset(t + 0x22C, 0xFF, 8);                     // license: unrestricted
     P32(t + 0x340, 0xAD0E);
-    P32(t + 0x344, 0x80000);                        // content type
+    P32(t + 0x344, 0x7000);                         // content type
     P32(t + 0x348, 2);
     P32(t + 0x350, 0x2000);
     P32(t + 0x354, mediaId);
@@ -322,14 +322,14 @@ static void Flush()
 void PkNote(char c);
 static void Dbg(char c) { if (g_dn < 590) g_dbg[g_dn++] = c; if (c == 'w' || c == 'f' || c == 'x' || c == 'E' || c == '!' || c == 'W' || c == 'S') Flush(); }
 
-static void Dirs(char* path, DWORD titleId)         // ROOT Content\0000000000000000\<tid>\00080000\ ; returns the end
+static void Dirs(char* path, DWORD titleId)         // ROOT Content\0000000000000000\<tid>\00007000\ ; returns the end
 {
     char* p = Cat(path, ROOT "Content\\0000000000000000\\");
     Hex8(p, titleId);
     p += 8;
     *p = 0;
     CreateDirectoryA(path, NULL);
-    p = Cat(p, "\\00080000");
+    p = Cat(p, "\\00007000");
     CreateDirectoryA(path, NULL);
     *p++ = '\\';
     *p = 0;
@@ -392,7 +392,7 @@ static void Sweep()
         if (!(tid.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) || tid.cFileName[0] == '.') continue;
         char* p = Cat(pattern, ROOT "Content\\0000000000000000\\");
         p = Cat(p, tid.cFileName);
-        p = Cat(p, "\\00080000\\");
+        p = Cat(p, "\\00007000\\");
         char* dir = p;
         Cat(p, "*");
         HANDLE hf = FindFirstFileA(pattern, &file);
@@ -466,7 +466,7 @@ static DWORD WINAPI Generate(LPVOID)
         for (int dev = 0; dev < 2; dev++) {
             DWORD cb = 0, got = 0, ours = 0, total = 0;
             HANDLE he = NULL;
-            int r = ((CreateEnum)0x92741b54)(0xFF, dev ? 1 : 0, 0x80000, 0, 40, &cb, &he);
+            int r = ((CreateEnum)0x92741b54)(0xFF, dev ? 1 : 0, 0x7000, 0, 40, &cb, &he);
             Dbg(dev ? 'D' : 'Z'); Dbg(kHex[(r >> 4) & 15]); Dbg(kHex[r & 15]);
             if (r == 0 && he) {
                 DWORD er = ((EnumFn)0x92740824)(he, 0, buf, cb, &got, NULL);
@@ -492,7 +492,9 @@ void PackagesStart()
     HANDLE t = CreateThread(NULL, 0x10000, Generate, NULL, 0, &id);
     g_ptrace[1] = (DWORD)t;
     g_ptrace[4] = GetLastError();
+    LogNotify(0xE1000000, 0, 0);
     if (t) { g_ptrace[3] = WaitForSingleObject(t, 60000); CloseHandle(t); if (g_ptrace[3]) Dbg('#'); }
+    LogNotify(0xE1000001, 0, 0);
 }
 
 // the dash is launching one of our packages: start the game folder it stands for
@@ -500,25 +502,20 @@ bool PackageLaunch(const char* name)
 {
     if (memcmp(name, PREFIX, 6) || strlen(name) != 14) return false;
     DWORD want = ParseHex8(name + 6);
-    WIN32_FIND_DATAA fd;
-    HANDLE h = FindFirstFileA(ROOT "Games\\*", &fd);
-    if (h == INVALID_HANDLE_VALUE) return false;
-    bool found = false;
-    char path[300];
-    do {
-        if ((fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) && fd.cFileName[0] != '.' && Fnv(fd.cFileName) == want) {
-            char* p = Cat(path, "\\Device\\Harddisk0\\Partition1\\Games\\");
-            p = Cat(p, fd.cFileName);
-            Cat(p, "\\default.xex");
-            found = true;
-            break;
-        }
-    } while (FindNextFileA(h, &fd));
-    FindClose(h);
-    if (found) XLaunchNewImage(path, 0);
-    return found;
+    // from the list Generate made: file I/O doesn't work on the dash's thread
+    for (int i = 0; i < g_count; i++) {
+        if (g_games[i].hash != want) continue;
+        char path[300];
+        // not a \Device path: XLaunchNewImage makes xam drop any path starting with a backslash and boot the
+        // default dash instead (0x816A0E5C)
+        char* p = Cat(path, ROOT "Games\\");
+        p = Cat(p, g_games[i].name);
+        Cat(p, "\\default.xex");
+        XLaunchNewImage(path, 0);
+        return true;
+    }
+    return false;
 }
-
 
 static DWORD WINAPI FlushThread(LPVOID) { Flush(); return 0; }
 void PkNote(char c)

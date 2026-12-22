@@ -12,3 +12,4 @@ void NotifyLogStart();
 void PackagesStart();
 void PkNote(char c);
 bool PackageLaunch(const char* name);   // starts the game folder a PRISM_ package stands for
+extern "C" void LogNotify(DWORD id, DWORD param, DWORD caller);

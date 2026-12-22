@@ -213,6 +213,36 @@ extern "C" {
     void MmSetAddressProtect(void*, DWORD, DWORD);
 }
 
+// The dash's boot state, logged on change as id 0xE000000n (n the index here), param the new value.
+static const DWORD kWatch[] = {
+    0x92800F7C,     // DashLoading state: 1 logon queue, 2 channels, 3 embedded page, 4 homepage.xml, 5 done
+    0x92800F60,     // logon queue flush status (997 while pending)
+    0x92828BF4,     // channel manager state
+    0x92828CEC,     // Live flag
+    0x92828CF0,     // homepage.xml failed, use the embedded page
+};
+extern "C" char* ExLoadedImageName;
+static void WatchBoot()
+{
+    // running image, id 0xE3000000: param the first 4 characters of the file name, caller the last 4 before it
+    static DWORD image, dir;
+    char* name = ExLoadedImageName;
+    if (MmIsAddressValid(name) && name[0]) {
+        int slash = 0;
+        for (int i = 0; i < 255 && name[i]; i++) if (name[i] == '\\') slash = i;
+        DWORD f = 0, d = 0;
+        for (int i = 1; i <= 4; i++) f = f << 8 | (BYTE)name[slash + i];
+        for (int i = slash > 4 ? slash - 4 : 0; i < slash; i++) d = d << 8 | (BYTE)name[i];
+        if (f != image || d != dir) { image = f; dir = d; LogNotify(0xE3000000, f, d); }
+    }
+    static DWORD last[5];
+    for (int i = 0; i < 5; i++) {
+        if (!MmIsAddressValid((void*)kWatch[i])) continue;
+        DWORD v = *(volatile DWORD*)kWatch[i];
+        if (v != last[i]) { last[i] = v; LogNotify(0xE0000000 | i, v, 0); }
+    }
+}
+
 static DWORD WINAPI Hooker(LPVOID)
 {
     LARGE_INTEGER delay;
@@ -231,6 +261,7 @@ static DWORD WINAPI Hooker(LPVOID)
             __emit(0x4C00012C);
             if (protect) MmSetAddressProtect(p, 4, protect);
         }
+        WatchBoot();
         KeDelayExecutionThread(0, FALSE, &delay);
     }
 }
@@ -270,7 +301,11 @@ void NotifyLogStart()
 {
     HANDLE hookThread;
     DWORD hookId;
-    ExCreateThread(&hookThread, 0x4000, &hookId, NULL, Hooker, NULL, 2);
+    if ((LONG)ExCreateThread(&hookThread, 0x4000, &hookId, NULL, Hooker, NULL, 2 | CREATE_SUSPENDED) >= 0) {
+        XSetThreadProcessor(hookThread, 5);     // away from the boot core, or it sees nothing while the dash loads
+        SetThreadPriority(hookThread, THREAD_PRIORITY_HIGHEST);
+        ResumeThread(hookThread);
+    }
     DWORD* f = SITE;
     DWORD hook = (DWORD)BroadcastHook;
     if (f[0] != 0x483C8EF9 || f[1] != 0x93E10050 || f[2] != 0x3D6081AA || f[3] != 0x3BEB06F4) return;

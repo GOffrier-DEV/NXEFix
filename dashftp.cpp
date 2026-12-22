@@ -576,6 +576,55 @@ typedef int (*Enum8)(DWORD, DWORD, DWORD, DWORD, DWORD, DWORD, DWORD, DWORD);
 ENUM_HOOK(EnumAggHook, 0x92741204)      // XamContentAggregateCreateEnumerator
 ENUM_HOOK(EnumCreateHook, 0x92741b54)   // XamContentCreateEnumerator
 ENUM_HOOK(EnumIntHook, 0x92741904)      // XamContentCreateEnumeratorInternal
+// ---- no wait for Xbox Live at boot ----
+// The dash holds its loading screen until xam's logon queue is empty, which on 17559 takes two full Live logons (27 s
+// measured). It now comes up on its embedded home page as if offline, and gets the sign-in event once the first
+// channel page runs; from there the stock code switches to the Live home page.
+static volatile bool g_liveSync;
+#define ChannelEvent ((int (*)(int, void*, int))0x922C9AA8)
+#define ChannelState (*(volatile int*)0x92828BF4)
+#define ChannelReady (ChannelState >= 2 && *(void* volatile*)0x92828CE8)    // up, with a current page
+
+// A failed homepage.xml download (1; 2 is off by configuration) blocks another try for 15 minutes, even after Live
+// went down and came back. Forget it while offline.
+static void ForgetHomeFailure()
+{
+    if (!*(volatile int*)0x92828CEC && *(volatile int*)0x92828CF0 == 1) *(volatile int*)0x92828CF0 = 0;
+}
+static void ChannelTickHook(void* manager)      // the channel page's 20 ms timer
+{
+    ((void (*)(void*))0x922CE690)(manager);
+    if (g_liveSync && ChannelReady) {
+        g_liveSync = false;
+        LogNotify(0xE4000000, *(volatile DWORD*)0x92828CEC, *(volatile DWORD*)0x92800F84);     // caller: launch data type
+        // as sub_92141DA0 sends it: the handler reads the XUID through the pointer
+        DWORD user = *(volatile DWORD*)(0x92800DF8 + 300);
+        ULONGLONG xuid = 0;
+        ((int (*)(DWORD, DWORD, ULONGLONG*))0x92740784)(user, 1, &xuid);    // XamUserGetXUID
+        ForgetHomeFailure();
+        ChannelEvent(2, &xuid, XUserGetSigninState(user));      // sign-in changed; does nothing if Live is still down
+    }
+}
+// The sign-in handler's event to the channel manager. While the manager starts it would set the Live flag
+// without queuing the Live page, and the dash would wait for that page forever; ChannelTickHook sends it later.
+static int SignInEventHook(int event, void* xuid, int state)
+{
+    if (ChannelState > 0 && !ChannelReady) {
+        g_liveSync = true;
+        LogNotify(0xE4000001, state, 0);
+        return 0;
+    }
+    ForgetHomeFailure();
+    return ChannelEvent(event, xuid, state);
+}
+struct Word { DWORD at, original, value; };
+static const Word kWords[] = {
+    { 0x9214287C, 0x396B0003, 0x39600003 },     // always wait for the embedded page, never for homepage.xml
+    { 0x922CE63C, 0x4BE70C3D, 0x38600000 },     // the channel manager starts offline
+    { 0x92141F40, 0x485FE8A5, 0x60000000 },     // no XamUserFlushLogonQueue; its status stays 0, done. Last on purpose
+};
+#define WORDS (sizeof(kWords) / sizeof(kWords[0]))
+
 struct Patch { DWORD at, original; void* hook; };
 
 static const Patch kPatches[] = {
@@ -592,42 +641,10 @@ static const Patch kPatches[] = {
     { 0x92527C7C, 0x48219589, (void*)EnumAggHook },
     { 0x9249BF60, 0x482A5BF4, (void*)EnumCreateHook },
     { 0x922C04A4, 0x48481461, (void*)EnumIntHook },
+    { 0x922D81D0, 0x4BFF64C1, (void*)ChannelTickHook },
+    { 0x92141E2C, 0x48187C7D, (void*)SignInEventHook },
 };
 #define PATCHES (sizeof(kPatches) / sizeof(kPatches[0]))
-
-// ---- our game packages count as games, not demos ----
-// The packages are 0x80000 (demo) content because only that type launches without the disc prompt and takes its icon
-// from the package header. The memory/games filter (sub_9226EC40) sorts by type, so for packages we made (file name
-// "PRISM...") the games filter accepts 0x80000 and the demos filter rejects it. Real demos are untouched.
-#define OUR_PREFIX "PRISM"
-static bool IsOurs(void* item)
-{
-    BYTE* c = (BYTE*)((int (*)(void*))0x92278DC8)(item);        // the item's installed copy
-    return c && MmIsAddressValid(c + 264) && !memcmp(c + 264, OUR_PREFIX, 5);
-}
-static int GamesFilterHook(void* item)
-{
-    DWORD type = *(DWORD*)((BYTE*)item + 16);
-    return type == 0x40000 || (type == 0x80000 && IsOurs(item));
-}
-static int DemosFilterHook(void* item)
-{
-    if (*(DWORD*)((BYTE*)item + 16) == 0x80000) return !IsOurs(item);
-    return ((int (*)(void*))0x9226CF18)(item) & 0xFF;
-}
-
-// value is written as is; with call set, it becomes a bl to that function
-struct Raw { DWORD at, original, value; void* call; };
-static const Raw kRaw[] = {
-    { 0x9226ECC4, 0x3D400004, 0x7C832378, 0 },                  // games filter:  mr r3, r4
-    { 0x9226ECC8, 0x7F0B5040, 0, (void*)GamesFilterHook },      //                bl GamesFilterHook
-    { 0x9226ECCC, 0x39600000, 0x7C6B1B78, 0 },                  //                mr r11, r3
-    { 0x9226ECD0, 0x409A0008, 0x48000008, 0 },                  //                b loc_9226ECD8
-    { 0x9226ECE4, 0x3D400008, 0x7C832378, 0 },                  // demos filter:  mr r3, r4
-    { 0x9226ECE8, 0x7F0B5040, 0, (void*)DemosFilterHook },      //                bl DemosFilterHook
-    { 0x9226ECEC, 0x419AFFE8, 0x4800000C, 0 },                  //                b loc_9226ECF8
-};
-#define RAWS (sizeof(kRaw) / sizeof(kRaw[0]))
 
 static void Poke(DWORD at, DWORD value)
 {
@@ -647,8 +664,8 @@ static bool DashIsStock()
 {
     for (int i = 0; i < PATCHES; ++i)
         if (!MmIsAddressValid((void*)kPatches[i].at) || *(DWORD*)kPatches[i].at != kPatches[i].original) return false;
-    for (int i = 0; i < RAWS; ++i)
-        if (!MmIsAddressValid((void*)kRaw[i].at) || *(DWORD*)kRaw[i].at != kRaw[i].original) return false;
+    for (int i = 0; i < WORDS; ++i)
+        if (!MmIsAddressValid((void*)kWords[i].at) || *(DWORD*)kWords[i].at != kWords[i].original) return false;
     return MmIsAddressValid(CHANNEL) && MmIsAddressValid(CHANNEL + CHANNEL_SIZE - 1) && !memcmp(CHANNEL, "<?xml", 5) &&
         !memcmp(CHANNEL + CHANNEL_SIZE - 15, "</channeldef>\r\n", 15);
 }
@@ -659,12 +676,12 @@ static volatile bool g_tileDone;
 static void AddTileOnce(bool dashThread)
 {
     static volatile bool pk;
-    if (!g_tileDone) { g_tileDone = true; AddTile(); }   // the tile first: it must never wait on the packages
+    if (!g_tileDone) { g_tileDone = true; LogNotify(0xE2000000, dashThread, 0); AddTile(); }   // the tile first: it must never wait on the packages
     if (dashThread && !pk) { pk = true; PackagesStart(); }
 }
 static int XmlParseHook(void* ctx, char* buf, int size)
 {
-    if (buf == CHANNEL) AddTileOnce(true);
+    if (buf == CHANNEL) { LogNotify(0xE2000010, 0, 0); AddTileOnce(true); }
     return ((int (*)(void*, char*, int))0x92527700)(ctx, buf, size);
 }
 
@@ -676,15 +693,13 @@ static DWORD WINAPI Watch(LPVOID)
         if (DashIsStock()) {
             g_tileDone = false;
             AddTileOnce(false);
+            g_liveSync = true;
             for (int i = 0; i < PATCHES; ++i) {
                 const Patch& patch = kPatches[i];
                 // b / bl to the hook, keeping the link bit
                 Poke(patch.at, 0x48000000 | (((DWORD)patch.hook - patch.at) & 0x03FFFFFC) | (patch.original & 1));
             }
-            for (int i = 0; i < RAWS; ++i) {
-                const Raw& r = kRaw[i];
-                Poke(r.at, r.call ? (0x48000001 | (((DWORD)r.call - r.at) & 0x03FFFFFC)) : r.value);
-            }
+            for (int i = 0; i < WORDS; ++i) Poke(kWords[i].at, kWords[i].value);
         }
         KeDelayExecutionThread(0, FALSE, &delay);
     }
@@ -694,5 +709,10 @@ void DashStartPatcher()
 {
     HANDLE thread;
     DWORD id;
-    ExCreateThread(&thread, 0x4000, &id, NULL, Watch, NULL, 2);     // 2: system thread
+    // On its own core and above the dash: sharing the boot core at normal priority it got no time while the dash
+    // loaded, and the tile came after the channel had been read.
+    if ((LONG)ExCreateThread(&thread, 0x4000, &id, NULL, Watch, NULL, 2 | CREATE_SUSPENDED) < 0) return;     // 2: system thread
+    XSetThreadProcessor(thread, 4);
+    SetThreadPriority(thread, THREAD_PRIORITY_HIGHEST);
+    ResumeThread(thread);
 }
