@@ -10,7 +10,9 @@ DWORD FtpBytes();                   // data moved so far (wraps)
 void DashStartPatcher();
 void NotifyLogStart();
 void PackagesStart();
-void PkNote(char c);
+void PackagesReset();
+void MusicLink();
+void MusicStart();                      // HDD:\Music in the music library (music.cpp)
 bool PackageLaunch(const char* name);   // starts the game folder a PRISM_ package stands for
 void LiveStatus(DWORD status);          // Live connection status, from the notify hook
 extern "C" void LogNotify(DWORD id, DWORD param, DWORD caller);

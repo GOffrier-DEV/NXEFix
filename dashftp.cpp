@@ -572,7 +572,7 @@ static int LaunchHook(BYTE* item, const char* file)
 typedef int (*Enum8)(DWORD, DWORD, DWORD, DWORD, DWORD, DWORD, DWORD, DWORD);
 #define ENUM_HOOK(name, target) \
     static int name(DWORD a, DWORD b, DWORD c, DWORD d, DWORD e, DWORD f, DWORD g, DWORD h) \
-    { PackagesStart(); PkNote(#name[4]); int r = ((Enum8)(target))(a, b, c, d, e, f, g, h); PkNote(r ? '-' : '+'); return r; }
+    { PackagesStart(); return ((Enum8)(target))(a, b, c, d, e, f, g, h); }
 ENUM_HOOK(EnumAggHook, 0x92741204)      // XamContentAggregateCreateEnumerator
 ENUM_HOOK(EnumCreateHook, 0x92741b54)   // XamContentCreateEnumerator
 ENUM_HOOK(EnumIntHook, 0x92741904)      // XamContentCreateEnumeratorInternal
@@ -710,9 +710,8 @@ static bool DashIsStock()
 static volatile bool g_tileDone;
 static void AddTileOnce(bool dashThread)
 {
-    static volatile bool pk;
     if (!g_tileDone) { g_tileDone = true; LogNotify(0xE2000000, dashThread, 0); AddTile(); }   // the tile first: it must never wait on the packages
-    if (dashThread && !pk) { pk = true; PackagesStart(); }
+    if (dashThread) PackagesStart();
 }
 static int XmlParseHook(void* ctx, char* buf, int size)
 {
@@ -724,8 +723,10 @@ static DWORD WINAPI Watch(LPVOID)
 {
     LARGE_INTEGER delay;
     delay.QuadPart = -100000;       // 10 ms: the tile must be in place before the dash reads its channel
+    MusicLink();
     for (;;) {
         if (DashIsStock()) {
+            PackagesReset();
             g_tileDone = false;
             AddTileOnce(false);
             g_liveSync = true;

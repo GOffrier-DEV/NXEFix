@@ -57,7 +57,6 @@ struct Xex {
     __declspec(align(16)) BYTE state[512];
 };
 
-static void Dbg(char c);
 static BYTE* AllocA(DWORD n) { return malloc(n); }       // pages: aligned for the crypto routines
 static void FreeA(BYTE* p) { free(p); }
 
@@ -170,10 +169,8 @@ static bool OpenXex(const char* path, Xex& x)
     memset(&x, 0, sizeof(x));
     x.file = CreateFileA(path, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, 0, NULL);
     if (x.file == INVALID_HANDLE_VALUE) return false;
-    Dbg('a');
     BYTE h[24];
     if (!ReadAt(x.file, 0, h, 24) || memcmp(h, "XEX2", 4)) return false;
-    Dbg('b');
     x.peoff = B32(h + 8);
     if (x.peoff < 0x200 || x.peoff > 0x10000) return false;
     x.hdr = (BYTE*)malloc(x.peoff);
@@ -204,20 +201,16 @@ static bool OpenXex(const char* path, Xex& x)
         else if (key == 0x2FF) res = val;
     }
     if (!x.titleId) return false;
-    Dbg('c');
     if (x.enc) {
         __declspec(align(16)) BYTE session[16];
         __declspec(align(16)) BYTE fk[16];
         memcpy(fk, x.hdr + sec + 0x150, 16);
         __declspec(align(16)) BYTE rk[16];
         memcpy(rk, kRetailKey, 16);
-        Dbg('k');
         XeCryptAesKey(x.state, rk);
-        Dbg('l');
         XeCryptAesEcb(x.state, fk, session, FALSE);
         XeCryptAesKey(x.state, session);
     }
-    Dbg('d');
     if (res) {
         char name[9];
         Hex8(name, x.titleId);
@@ -312,15 +305,7 @@ static bool Exists(const char* path) { return GetFileAttributesA(path) != INVALI
 struct Game { DWORD hash; bool have; char name[80]; };
 static Game g_games[MAX_GAMES];
 static int g_count;
-char g_dbg[600];
-int g_dn;
-static void Flush()
-{
-    HANDLE lf = CreateFileA("PrsmP:\\pkglog.txt", GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, 0, NULL);
-    if (lf != INVALID_HANDLE_VALUE) { DWORD w; WriteFile(lf, g_dbg, g_dn, &w, NULL); CloseHandle(lf); }
-}
-void PkNote(char c);
-static void Dbg(char c) { if (g_dn < 590) g_dbg[g_dn++] = c; if (c == 'w' || c == 'f' || c == 'x' || c == 'E' || c == '!' || c == 'W' || c == 'S') Flush(); }
+static int g_made;
 
 static void Dirs(char* path, DWORD titleId)         // ROOT Content\0000000000000000\<tid>\00007000\ ; returns the end
 {
@@ -344,14 +329,12 @@ static void Create(Game& g)
     char* p = Cat(path, ROOT "Games\\");
     p = Cat(p, g.name);
     Cat(p, "\\default.xex");
-    if (!OpenXex(path, x)) { Dbg('x'); goto done; }
-    Dbg('o');
+    if (!OpenXex(path, x)) goto done;
     pkg = (BYTE*)malloc(PKG_SIZE);
     icon = (BYTE*)malloc(THUMB_MAX);
-    if (!pkg || !icon) { Dbg('m'); goto done; }
+    if (!pkg || !icon) goto done;
     {
         DWORD len = TitleIcon(x, icon);
-        Dbg(len ? 'i' : 'n');
         BuildPackage(pkg, g.name, x.titleId, x.mediaId, icon, len);
         p = path;
         Dirs(path, x.titleId);
@@ -359,7 +342,6 @@ static void Create(Game& g)
         p = Cat(p, PREFIX);
         Hex8(p, g.hash);
         HANDLE f = CreateFileA(path, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, 0, NULL);
-        Dbg(f != INVALID_HANDLE_VALUE ? 'w' : 'f');
         if (f != INVALID_HANDLE_VALUE) {
             DWORD wrote;
             if (!WriteFile(f, pkg, PKG_SIZE, &wrote, NULL) || wrote != PKG_SIZE) { CloseHandle(f); DeleteFileA(path); }
@@ -370,7 +352,7 @@ static void Create(Game& g)
                 char* q = Cat(dev, "\\Device\\Harddisk0\\Partition1\\");
                 Cat(q, path + 7);
                 ((void (*)(int, const char*))0x81684E90)(0, dev);
-                Dbg('N');
+                g_made++;
             }
         }
     }
@@ -386,8 +368,7 @@ static void Sweep()
     char pattern[300], path[300];
     WIN32_FIND_DATAA tid, file;
     HANDLE ht = FindFirstFileA(ROOT "Content\\0000000000000000\\*", &tid);
-    if (ht == INVALID_HANDLE_VALUE) { Dbg('0'); return; }
-    Dbg('u');
+    if (ht == INVALID_HANDLE_VALUE) return;
     do {
         if (!(tid.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) || tid.cFileName[0] == '.') continue;
         char* p = Cat(pattern, ROOT "Content\\0000000000000000\\");
@@ -396,10 +377,8 @@ static void Sweep()
         char* dir = p;
         Cat(p, "*");
         HANDLE hf = FindFirstFileA(pattern, &file);
-        if (hf == INVALID_HANDLE_VALUE) { Dbg('-'); continue; }
-        Dbg('v');
+        if (hf == INVALID_HANDLE_VALUE) continue;
         do {
-            Dbg('y');
             bool mine = !memcmp(file.cFileName, PREFIX, 6) && strlen(file.cFileName) == 14;
             if (!mine && strcmp(file.cFileName, "SC360TEST")) continue;
             DWORD hash = mine ? ParseHex8(file.cFileName + 6) : 0;
@@ -415,23 +394,23 @@ static void Sweep()
     FindClose(ht);
 }
 
-volatile DWORD g_ptrace[8];
-static DWORD WINAPI Generate(LPVOID)
+static void Link()                                  // ROOT; goes away with the title that made it
 {
-    g_ptrace[2]++;
-    DWORD t0 = GetTickCount();
     KSTR link, device;
-    LARGE_INTEGER delay;
-    g_count = 0;
-    g_dn = 0;
     RtlInitAnsiString(&link, "\\??\\PrsmP:");
     RtlInitAnsiString(&device, "\\Device\\Harddisk0\\Partition1");
     ObCreateSymbolicLink(&link, &device);
-    Dbg('T');
+}
+
+static DWORD WINAPI Generate(LPVOID)
+{
+    LARGE_INTEGER delay;
+    g_count = 0;
+    g_made = 0;
+    Link();
     delay.QuadPart = -10000000;                     // 1 s
-    for (int i = 0; i < 120 && !Exists(ROOT "Content"); i++) { if (i % 5 == 0) Dbg('.'); KeDelayExecutionThread(0, FALSE, &delay); }
-    Dbg('M');
-    if (!Exists(ROOT "Content")) { Dbg('!'); return 0; }
+    for (int i = 0; i < 15 && !Exists(ROOT "Content"); i++) KeDelayExecutionThread(0, FALSE, &delay);
+    if (!Exists(ROOT "Content")) return 0;
     WIN32_FIND_DATAA fd;
     HANDLE h = FindFirstFileA(ROOT "Games\\*", &fd);
     if (h != INVALID_HANDLE_VALUE) {
@@ -450,51 +429,42 @@ static DWORD WINAPI Generate(LPVOID)
         } while (FindNextFileA(h, &fd));
         FindClose(h);
     }
-    Dbg('S');
     Sweep();
-    Dbg('W');
     for (int i = 0; i < g_count; i++)
         if (!g_games[i].have) Create(g_games[i]);
-    {
-        DWORD ms = GetTickCount() - t0;
-        Dbg('E');
-        for (int i = 3; i >= 0; i--) Dbg(kHex[(ms >> (i * 4)) & 15]);   Flush();   // elapsed ms
-        // self check: does the xam enumerator see them now?
-        typedef int (*CreateEnum)(DWORD, DWORD, DWORD, DWORD, DWORD, DWORD*, HANDLE*);
-        typedef DWORD (*EnumFn)(HANDLE, DWORD, void*, DWORD, DWORD*, void*);
-        static BYTE buf[40 * 308];
-        for (int dev = 0; dev < 2; dev++) {
-            DWORD cb = 0, got = 0, ours = 0, total = 0;
-            HANDLE he = NULL;
-            int r = ((CreateEnum)0x92741b54)(0xFF, dev ? 1 : 0, 0x7000, 0, 40, &cb, &he);
-            Dbg(dev ? 'D' : 'Z'); Dbg(kHex[(r >> 4) & 15]); Dbg(kHex[r & 15]);
-            if (r == 0 && he) {
-                DWORD er = ((EnumFn)0x92740824)(he, 0, buf, cb, &got, NULL);
-                Dbg(kHex[(er >> 4) & 15]); Dbg(kHex[er & 15]);
-                for (DWORD i = 0; i < got; i++) { total++; if (!memcmp(buf + i * 308 + 264, PREFIX, 6)) ours++; }
-                Dbg(kHex[(total >> 4) & 15]); Dbg(kHex[total & 15]); Dbg(kHex[(ours >> 4) & 15]); Dbg(kHex[ours & 15]);
-                CloseHandle(he);
-            }
-        }
-        Flush();
-    }
+    MusicStart();
     return 0;
 }
 
+// 0 not run, 1 running, 2 done. Whoever comes first starts it; everyone waits until the packages are there.
+static volatile LONG g_state;
+static volatile DWORD g_worker;
 void PackagesStart()
 {
-    g_ptrace[0]++;
-    static bool once;
-    if (once) return;
-    once = true;
-    // a worker does the file work (the dash's own thread can't); the dash waits for it, bounded
-    DWORD id;
-    HANDLE t = CreateThread(NULL, 0x10000, Generate, NULL, 0, &id);
-    g_ptrace[1] = (DWORD)t;
-    g_ptrace[4] = GetLastError();
-    LogNotify(0xE1000000, 0, 0);
-    if (t) { g_ptrace[3] = WaitForSingleObject(t, 60000); CloseHandle(t); if (g_ptrace[3]) Dbg('#'); }
-    LogNotify(0xE1000001, 0, 0);
+    if (g_state == 2 || GetCurrentThreadId() == g_worker) return;
+    if (InterlockedCompareExchange(&g_state, 1, 0) == 0) {
+        LogNotify(0xE1000000, 0, 0);
+        // a worker does the file work: the dash's own thread can't
+        DWORD id;
+        HANDLE t = CreateThread(NULL, 0x10000, Generate, NULL, CREATE_SUSPENDED, &id);
+        if (t) {
+            g_worker = id;
+            ResumeThread(t);
+            WaitForSingleObject(t, 20000);
+            CloseHandle(t);
+        }
+        g_worker = 0;
+        g_state = 2;
+        LogNotify(0xE1000001, g_count, g_made);     // games, packages written
+    } else {
+        for (int i = 0; i < 2000 && g_state == 1; i++) Sleep(10);
+    }
+}
+
+// a new dash is starting: a run its predecessor didn't live to finish starts over
+void PackagesReset()
+{
+    if (g_state == 1) { g_worker = 0; g_state = 0; }
 }
 
 // the dash is launching one of our packages: start the game folder it stands for
@@ -511,18 +481,9 @@ bool PackageLaunch(const char* name)
         char* p = Cat(path, ROOT "Games\\");
         p = Cat(p, g_games[i].name);
         Cat(p, "\\default.xex");
+        Link();                                     // Generate ran once, maybe in an earlier run of the dash
         XLaunchNewImage(path, 0);
         return true;
     }
     return false;
-}
-
-static DWORD WINAPI FlushThread(LPVOID) { Flush(); return 0; }
-void PkNote(char c)
-{
-    if (g_dn < 590) g_dbg[g_dn++] = c;
-    if (c != '+' && c != '-') return;
-    DWORD id;
-    HANDLE t = CreateThread(NULL, 0x10000, FlushThread, NULL, 0, &id);
-    if (t) { WaitForSingleObject(t, 5000); CloseHandle(t); }
 }
