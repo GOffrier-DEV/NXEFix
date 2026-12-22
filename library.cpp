@@ -32,10 +32,12 @@ static int Cmp(const U16* a, const U16* b) { return ((int (*)(const U16*, const 
 static bool Same(const U16* a, const U16* b) { return !((int (*)(const U16*, const U16*, int))0x8186B520)(a, b, 39); }
 
 // ---- the index ----
+#define MOST 25000                          // what the dash's play list holds
 enum { ALBUM, ARTIST, GENRE, KINDS };       // item types 3, 4, 5 in xam
 struct Group {
     const U16* name;
     const U16* artist;                      // albums: the album's artist
+    DWORD hash;                             // of the name, see NameHash
     DWORD stock;                            // record id of the same thing in the database, or NONE
     int parent;                             // albums: artist group, -1 none
     int genre;
@@ -117,17 +119,25 @@ static bool Grow(void** list, int* room, int count, int size)
     return true;
 }
 
+static DWORD NameHash(const U16* s)         // equal for names that are the Same
+{
+    DWORD h = 0x811C9DC6;
+    for (int i = 0; i < 39 && s[i]; i++) h = (h ^ (s[i] >= 'a' && s[i] <= 'z' ? s[i] - 32 : s[i])) * 0x01000193;
+    return h;
+}
 static int FindGroup(Index* x, int kind, const U16* name, const U16* artist)
 {
     if (!name[0]) return -1;
     int i, n = x->groupCount[kind];
+    DWORD hash = NameHash(name);
     for (i = n - 1; i >= 0; i--) {
         const Group& g = x->groups[kind][i];
-        if (Same(g.name, name) && (kind != ALBUM || Same(g.artist, artist))) return i;
+        if (g.hash == hash && Same(g.name, name) && (kind != ALBUM || Same(g.artist, artist))) return i;
     }
     if (!Grow((void**)&x->groups[kind], &x->groupRoom[kind], n, sizeof(Group))) return -1;
     Group& g = x->groups[kind][n];
     memset(&g, 0, sizeof(g));
+    g.hash = hash;
     g.name = KeepText(x, name);
     g.artist = kind == ALBUM ? KeepText(x, artist) : g.name;
     g.stock = NONE;
@@ -157,13 +167,42 @@ static bool ToWide(const char* s, WCHAR* to, int room)      // false: not UTF-8 
 }
 
 struct Scan {
-    Index *x, *old;
+    Index *x, *old;                         // x NULL: only looks whether old still holds
+    int* table;                             // old's songs by path hash: index + 1, 0 free
+    DWORD tableMask;
+    int seen;
+    bool changed, failed;                   // failed: out of memory
     char path[300];                         // "PrsmM:\Music\" and what follows
     WCHAR wide[260];
     BYTE song[984];                         // xam's song record
 };
 #define SCAN_ROOT "PrsmM:\\Music\\"
 #define SCAN_SKIP (sizeof(SCAN_ROOT) - 1)
+
+static bool HashOld(Scan& s)
+{
+    DWORD n = 64;
+    while (n < (DWORD)s.old->count * 2) n *= 2;
+    s.table = (int*)malloc(n * 4);
+    if (!s.table) return false;
+    memset(s.table, 0, n * 4);
+    s.tableMask = n - 1;
+    for (int i = 0; i < s.old->count; i++) {
+        DWORD at = s.old->songs[i].hash & s.tableMask;
+        while (s.table[at]) at = (at + 1) & s.tableMask;
+        s.table[at] = i + 1;
+    }
+    return true;
+}
+static const Song* FindOld(const Scan& s, const Song& n, const char* path)      // the same file, unchanged
+{
+    if (!s.table) return NULL;
+    for (DWORD at = n.hash & s.tableMask; s.table[at]; at = (at + 1) & s.tableMask) {
+        const Song& o = s.old->songs[s.table[at] - 1];
+        if (o.hash == n.hash && o.size == n.size && o.time == n.time && !strcmp(o.path, path)) return &o;
+    }
+    return NULL;
+}
 
 static void AddFile(Scan& s, const WIN32_FIND_DATAA& fd)
 {
@@ -173,7 +212,6 @@ static void AddFile(Scan& s, const WIN32_FIND_DATAA& fd)
     const WCHAR* name = s.wide;
     for (const WCHAR* p = s.wide; *p; p++) if (*p == '\\') name = p + 1;
     if (!(MusicType(name) & 0xC)) return;                   // MP3, WMA and ours
-    if (x->count >= 8000 || !Grow((void**)&x->songs, &x->room, x->count, sizeof(Song))) return;
     Song n;
     memset(&n, 0, sizeof(n));
     n.size = fd.nFileSizeLow;
@@ -185,12 +223,10 @@ static void AddFile(Scan& s, const WIN32_FIND_DATAA& fd)
     U16 *title = (U16*)(s.song + 572), *performer = (U16*)(s.song + 652), *album = (U16*)(s.song + 732),
         *albumArtist = (U16*)(s.song + 812), *genre = (U16*)(s.song + 892);
     memset(s.song, 0, sizeof(s.song));
-    const Song* same = NULL;
-    if (s.old)
-        for (int i = 0; i < s.old->count && !same; i++) {
-            const Song& o = s.old->songs[i];
-            if (o.hash == n.hash && o.size == n.size && o.time == n.time && !strcmp(o.path, rel)) same = &o;
-        }
+    const Song* same = FindOld(s, n, rel);
+    if (++s.seen > MOST) return;
+    if (!x) { if (!same) s.changed = true; return; }
+    if (!Grow((void**)&x->songs, &x->room, x->count, sizeof(Song))) { s.failed = true; return; }
     if (same) {                             // unchanged: the tags are known
         n.ms = same->ms;
         n.track = same->track;
@@ -229,7 +265,7 @@ static void AddFile(Scan& s, const WIN32_FIND_DATAA& fd)
     n.path = (const char*)Keep(x, rel, length + 1);
     n.title = KeepText(x, title);
     n.performer = KeepText(x, performer);
-    if (!n.path || !n.title || !n.performer) return;
+    if (!n.path || !n.title || !n.performer) { s.failed = true; return; }
     n.in[ARTIST] = FindGroup(x, ARTIST, albumArtist, albumArtist);
     n.in[ALBUM] = FindGroup(x, ALBUM, album, albumArtist);
     n.in[GENRE] = FindGroup(x, GENRE, genre, genre);
@@ -244,7 +280,7 @@ static void AddFile(Scan& s, const WIN32_FIND_DATAA& fd)
 static void Walk(Scan& s, char* end)        // end: where names go in s.path
 {
     WIN32_FIND_DATAA fd;
-    if (end + 2 > s.path + sizeof(s.path)) return;
+    if (s.changed || s.failed || end + 2 > s.path + sizeof(s.path)) return;
     strcpy(end, "*");
     HANDLE h = FindFirstFileA(s.path, &fd);
     if (h == INVALID_HANDLE_VALUE) return;
@@ -256,7 +292,7 @@ static void Walk(Scan& s, char* end)        // end: where names go in s.path
             end[n] = '\\';
             Walk(s, end + n + 1);
         } else AddFile(s, fd);
-    } while (FindNextFileA(h, &fd));
+    } while (!s.changed && !s.failed && FindNextFileA(h, &fd));
     FindClose(h);
 }
 
@@ -325,47 +361,236 @@ static bool Arrange(Index* x)               // groups by name, songs by title
     return ok;
 }
 
-static bool Differs(const Index* a, const Index* b)
+// ---- the saved index ----
+// Header, the three group lists, the songs; strings are a length and the characters. Whatever doesn't check out is
+// thrown away: the files are read again.
+#define CACHE_FOLDER "PrsmM:\\NXEfix"
+#define CACHE        CACHE_FOLDER "\\music.idx"
+#define CACHE_NEW    CACHE_FOLDER "\\music.new"
+#define CACHE_MAGIC  0x504D4931             // PMI1: change it when tags are read differently
+struct File {
+    HANDLE h;
+    BYTE buf[4096];
+    DWORD at, have, sum;
+    bool bad;
+};
+static void Put(File& f, const void* p, DWORD n)
 {
-    if (!b || a->count != b->count) return true;
-    for (int i = 0; i < a->count; i++) {
-        const Song &s = a->songs[i], &t = b->songs[i];
-        if (s.hash != t.hash || s.size != t.size || s.time != t.time) return true;
+    const BYTE* b = (const BYTE*)p;
+    while (n--) {
+        if (f.at == sizeof(f.buf)) {
+            DWORD done;
+            if (!WriteFile(f.h, f.buf, f.at, &done, NULL) || done != f.at) f.bad = true;
+            f.at = 0;
+        }
+        f.sum = (f.sum ^ *b) * 0x01000193;
+        f.buf[f.at++] = *b++;
     }
-    return false;
+}
+static void Get(File& f, void* p, DWORD n)
+{
+    BYTE* b = (BYTE*)p;
+    while (n--) {
+        if (f.at == f.have) {
+            f.at = f.have = 0;
+            if (f.bad || !ReadFile(f.h, f.buf, sizeof(f.buf), &f.have, NULL) || !f.have) { f.bad = true; f.have = 0; memset(b, 0, n + 1); return; }
+        }
+        f.sum = (f.sum ^ f.buf[f.at]) * 0x01000193;
+        *b++ = f.buf[f.at++];
+    }
+}
+static void PutText(File& f, const U16* s)
+{
+    U16 n = 0;
+    while (s[n]) n++;
+    Put(f, &n, 2);
+    Put(f, s, n * 2);
+}
+static const U16* GetText(File& f, Index* x)
+{
+    U16 n = 0, t[40];
+    Get(f, &n, 2);
+    if (n > 39) { f.bad = true; n = 0; }
+    Get(f, t, n * 2);
+    t[n] = 0;
+    const U16* s = KeepText(x, t);
+    if (!s) f.bad = true;
+    return s;
+}
+
+static void Save(const Index* x)
+{
+    File* f = (File*)malloc(sizeof(File));
+    if (!f) return;
+    memset(f, 0, sizeof(File));
+    CreateDirectoryA(CACHE_FOLDER, NULL);
+    f->h = CreateFileA(CACHE_NEW, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, 0, NULL);
+    if (f->h != INVALID_HANDLE_VALUE) {
+        DWORD head[5] = { CACHE_MAGIC, x->count, x->groupCount[ALBUM], x->groupCount[ARTIST], x->groupCount[GENRE] };
+        int i, k;
+        Put(*f, head, sizeof(head));
+        for (k = 0; k < KINDS; k++)
+            for (i = 0; i < x->groupCount[k]; i++) {
+                const Group& g = x->groups[k][i];
+                int up[2] = { g.parent, g.genre };
+                PutText(*f, g.name);
+                PutText(*f, g.artist);
+                Put(*f, up, sizeof(up));
+            }
+        for (i = 0; i < x->count; i++) {
+            const Song& s = x->songs[i];
+            U16 n = (U16)strlen(s.path);
+            DWORD v[5] = { s.hash, s.size, s.time, s.ms, ((DWORD)s.track << 16) | s.format };
+            Put(*f, &n, 2);
+            Put(*f, s.path, n);
+            PutText(*f, s.title);
+            PutText(*f, s.performer);
+            Put(*f, v, sizeof(v));
+            Put(*f, s.in, sizeof(s.in));
+        }
+        DWORD sum = f->sum, done;
+        Put(*f, &sum, 4);
+        if (!WriteFile(f->h, f->buf, f->at, &done, NULL) || done != f->at) f->bad = true;
+        CloseHandle(f->h);
+        if (f->bad) DeleteFileA(CACHE_NEW);
+        else {
+            DeleteFileA(CACHE);
+            MoveFileA(CACHE_NEW, CACHE);
+        }
+    }
+    free(f);
+}
+
+static Index* NewIndex()
+{
+    Index* x = (Index*)malloc(sizeof(Index));
+    if (!x) return NULL;
+    memset(x, 0, sizeof(Index));
+    x->refs = 1;
+    return x;
+}
+
+static Index* Load()
+{
+    File* f = (File*)malloc(sizeof(File));
+    Index* x = NewIndex();
+    bool ok = false;
+    if (f) memset(f, 0, sizeof(File));
+    if (f && x && (f->h = CreateFileA(CACHE, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, 0, NULL)) != INVALID_HANDLE_VALUE) {
+        DWORD head[5];
+        int i, k;
+        Get(*f, head, sizeof(head));
+        ok = !f->bad && head[0] == CACHE_MAGIC && head[1] <= MOST && head[2] <= MOST && head[3] <= MOST && head[4] <= MOST;
+        for (k = 0; ok && k < KINDS; k++) {
+            x->groups[k] = (Group*)malloc((head[2 + k] + 1) * sizeof(Group));
+            if (!x->groups[k]) ok = false;
+            else x->groupRoom[k] = head[2 + k] + 1;
+        }
+        if (ok) {
+            x->songs = (Song*)malloc((head[1] + 1) * sizeof(Song));
+            x->room = head[1] + 1;
+            ok = x->songs != NULL;
+        }
+        for (k = 0; ok && k < KINDS; k++)
+            for (i = 0; ok && i < (int)head[2 + k]; i++) {
+                Group& g = x->groups[k][i];
+                int up[2];
+                g.name = GetText(*f, x);
+                g.artist = GetText(*f, x);
+                Get(*f, up, sizeof(up));
+                ok = !f->bad && up[0] >= -1 && up[0] < (int)head[2 + ARTIST] && up[1] >= -1 && up[1] < (int)head[2 + GENRE];
+                if (!ok) break;
+                g.hash = NameHash(g.name);
+                g.stock = NONE;
+                g.parent = up[0];
+                g.genre = up[1];
+                x->groupCount[k]++;
+            }
+        for (i = 0; ok && i < (int)head[1]; i++) {
+            Song& s = x->songs[i];
+            U16 n = 0;
+            char path[260];
+            DWORD v[5];
+            Get(*f, &n, 2);
+            ok = n > 0 && n < sizeof(path);
+            if (!ok) break;
+            Get(*f, path, n);
+            path[n] = 0;
+            s.path = (const char*)Keep(x, path, n + 1);
+            s.title = GetText(*f, x);
+            s.performer = GetText(*f, x);
+            Get(*f, v, sizeof(v));
+            Get(*f, s.in, sizeof(s.in));
+            ok = !f->bad && s.path != NULL;
+            for (k = 0; k < KINDS; k++) if (s.in[k] < -1 || s.in[k] >= (int)head[2 + k]) ok = false;
+            if (!ok) break;
+            s.hash = v[0];
+            s.size = v[1];
+            s.time = v[2];
+            s.ms = v[3];
+            s.track = (U16)(v[4] >> 16);
+            s.format = (U16)v[4];
+            x->count++;
+        }
+        if (ok) {
+            DWORD sum = f->sum, saved = 0;
+            Get(*f, &saved, 4);
+            ok = !f->bad && saved == sum;
+        }
+        CloseHandle(f->h);
+    }
+    free(f);
+    if (!ok && x) { Put(x); x = NULL; }
+    return x;
+}
+
+static void Publish(Index* x)
+{
+    static DWORD generation;
+    x->generation = ++generation & 0xFF;
+    Lock();
+    Index* old = g_index;
+    g_index = x;
+    Unlock();
+    Put(old);
+    ((void (*)(DWORD, DWORD))0x816A93C8)(0x8A000006, 0);    // the library changed: the dash reads it again
 }
 
 static DWORD WINAPI ScanThread(LPVOID)
 {
-    static DWORD generation;
     DWORD start = GetTickCount();
     MusicScanLink();
+    if (!g_index) {                         // first since power-on: what the last scan found, until this one is done
+        Index* x = Load();
+        LogNotify(0xE8000001, x ? x->count : 0, GetTickCount() - start);
+        if (x) Publish(x);
+    }
+    start = GetTickCount();
     Scan* s = (Scan*)malloc(sizeof(Scan));
-    Index* x = (Index*)malloc(sizeof(Index));
-    bool changed = false;
-    if (s && x) {
-        memset(x, 0, sizeof(Index));
-        x->refs = 1;
-        s->x = x;
-        s->old = Grab();
+    if (s) {
+        memset(s, 0, sizeof(Scan));
         strcpy(s->path, SCAN_ROOT);
-        Walk(*s, s->path + SCAN_SKIP);
-        changed = Arrange(x) && Differs(x, s->old);
+        s->old = Grab();
+        if (s->old && HashOld(*s)) {
+            Walk(*s, s->path + SCAN_SKIP);
+            if (!s->changed && (s->seen < MOST ? s->seen : MOST) != s->old->count) s->changed = true;
+        } else s->changed = true;
+        if (s->changed && (s->x = NewIndex()) != NULL) {
+            s->changed = false;
+            s->seen = 0;
+            Walk(*s, s->path + SCAN_SKIP);
+            LogNotify(0xE8000000, s->x->count, GetTickCount() - start);     // songs, ms
+            if (!s->failed && Arrange(s->x)) {
+                InterlockedIncrement(&s->x->refs);
+                Publish(s->x);
+                Save(s->x);
+            } else LogNotify(0xE8000002, 0, 0);     // no memory: the old index stays
+            Put(s->x);
+        } else LogNotify(0xE8000003, s->seen, GetTickCount() - start);      // nothing changed
         Put(s->old);
-        LogNotify(0xE8000000, x->count, GetTickCount() - start);    // songs, ms
+        free(s->table);
+        free(s);
     }
-    if (changed) {
-        x->generation = ++generation & 0xFF;
-        Lock();
-        Index* old = g_index;
-        g_index = x;
-        Unlock();
-        Put(old);
-        ((void (*)(DWORD, DWORD))0x816A93C8)(0x8A000006, 0);   // the library changed: the dash reads it again
-    } else if (x) {
-        if (s) Put(x); else free(x);
-    }
-    free(s);
     g_scanTick = GetTickCount();
     g_scanning = 0;
     return 0;
@@ -434,9 +659,10 @@ static bool ReadStock(void* self, const DWORD* opened, int size, DWORD total, Ea
 
 static void Link(Index* x, int kind, const BYTE* item)
 {
+    DWORD hash = NameHash((const U16*)(item + 572));
     for (int i = 0; i < x->groupCount[kind]; i++) {
         Group& g = x->groups[kind][i];
-        if (Same(g.name, (const U16*)(item + 572)) && (kind != ALBUM || Same(g.artist, (const U16*)(item + 656)))) {
+        if (g.hash == hash && Same(g.name, (const U16*)(item + 572)) && (kind != ALBUM || Same(g.artist, (const U16*)(item + 656)))) {
             g.stock = *(const DWORD*)(item + 48);
             return;
         }
@@ -524,10 +750,16 @@ static int Open(void* self, const DWORD* c, DWORD mask, DWORD kind, DWORD sort, 
         } else for (i = 0; i < x->groupCount[what]; i++) {
             const Group& g = x->groups[what][i];
             if (g.stock != NONE) continue;  // the stock item stands for both
-            bool in = !c;
-            if (filter == ARTIST) in = g.parent == group;
-            else if (filter == GENRE) for (int k = 0; k < x->count && !in; k++) in = x->songs[k].in[GENRE] == group && x->songs[k].in[ALBUM] == i;
-            if (in) list[n++] = i;
+            if (!c || (filter == ARTIST && g.parent == group)) list[n++] = i;
+        }
+    }
+    if (list && group >= 0 && what == ALBUM && filter == GENRE) {           // the albums with a song of it
+        int *has = (int*)malloc((x->groupCount[ALBUM] + 1) * 4);
+        if (has) {
+            memset(has, 0, x->groupCount[ALBUM] * 4);
+            for (i = 0; i < x->count; i++) if (x->songs[i].in[GENRE] == group && x->songs[i].in[ALBUM] >= 0) has[x->songs[i].in[ALBUM]] = 1;
+            for (i = 0; i < x->groupCount[ALBUM]; i++) if (has[i] && x->groups[ALBUM][i].stock == NONE) list[n++] = i;
+            free(has);
         }
     }
     int r = 0, stock = 0;
