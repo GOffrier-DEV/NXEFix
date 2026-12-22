@@ -68,5 +68,6 @@ BOOL APIENTRY DllMain(HANDLE hModule, DWORD reason, LPVOID reserved)
     __sync();
     __emit(0x4C00012C);                  // isync
     DashStartPatcher();
+    NotifyLogStart();
     return TRUE;
 }

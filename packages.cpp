@@ -1,0 +1,531 @@
+// Fake NXE entries for the games in HDD:\Games, in the style of Shortcut 360.
+// Each game folder gets a header-only STFS package (type 0x80000) named PRISM_<hash of the folder name> under
+// Content\0000000000000000\<title id>\00080000. The dash lists it as a game (see dashftp.cpp) with the game's own
+// icon, and the launch hook starts the real default.xex. A package is written once; packages whose game is gone
+// are deleted at the next boot.
+#include "plugin.h"
+#include "lzx.h"
+#include <string.h>
+
+struct KSTR { USHORT len, max; const char* buf; };
+extern "C" {
+    void RtlInitAnsiString(KSTR*, const char*);
+    LONG ObCreateSymbolicLink(KSTR*, KSTR*);
+    LONG KeDelayExecutionThread(int, int, LARGE_INTEGER*);
+    DWORD ExCreateThread(HANDLE*, DWORD, DWORD*, void*, LPTHREAD_START_ROUTINE, void*, DWORD);
+    VOID XeCryptAesKey(void* state, const BYTE* key);
+    VOID XeCryptAesEcb(const void* state, const BYTE* in, BYTE* out, BOOL encrypt);
+    VOID XeCryptAesCbc(const void* state, const BYTE* in, DWORD size, BYTE* out, BYTE* feedback, BOOL encrypt);
+    VOID XeCryptSha(const BYTE* a, DWORD an, const BYTE* b, DWORD bn, const BYTE* c, DWORD cn, BYTE* out, DWORD outn);
+}
+
+#define INVALID_FILE_ATTRIBUTES ((DWORD)-1)
+#define malloc(n) ((BYTE*)VirtualAlloc(NULL, (n), MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE))
+#define free(p) do { if (p) VirtualFree((p), 0, MEM_RELEASE); } while (0)
+#define ROOT      "PrsmP:\\"
+#define PKG_SIZE  0xE000
+#define MAX_GAMES 96
+#define PREFIX    "PRISM_"
+#define THUMB_MAX 0x4000
+
+static const BYTE kRetailKey[16] = { 0x20, 0xB1, 0x85, 0xA5, 0x9D, 0x28, 0xFD, 0xC3, 0x40, 0x58, 0x3F, 0xBB, 0x08, 0x96, 0xBF, 0x91 };
+
+static DWORD B32(const BYTE* p) { return ((DWORD)p[0] << 24) | (p[1] << 16) | (p[2] << 8) | p[3]; }
+static void P32(BYTE* p, DWORD v) { p[0] = (BYTE)(v >> 24); p[1] = (BYTE)(v >> 16); p[2] = (BYTE)(v >> 8); p[3] = (BYTE)v; }
+static const char kHex[] = "0123456789ABCDEF";
+static void Hex8(char* o, DWORD v) { for (int i = 0; i < 8; i++) o[i] = kHex[(v >> (28 - 4 * i)) & 15]; o[8] = 0; }
+static DWORD Fnv(const char* s) { DWORD h = 0x811C9DC6; for (; *s; ++s) { h ^= (BYTE)*s; h *= 0x01000193; } return h; }
+static DWORD ParseHex8(const char* s)
+{
+    DWORD v = 0;
+    for (int i = 0; i < 8; i++) { char c = s[i]; v = (v << 4) | (c >= 'A' ? (c - 'A' + 10) & 15 : c - '0'); }
+    return v;
+}
+static char* Cat(char* d, const char* s) { while (*s) *d++ = *s++; *d = 0; return d; }
+static void Sha(const BYTE* p, DWORD n, BYTE* out) { XeCryptSha(p, n, 0, 0, 0, 0, out, 20); }
+
+// ---- reading the game's xex ----
+struct Xex {
+    HANDLE file;
+    BYTE* hdr;
+    DWORD peoff, load, titleId, mediaId, nblocks, resVa, resSize;
+    bool enc, basic, lzx, started, have;
+    DWORD winSize, firstBlock;                       // LZX: window size, size of the first block
+    DWORD cpos, cs, bend, bnext, imgNext, cacheOff;  // LZX stream position: next chunk, its size, block end, next block's size, next image offset, offset of the cached chunk
+    LzxCtx* lz; BYTE* lzWin; BYTE* lzBuf; const BYTE* cache;
+    const BYTE* blocks;
+    __declspec(align(16)) BYTE state[512];
+};
+
+static void Dbg(char c);
+static BYTE* AllocA(DWORD n) { return malloc(n); }       // pages: aligned for the crypto routines
+static void FreeA(BYTE* p) { free(p); }
+
+static bool ReadAt(HANDLE f, DWORD off, BYTE* out, DWORD n)
+{
+    DWORD got = 0;
+    return SetFilePointer(f, off, NULL, FILE_BEGIN) != INVALID_SET_FILE_POINTER && ReadFile(f, out, n, &got, NULL) && got == n;
+}
+
+// n bytes of the file at fileOff, decrypted with the image's CBC chain (the block before gives the IV)
+static bool ReadFile2(Xex& x, DWORD fileOff, BYTE* out, DWORD n)
+{
+    if (!x.enc) return ReadAt(x.file, fileOff, out, n);
+    DWORD a = x.peoff + ((fileOff - x.peoff) & ~15u), lead = fileOff - a, total = (lead + n + 15) & ~15u;
+    __declspec(align(16)) BYTE iv[16];
+    memset(iv, 0, 16);
+    if (a > x.peoff && !ReadAt(x.file, a - 16, iv, 16)) return false;
+    BYTE* buf = AllocA(total * 2);
+    if (!buf) return false;
+    bool ok = ReadAt(x.file, a, buf, total);
+    if (ok) {
+        XeCryptAesCbc(x.state, buf, total, buf + total, iv, FALSE);
+        memcpy(out, buf + total + lead, n);
+    }
+    FreeA(buf);
+    return ok;
+}
+
+// ---- LZX images: blocks of {next block size, sha1} + chunks of {u16 size, data}, each chunk is one 0x8000 frame ----
+static bool LzxBlockAt(Xex& x, DWORD p, DWORD size)
+{
+    BYTE h[4];
+    if (!ReadFile2(x, p, h, 4)) return false;
+    x.bnext = B32(h); x.bend = p + size; x.cpos = p + 24;
+    return true;
+}
+
+static bool LzxLoadCs(Xex& x)
+{
+    x.cs = 0;
+    if (x.cpos + 2 > x.bend) return true;
+    BYTE h[2];
+    if (!ReadFile2(x, x.cpos, h, 2)) return false;
+    x.cs = (h[0] << 8) | h[1];
+    return true;
+}
+
+static bool LzxRewind(Xex& x)
+{
+    x.started = true; x.have = false; x.imgNext = 0;
+    if (!LzxInit(x.lz, x.lzWin, x.winSize)) return false;
+    return x.firstBlock >= 24 && LzxBlockAt(x, x.peoff, x.firstBlock) && LzxLoadCs(x);
+}
+
+static bool LzxNext(Xex& x)
+{
+    while (!x.cs) {                                    // block finished: the next one starts where this one ends
+        if (!x.bnext) return false;
+        DWORD p = x.bend, sz = x.bnext;
+        if (sz < 24 || !LzxBlockAt(x, p, sz) || !LzxLoadCs(x)) return false;
+    }
+    if (x.cs > 0x10000) return false;
+    if (!ReadFile2(x, x.cpos + 2, x.lzBuf, x.cs)) return false;
+    const BYTE* r = LzxChunk(x.lz, x.lzBuf, x.cs, 0x8000);
+    if (!r) return false;
+    x.cache = r; x.have = true; x.cacheOff = x.imgNext; x.imgNext += 0x8000;
+    x.cpos += 2 + x.cs;
+    return LzxLoadCs(x);
+}
+
+// n bytes at image offset imgOff (the basic-compression block list maps it to the file)
+static bool ReadImage(Xex& x, DWORD imgOff, BYTE* out, DWORD n)
+{
+    if (x.lzx) {
+        if (!x.lz) return false;
+        if (!x.started || (x.have && imgOff < x.cacheOff)) { if (!LzxRewind(x)) return false; }
+        while (n) {
+            while (!x.have || imgOff >= x.cacheOff + 0x8000) { if (!LzxNext(x)) return false; }
+            DWORD c = x.cacheOff + 0x8000 - imgOff;
+            if (c > n) c = n;
+            memcpy(out, x.cache + (imgOff - x.cacheOff), c);
+            out += c; n -= c; imgOff += c;
+        }
+        return true;
+    }
+    if (!x.basic) return false;
+    DWORD img = 0, file = x.peoff;
+    for (DWORD i = 0; i < x.nblocks && n; i++) {
+        DWORD d = B32(x.blocks + i * 8), z = B32(x.blocks + i * 8 + 4);
+        if (imgOff < img + d) {
+            DWORD c = img + d - imgOff;
+            if (c > n) c = n;
+            if (!ReadFile2(x, file + (imgOff - img), out, c)) return false;
+            out += c; n -= c; imgOff += c;
+        }
+        if (n && imgOff >= img + d && imgOff < img + d + z) {
+            DWORD c = img + d + z - imgOff;
+            if (c > n) c = n;
+            memset(out, 0, c);
+            out += c; n -= c; imgOff += c;
+        }
+        img += d + z;
+        file += d;
+    }
+    return n == 0;
+}
+
+static bool OpenXex(const char* path, Xex& x)
+{
+    memset(&x, 0, sizeof(x));
+    x.file = CreateFileA(path, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, 0, NULL);
+    if (x.file == INVALID_HANDLE_VALUE) return false;
+    Dbg('a');
+    BYTE h[24];
+    if (!ReadAt(x.file, 0, h, 24) || memcmp(h, "XEX2", 4)) return false;
+    Dbg('b');
+    x.peoff = B32(h + 8);
+    if (x.peoff < 0x200 || x.peoff > 0x10000) return false;
+    x.hdr = (BYTE*)malloc(x.peoff);
+    if (!x.hdr || !ReadAt(x.file, 0, x.hdr, x.peoff)) return false;
+    DWORD sec = B32(x.hdr + 0x10), count = B32(x.hdr + 0x14);
+    if (sec + 0x160 > x.peoff || count > 64) return false;
+    x.load = B32(x.hdr + sec + 0x110);
+    DWORD res = 0;
+    for (DWORD i = 0; i < count; i++) {
+        DWORD key = B32(x.hdr + 0x18 + i * 8), val = B32(x.hdr + 0x1C + i * 8);
+        if (val + 0x20 > x.peoff) continue;
+        if (key == 0x40006) { x.mediaId = B32(x.hdr + val); x.titleId = B32(x.hdr + val + 0xC); }
+        else if (key == 0x3FF) {
+            x.enc = (B32(x.hdr + val + 4) >> 16) == 1;
+            x.basic = (B32(x.hdr + val + 4) & 0xFFFF) == 1;
+            if ((B32(x.hdr + val + 4) & 0xFFFF) == 2 && B32(x.hdr + val) >= 0x24) {
+                x.lzx = true; x.winSize = B32(x.hdr + val + 8); x.firstBlock = B32(x.hdr + val + 12);
+                if (x.winSize < 0x8000 || x.winSize > 0x100000) return false;
+                x.lzWin = (BYTE*)malloc(x.winSize + 0x10100 + sizeof(LzxCtx));
+                if (!x.lzWin) return false;
+                x.lzBuf = x.lzWin + x.winSize; x.lz = (LzxCtx*)(x.lzBuf + 0x10100);
+                continue;
+            }
+            x.blocks = x.hdr + val + 8;
+            x.nblocks = (B32(x.hdr + val) - 8) / 8;
+            if (val + 8 + x.nblocks * 8 > x.peoff) return false;
+        }
+        else if (key == 0x2FF) res = val;
+    }
+    if (!x.titleId) return false;
+    Dbg('c');
+    if (x.enc) {
+        __declspec(align(16)) BYTE session[16];
+        __declspec(align(16)) BYTE fk[16];
+        memcpy(fk, x.hdr + sec + 0x150, 16);
+        __declspec(align(16)) BYTE rk[16];
+        memcpy(rk, kRetailKey, 16);
+        Dbg('k');
+        XeCryptAesKey(x.state, rk);
+        Dbg('l');
+        XeCryptAesEcb(x.state, fk, session, FALSE);
+        XeCryptAesKey(x.state, session);
+    }
+    Dbg('d');
+    if (res) {
+        char name[9];
+        Hex8(name, x.titleId);
+        DWORD n = (B32(x.hdr + res) - 4) / 16;
+        for (DWORD i = 0; i < n && res + 4 + (i + 1) * 16 <= x.peoff; i++) {
+            const BYTE* e = x.hdr + res + 4 + i * 16;
+            if (!memcmp(e, name, 8)) { x.resVa = B32(e + 8); x.resSize = B32(e + 12); break; }
+        }
+    }
+    return true;
+}
+
+static void CloseXex(Xex& x)
+{
+    if (x.file != INVALID_HANDLE_VALUE && x.file) CloseHandle(x.file);
+    free(x.hdr);
+    free(x.lzWin);
+}
+
+// the title's icon from its XDBF resource: namespace 2, id 0x8000; returns its size (0 when there is none)
+static DWORD TitleIcon(Xex& x, BYTE* out)
+{
+    if (!x.resVa || x.resVa < x.load) return 0;
+    DWORD base = x.resVa - x.load;
+    BYTE h[24];
+    if (!ReadImage(x, base, h, 24) || memcmp(h, "XDBF", 4)) return 0;
+    DWORD tableLen = B32(h + 8), count = B32(h + 12), freeLen = B32(h + 16);
+    if (!count || count > 2000) return 0;
+    BYTE* t = (BYTE*)malloc(count * 18);
+    if (!t) return 0;
+    DWORD size = 0;
+    if (ReadImage(x, base + 24, t, count * 18)) {
+        for (DWORD i = 0; i < count; i++) {
+            const BYTE* e = t + i * 18;
+            if (e[0] == 0 && e[1] == 2 && B32(e + 2) == 0 && B32(e + 6) == 0x8000) {
+                DWORD off = B32(e + 10), len = B32(e + 14);
+                if (len && len <= THUMB_MAX && ReadImage(x, base + 24 + tableLen * 18 + freeLen * 8 + off, out, len)) size = len;
+                break;
+            }
+        }
+    }
+    free(t);
+    return size;
+}
+
+// ---- writing the package ----
+static void PutName(BYTE* at, const char* s)        // UTF-16BE, 0x80 bytes
+{
+    for (int i = 0; i < 63 && s[i]; i++) { at[i * 2] = 0; at[i * 2 + 1] = (BYTE)s[i]; }
+}
+
+static void BuildPackage(BYTE* t, const char* name, DWORD titleId, DWORD mediaId, const BYTE* icon, DWORD iconLen)
+{
+    memset(t, 0, PKG_SIZE);
+    memcpy(t, "LIVE", 4);
+    memset(t + 0x22C, 0xFF, 8);                     // license: unrestricted
+    P32(t + 0x340, 0xAD0E);
+    P32(t + 0x344, 0x80000);                        // content type
+    P32(t + 0x348, 2);
+    P32(t + 0x350, 0x2000);
+    P32(t + 0x354, mediaId);
+    P32(t + 0x360, titleId);
+    t[0x379] = 0x24;                                // volume descriptor: one file table block
+    t[0x37B] = 1;
+    t[0x37C] = 1;
+    P32(t + 0x395, 2);
+    PutName(t + 0x411, name);
+    PutName(t + 0x1691, name);
+    if (iconLen) {
+        P32(t + 0x1712, iconLen);
+        P32(t + 0x1716, iconLen);
+        memcpy(t + 0x171A, icon, iconLen);
+        memcpy(t + 0x571A, icon, iconLen);
+    }
+    BYTE* f = t + 0xC000;                           // file table: default.xex, one empty block
+    memcpy(f, "default.xex", 11);
+    f[0x28] = 0x40 | 11;
+    f[0x29] = 1; f[0x2C] = 1; f[0x2F] = 1;          // allocated, used, start block (little endian)
+    f[0x32] = f[0x33] = 0xFF;
+    P32(f + 0x34, 0x1000);
+    BYTE* h = t + 0xB000;                           // hash table: block 0 is the file table, block 1 the file
+    Sha(f, 0x1000, h);
+    h[20] = 0x80; h[21] = h[22] = h[23] = 0xFF;
+    Sha(t + 0xD000, 0x1000, h + 24);
+    h[44] = 0x80; h[45] = h[46] = h[47] = 0xFF;
+    Sha(h, 0x1000, t + 0x381);
+    Sha(t + 0x344, 0xB000 - 0x344, t + 0x32C);
+}
+
+static bool Exists(const char* path) { return GetFileAttributesA(path) != INVALID_FILE_ATTRIBUTES; }
+
+struct Game { DWORD hash; bool have; char name[80]; };
+static Game g_games[MAX_GAMES];
+static int g_count;
+char g_dbg[600];
+int g_dn;
+static void Flush()
+{
+    HANDLE lf = CreateFileA("PrsmP:\\pkglog.txt", GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, 0, NULL);
+    if (lf != INVALID_HANDLE_VALUE) { DWORD w; WriteFile(lf, g_dbg, g_dn, &w, NULL); CloseHandle(lf); }
+}
+void PkNote(char c);
+static void Dbg(char c) { if (g_dn < 590) g_dbg[g_dn++] = c; if (c == 'w' || c == 'f' || c == 'x' || c == 'E' || c == '!' || c == 'W' || c == 'S') Flush(); }
+
+static void Dirs(char* path, DWORD titleId)         // ROOT Content\0000000000000000\<tid>\00080000\ ; returns the end
+{
+    char* p = Cat(path, ROOT "Content\\0000000000000000\\");
+    Hex8(p, titleId);
+    p += 8;
+    *p = 0;
+    CreateDirectoryA(path, NULL);
+    p = Cat(p, "\\00080000");
+    CreateDirectoryA(path, NULL);
+    *p++ = '\\';
+    *p = 0;
+}
+
+static void Create(Game& g)
+{
+    char path[300];
+    Xex x;
+    BYTE* pkg = NULL;
+    BYTE* icon = NULL;
+    char* p = Cat(path, ROOT "Games\\");
+    p = Cat(p, g.name);
+    Cat(p, "\\default.xex");
+    if (!OpenXex(path, x)) { Dbg('x'); goto done; }
+    Dbg('o');
+    pkg = (BYTE*)malloc(PKG_SIZE);
+    icon = (BYTE*)malloc(THUMB_MAX);
+    if (!pkg || !icon) { Dbg('m'); goto done; }
+    {
+        DWORD len = TitleIcon(x, icon);
+        Dbg(len ? 'i' : 'n');
+        BuildPackage(pkg, g.name, x.titleId, x.mediaId, icon, len);
+        p = path;
+        Dirs(path, x.titleId);
+        p = path + strlen(path);
+        p = Cat(p, PREFIX);
+        Hex8(p, g.hash);
+        HANDLE f = CreateFileA(path, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, 0, NULL);
+        Dbg(f != INVALID_HANDLE_VALUE ? 'w' : 'f');
+        if (f != INVALID_HANDLE_VALUE) {
+            DWORD wrote;
+            if (!WriteFile(f, pkg, PKG_SIZE, &wrote, NULL) || wrote != PKG_SIZE) { CloseHandle(f); DeleteFileA(path); }
+            else {
+                CloseHandle(f);
+                // tell the dash's content manager (xam's change notification, event 0 = created)
+                char dev[320];
+                char* q = Cat(dev, "\\Device\\Harddisk0\\Partition1\\");
+                Cat(q, path + 7);
+                ((void (*)(int, const char*))0x81684E90)(0, dev);
+                Dbg('N');
+            }
+        }
+    }
+done:
+    CloseXex(x);
+    free(pkg);
+    free(icon);
+}
+
+// delete the packages (and my earlier test one) whose game is gone, remember the ones that are already there
+static void Sweep()
+{
+    char pattern[300], path[300];
+    WIN32_FIND_DATAA tid, file;
+    HANDLE ht = FindFirstFileA(ROOT "Content\\0000000000000000\\*", &tid);
+    if (ht == INVALID_HANDLE_VALUE) { Dbg('0'); return; }
+    Dbg('u');
+    do {
+        if (!(tid.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) || tid.cFileName[0] == '.') continue;
+        char* p = Cat(pattern, ROOT "Content\\0000000000000000\\");
+        p = Cat(p, tid.cFileName);
+        p = Cat(p, "\\00080000\\");
+        char* dir = p;
+        Cat(p, "*");
+        HANDLE hf = FindFirstFileA(pattern, &file);
+        if (hf == INVALID_HANDLE_VALUE) { Dbg('-'); continue; }
+        Dbg('v');
+        do {
+            Dbg('y');
+            bool mine = !memcmp(file.cFileName, PREFIX, 6) && strlen(file.cFileName) == 14;
+            if (!mine && strcmp(file.cFileName, "SC360TEST")) continue;
+            DWORD hash = mine ? ParseHex8(file.cFileName + 6) : 0;
+            int i = 0;
+            while (mine && i < g_count && g_games[i].hash != hash) i++;
+            if (mine && i < g_count) { g_games[i].have = true; continue; }
+            memcpy(path, pattern, dir - pattern);
+            Cat(path + (dir - pattern), file.cFileName);
+            DeleteFileA(path);
+        } while (FindNextFileA(hf, &file));
+        FindClose(hf);
+    } while (FindNextFileA(ht, &tid));
+    FindClose(ht);
+}
+
+volatile DWORD g_ptrace[8];
+static DWORD WINAPI Generate(LPVOID)
+{
+    g_ptrace[2]++;
+    DWORD t0 = GetTickCount();
+    KSTR link, device;
+    LARGE_INTEGER delay;
+    g_count = 0;
+    g_dn = 0;
+    RtlInitAnsiString(&link, "\\??\\PrsmP:");
+    RtlInitAnsiString(&device, "\\Device\\Harddisk0\\Partition1");
+    ObCreateSymbolicLink(&link, &device);
+    Dbg('T');
+    delay.QuadPart = -10000000;                     // 1 s
+    for (int i = 0; i < 120 && !Exists(ROOT "Content"); i++) { if (i % 5 == 0) Dbg('.'); KeDelayExecutionThread(0, FALSE, &delay); }
+    Dbg('M');
+    if (!Exists(ROOT "Content")) { Dbg('!'); return 0; }
+    WIN32_FIND_DATAA fd;
+    HANDLE h = FindFirstFileA(ROOT "Games\\*", &fd);
+    if (h != INVALID_HANDLE_VALUE) {
+        do {
+            if (!(fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) || fd.cFileName[0] == '.' || strlen(fd.cFileName) > 70) continue;
+            char path[300];
+            char* p = Cat(path, ROOT "Games\\");
+            p = Cat(p, fd.cFileName);
+            Cat(p, "\\default.xex");
+            if (g_count < MAX_GAMES && Exists(path)) {
+                g_games[g_count].hash = Fnv(fd.cFileName);
+                g_games[g_count].have = false;
+                Cat(g_games[g_count].name, fd.cFileName);
+                g_count++;
+            }
+        } while (FindNextFileA(h, &fd));
+        FindClose(h);
+    }
+    Dbg('S');
+    Sweep();
+    Dbg('W');
+    for (int i = 0; i < g_count; i++)
+        if (!g_games[i].have) Create(g_games[i]);
+    {
+        DWORD ms = GetTickCount() - t0;
+        Dbg('E');
+        for (int i = 3; i >= 0; i--) Dbg(kHex[(ms >> (i * 4)) & 15]);   Flush();   // elapsed ms
+        // self check: does the xam enumerator see them now?
+        typedef int (*CreateEnum)(DWORD, DWORD, DWORD, DWORD, DWORD, DWORD*, HANDLE*);
+        typedef DWORD (*EnumFn)(HANDLE, DWORD, void*, DWORD, DWORD*, void*);
+        static BYTE buf[40 * 308];
+        for (int dev = 0; dev < 2; dev++) {
+            DWORD cb = 0, got = 0, ours = 0, total = 0;
+            HANDLE he = NULL;
+            int r = ((CreateEnum)0x92741b54)(0xFF, dev ? 1 : 0, 0x80000, 0, 40, &cb, &he);
+            Dbg(dev ? 'D' : 'Z'); Dbg(kHex[(r >> 4) & 15]); Dbg(kHex[r & 15]);
+            if (r == 0 && he) {
+                DWORD er = ((EnumFn)0x92740824)(he, 0, buf, cb, &got, NULL);
+                Dbg(kHex[(er >> 4) & 15]); Dbg(kHex[er & 15]);
+                for (DWORD i = 0; i < got; i++) { total++; if (!memcmp(buf + i * 308 + 264, PREFIX, 6)) ours++; }
+                Dbg(kHex[(total >> 4) & 15]); Dbg(kHex[total & 15]); Dbg(kHex[(ours >> 4) & 15]); Dbg(kHex[ours & 15]);
+                CloseHandle(he);
+            }
+        }
+        Flush();
+    }
+    return 0;
+}
+
+void PackagesStart()
+{
+    g_ptrace[0]++;
+    static bool once;
+    if (once) return;
+    once = true;
+    // a worker does the file work (the dash's own thread can't); the dash waits for it, bounded
+    DWORD id;
+    HANDLE t = CreateThread(NULL, 0x10000, Generate, NULL, 0, &id);
+    g_ptrace[1] = (DWORD)t;
+    g_ptrace[4] = GetLastError();
+    if (t) { g_ptrace[3] = WaitForSingleObject(t, 60000); CloseHandle(t); if (g_ptrace[3]) Dbg('#'); }
+}
+
+// the dash is launching one of our packages: start the game folder it stands for
+bool PackageLaunch(const char* name)
+{
+    if (memcmp(name, PREFIX, 6) || strlen(name) != 14) return false;
+    DWORD want = ParseHex8(name + 6);
+    WIN32_FIND_DATAA fd;
+    HANDLE h = FindFirstFileA(ROOT "Games\\*", &fd);
+    if (h == INVALID_HANDLE_VALUE) return false;
+    bool found = false;
+    char path[300];
+    do {
+        if ((fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) && fd.cFileName[0] != '.' && Fnv(fd.cFileName) == want) {
+            char* p = Cat(path, "\\Device\\Harddisk0\\Partition1\\Games\\");
+            p = Cat(p, fd.cFileName);
+            Cat(p, "\\default.xex");
+            found = true;
+            break;
+        }
+    } while (FindNextFileA(h, &fd));
+    FindClose(h);
+    if (found) XLaunchNewImage(path, 0);
+    return found;
+}
+
+
+static DWORD WINAPI FlushThread(LPVOID) { Flush(); return 0; }
+void PkNote(char c)
+{
+    if (g_dn < 590) g_dbg[g_dn++] = c;
+    if (c != '+' && c != '-') return;
+    DWORD id;
+    HANDLE t = CreateThread(NULL, 0x10000, FlushThread, NULL, 0, &id);
+    if (t) { WaitForSingleObject(t, 5000); CloseHandle(t); }
+}

@@ -2,13 +2,13 @@
 
 const char* FtpStart(char* ip);   // ip holds 16 chars; returns an error text or NULL
 void FtpStop();
+struct FtpXfer { char name[40]; bool store, done; ULONGLONG bytes, size; };    // size is 0 while unknown (uploads)
+#define FTP_RECENT 4
+int FtpRecent(FtpXfer* out);        // the latest transfers, newest first
+int FtpClients();                   // clients connected right now
 DWORD FtpBytes();                   // data moved so far (wraps)
 void DashStartPatcher();
-
-// Folder games in the dash's Game Library (games.cpp). The hooks replace calls inside dash.xex 9199.
-void GamesReset();
-void GamesLockHook(BYTE* lock);
-DWORD GamesMetaDataHook(const BYTE* rec, BYTE* meta, void* overlapped);
-DWORD GamesLaunchHook(const BYTE* rec, const char* image);
-void GamesRefreshHook(BYTE* cache);
-DWORD GamesAttributesHook(const BYTE* rec, BYTE* attributes, void* overlapped);
+void NotifyLogStart();
+void PackagesStart();
+void PkNote(char c);
+bool PackageLaunch(const char* name);   // starts the game folder a PRISM_ package stands for

@@ -73,7 +73,7 @@ static void MoveTo(void* dc, float x, float y)
 // The dash lays text out from y = 0 and only clips against the rectangle, so position it with the transform.
 static void Line(void* dc, float x, float y, const wchar_t* text)
 {
-    float rect[4] = { 0.0f, 0.0f, 1280.0f - x, 60.0f };
+    float rect[4] = { 0.0f, 0.0f, 1280.0f - x, 140.0f };
     MoveTo(dc, x, y);
     XuiText(dc, text, -1, 0, 0, rect, 0.0f);
 }
@@ -232,6 +232,26 @@ static void Unhide()
 
 
 static BYTE* bLegend;
+static BYTE* iconBrush;
+static const float kCx[4] = { 0.0f, 250.0f, 370.0f, 520.0f };
+static void Hex(WCHAR*& p, DWORD value);
+static void* bigFont;
+
+static void Cat(WCHAR*& p, const wchar_t* text) { while (*text) *p++ = *text++; *p = 0; }
+
+static void SizeText(WCHAR*& p, ULONGLONG bytes)
+{
+    if (bytes < 1048576) {
+        IntText(p, (DWORD)(bytes / 1024));
+        Cat(p, L" KB");
+    } else {
+        const DWORD tenths = (DWORD)(bytes * 10 / 1048576);
+        IntText(p, tenths / 10);
+        *p++ = L'.';
+        *p++ = (WCHAR)(L'0' + tenths % 10);
+        Cat(p, L" MB");
+    }
+}
 
 // rate is in tenths of a megabyte per second, or 0 when idle. The dash's own scene is the backdrop.
 static void Frame(void* title, void* body, const char* ip, const char* error, float a, DWORD t, DWORD rate, float ms)
@@ -251,65 +271,131 @@ static void Frame(void* title, void* body, const char* ip, const char* error, fl
         void* root = *(void**)(module + 76);
         if (!root) root = *(void**)(module + 8);
         DashRenderScene(root, ctx);
-        const float L = 428.0f, V = 628.0f, dy = (1.0f - a) * 24.0f;     // the panel slides up as it fades in
         BYTE* solid = 0;
         XuiSolidBrush(0xFF000000, &solid);
         MoveTo(dc, 0.0f, 0.0f);
+        const float dx = (1.0f - a) * 180.0f;       // the tile glides in from the right, the panel follows
+        const float PX = 420.0f, PW = 740.0f, PY = 140.0f, TX = 110.0f - dx * 0.6f, TY = 200.0f;
+        FtpXfer recent[FTP_RECENT];
+        int count = error ? 0 : FtpRecent(recent);
+        // an unfinished transfer that is not the one moving data is dropped: the screen goes back to its waiting state
+        for (int i = 0, k = 0, n = count; i < n; i++)
+            if (recent[i].done || (!i && rate)) recent[k++] = recent[i]; else count--;
+        const float X = PX + 28.0f + dx * 0.4f, BW = PW - 56.0f, BY = PY + 200.0f, BH = 20.0f;
         if (solid)
         {
-            const float ph = (float)(t % (rate ? 1200 : 2400)) / (rate ? 1200.0f : 2400.0f);
-            if (!error)
-                Ring(dc, solid, L + 6.0f, 471.0f + dy, 6.0f + ph * 26.0f, 2.0f, Fade(0x908CD84A, a * (1.0f - ph) * 0.8f));
-            Box(dc, solid, Fade(0xC0000000, a), 388.0f, 270.0f + dy, 504.0f, error ? 90.0f : 232.0f);   // panel
-            Box(dc, solid, Fade(0x30FFFFFF, a), 388.0f, 270.0f + dy, 504.0f, 1.0f);                     // panel top edge
-            Box(dc, solid, Fade(0xFF6BBE2E, a), 388.0f, 262.0f + dy, 504.0f, 3.0f);                     // green rule
+            // hero tile: a dark square like the panel, with the dash's icon in it
+            Box(dc, solid, Fade(0xC0000000, a), TX, TY, 220.0f, 220.0f);
+            Box(dc, solid, Fade(0x30FFFFFF, a), TX, TY, 220.0f, 1.0f);
+            Box(dc, solid, Fade(0xFF6BBE2E, a), TX, TY - 6.0f, 220.0f, 3.0f);
+            // panel
+            Box(dc, solid, Fade(0xC0000000, a), PX + dx * 0.4f, PY, PW, error ? 90.0f : 430.0f);
+            Box(dc, solid, Fade(0x30FFFFFF, a), PX + dx * 0.4f, PY, PW, 1.0f);
+            Box(dc, solid, Fade(0xFF6BBE2E, a), PX + dx * 0.4f, PY - 6.0f, PW, 3.0f);
+            // every rectangle is drawn before the first text: fills after text selection do not show
+            if (count)
+            {
+                const FtpXfer& c = recent[0];
+                const bool idle = !c.done && !rate;
+                Box(dc, solid, Fade(0xA0000000, a), X, BY, BW, BH);
+                Box(dc, solid, Fade(0x40FFFFFF, a), X, BY - 1.0f, BW, 1.0f);
+                Box(dc, solid, Fade(0x40FFFFFF, a), X, BY + BH, BW, 1.0f);
+                float fx = 0.0f, fw = BW;
+                if (!c.done && c.size) {
+                    float f = (float)((double)c.bytes / (double)c.size);
+                    fw = BW * (f > 1.0f ? 1.0f : f);
+                } else if (!c.done && !idle) {
+                    fw = BW * 0.25f;
+                    fx = Tri(t, 1400) * (BW - fw);
+                }
+                if (fw < 4.0f) fw = 4.0f;
+                const DWORD top = c.done || idle ? 0xFF7FA85C : 0xFF9BE04F, bot = c.done || idle ? 0xFF4F7A33 : 0xFF4C9A1E;
+                Box(dc, solid, Fade(top, a), X + fx, BY + 2.0f, fw, 8.0f);
+                Box(dc, solid, Fade(bot, a), X + fx, BY + 10.0f, fw, 8.0f);
+            }
             if (!error)
             {
-                static const BYTE half[12] = { 3, 4, 5, 5, 6, 6, 6, 6, 5, 5, 4, 3 };       // a round dot
-                const float glowing = rate ? 1.0f : 0.6f + 0.4f * Tri(t, 1600);
-                for (int i = 0; i < 12; i++)
-                    Box(dc, solid, Fade(0xFF8CD84A, a * glowing), L + 6.0f - half[i], 465.0f + dy + i, half[i] * 2.0f, 1.0f);
+                Box(dc, solid, Fade(0x30FFFFFF, a), X, PY + 322.0f, BW, 1.0f);
+                for (int i = 1; i < 4; i++)
+                    Box(dc, solid, Fade(0x30FFFFFF, a), X + kCx[i] - 20.0f, PY + 342.0f, 1.0f, 70.0f);
             }
         }
-        Place(dc, bLegend, L, 524.0f + dy, 32.0f, 32.0f, Fade(0xFFFFFFFF, a));
+        Place(dc, iconBrush, TX, TY - 49.0f, 221.0f, 372.0f, Fade(0xFFFFFFFF, a));
+        Place(dc, bLegend, PX + 24.0f + dx * 0.4f, 596.0f, 32.0f, 32.0f, Fade(0xFFFFFFFF, a));
         if (title && body)
         {
             WCHAR wide[96];
             XuiFontSelect(dc, title);
-            Shadowed(dc, L, 205.0f + dy, L"FTP Server", Fade(0xFFFFFFFF, a), a);
+            Shadowed(dc, TX, TY + 240.0f, L"FTP Server", Fade(0xFFFFFFFF, a), a);
             XuiFontSelect(dc, body);
             if (error)
             {
                 Widen(wide, error, 96);
-                Shadowed(dc, L, 285.0f + dy, wide, Fade(0xFFFFFFFF, a), a);
+                Shadowed(dc, X, PY + 28.0f, wide, Fade(0xFFFFFFFF, a), a);
             }
             else
             {
-                Widen(wide, ip, 96);
-                static const wchar_t* const labels[4] = { L"IP address", L"Port", L"User name", L"Password" };
-                const wchar_t* const values[4] = { wide, L"21", L"xbox", L"xbox" };
-                for (int i = 0; i < 4; i++)
+                const bool live = rate != 0;
+                // the figure
+                WCHAR fig[24];
+                WCHAR* q = fig;
+                IntText(q, rate / 10);
+                *q++ = L'.';
+                *q++ = (WCHAR)(L'0' + rate % 10);
+                *q = 0;
+                if (live)
                 {
-                    Shadowed(dc, L, 282.0f + dy + i * 38.0f, labels[i], Fade(0xFFD8D8D8, a), a);
-                    Shadowed(dc, V, 282.0f + dy + i * 38.0f, values[i], Fade(0xFFFFFFFF, a), a);
-                }
-                WCHAR status[40];
-                if (rate)
-                {
-                    static const wchar_t head[] = L"Transferring  ";
-                    WCHAR* p = status;
-                    for (const wchar_t* h = head; *h;) *p++ = *h++;
-                    IntText(p, rate / 10);
-                    *p++ = L'.';
-                    *p++ = (WCHAR)(L'0' + rate % 10);
-                    for (const wchar_t* u = L" MB/s"; *u;) *p++ = *u++;
-                    *p = 0;
+                    if (bigFont) XuiFontSelect(dc, bigFont);
+                    Shadowed(dc, X, PY + 18.0f, fig, Fade(0xFFFFFFFF, a), a);
+                    XuiFontSelect(dc, body);
+                    Shadowed(dc, X, PY + 112.0f, L"MB/s", Fade(0xFF8CD84A, a), a);
                 }
                 else
-                    wcscpy(status, L"Server running");
-                Shadowed(dc, L + 24.0f, 450.0f + dy, status, Fade(0xFF8CD84A, a), a);
+                    Shadowed(dc, X, count ? PY + 60.0f : PY + 120.0f, FtpClients() ? L"Connected" : L"Waiting for a client", Fade(0xFF8CD84A, a), a);
+                // the current file: name and size above a bar in the tile's green
+                if (count)
+                {
+                    const FtpXfer& c = recent[0];
+                    WCHAR line[96];
+                    WCHAR* p = line;
+                    Cat(p, c.done ? (c.store ? L"Downloaded  " : L"Uploaded  ") : c.store ? L"Downloading  " : L"Uploading  ");
+                    for (const char* n = c.name; *n && p < line + 70;) *p++ = (WCHAR)(BYTE)*n++;
+                    *p = 0;
+                    Shadowed(dc, X, PY + 158.0f, line, Fade(0xFFFFFFFF, a), a);
+                    WCHAR sz[32];
+                    WCHAR* s2 = sz;
+                    SizeText(s2, c.bytes);
+                    if (c.size) { Cat(s2, L" / "); SizeText(s2, c.size); }
+                    Shadowed(dc, X + BW - (float)(s2 - sz) * 14.5f, PY + 158.0f, sz, Fade(0xFF909090, a), a);
+                }
+                // earlier files
+                for (int i = 1; i < count && i < 3; i++)
+                {
+                    const FtpXfer& f = recent[i];
+                    const float y = BY + 36.0f + (i - 1) * 34.0f;
+                    WCHAR line[96];
+                    WCHAR* p = line;
+                    Cat(p, f.store ? L"Down  " : L"Up    ");
+                    for (const char* c = f.name; *c && p < line + 70;) *p++ = (WCHAR)(BYTE)*c++;
+                    *p = 0;
+                    Shadowed(dc, X, y, line, Fade(0xFFD8D8D8, a), a);
+                    WCHAR sz[32];
+                    WCHAR* s2 = sz;
+                    SizeText(s2, f.bytes);
+                    Shadowed(dc, X + BW - (float)(s2 - sz) * 14.5f, y, sz, Fade(0xFF909090, a), a);
+                }
+                // the login: four small columns, a grey label over a white value
+                Widen(wide, ip, 96);
+                static const wchar_t* const labels[4] = { L"ADDRESS", L"PORT", L"USER", L"PASSWORD" };
+                const wchar_t* const values[4] = { wide, L"21", L"xbox", L"xbox" };
+                const float* cx = kCx;
+                for (int i = 0; i < 4; i++)
+                {
+                    Shadowed(dc, X + cx[i], PY + 338.0f, labels[i], Fade(0xFF8CD84A, a * 0.8f), a);
+                    Shadowed(dc, X + cx[i], PY + 376.0f, values[i], Fade(0xFFFFFFFF, a), a);
+                }
             }
-            Shadowed(dc, L + 44.0f, 522.0f + dy, L"Back", Fade(0xFFFFFFFF, a), a);
+            Shadowed(dc, PX + 68.0f + dx * 0.4f, 594.0f, L"Back", Fade(0xFFFFFFFF, a), a);
         }
         XuiEnd(dc);
         XuiPresent(dc, 0, 0, 0);
@@ -337,7 +423,17 @@ static void FtpScreen()
     void* body = 0;
     XuiFont(L"ConvectionUI", 30.0f, 0, 0, &title);
     XuiFont(L"ConvectionUI", 22.0f, 0, 0, &body);
+    XuiFont(L"ConvectionUI", 64.0f, 0, 0, &bigFont);
     bLegend = Load(L"controlpack.xzp", L"Legend_B.png");
+    {
+        WCHAR url[32] = L"memory://";
+        WCHAR* q = url + 9;
+        Hex(q, (DWORD)kFtpIcon);
+        *q++ = L',';
+        Hex(q, sizeof(kFtpIcon));
+        *q = 0;
+        if (XuiTextureBrush(url, &iconBrush) < 0) iconBrush = 0;
+    }
     Sleep(100);     // let the dash's last frame reach the display
     const DWORD start = GetTickCount();
     DWORD prev = start, sample = start, lastBytes = FtpBytes(), rate = 0;
@@ -348,7 +444,7 @@ static void FtpScreen()
         prev = now;
         if (now - sample >= 500) {
             const DWORD bytes = FtpBytes();
-            rate = (DWORD)(((unsigned __int64)(bytes - lastBytes) * 20000) / ((now - sample) * 1048576ull) );
+            rate = (DWORD)(((unsigned __int64)(bytes - lastBytes) * 10000) / ((now - sample) * 1048576ull) );
             if (bytes != lastBytes && !rate) rate = 1;
             lastBytes = bytes;
             sample = now;
@@ -365,8 +461,12 @@ static void FtpScreen()
     FtpStop();
     if (bLegend) XuiBrushDestroy(bLegend);
     bLegend = 0;
+    if (iconBrush) XuiBrushDestroy(iconBrush);
+    iconBrush = 0;
     if (title) XuiFontRelease(title);
     if (body) XuiFontRelease(body);
+    if (bigFont) XuiFontRelease(bigFont);
+    bigFont = 0;
     while (BHeld()) Sleep(30);
     XINPUT_KEYSTROKE key;       // the B press must not reach the dash afterwards
     while (XInputGetKeystroke(XUSER_INDEX_ANY, XINPUT_FLAG_GAMEPAD, &key) == ERROR_SUCCESS) {}
@@ -462,6 +562,20 @@ __declspec(naked) static void InvalidateLine(void*)
 }
 
 static int XmlParseHook(void* ctx, char* buf, int size);
+// dash_29ad, the launch of an installed item's default.xex: our packages start their game folder instead
+static int LaunchHook(BYTE* item, const char* file)
+{
+    if (MmIsAddressValid(item + 264) && !memcmp(item + 264, "PRISM", 5) && PackageLaunch((const char*)item + 264)) return 0;
+    return ((int (*)(BYTE*, const char*, int, int))0x921F6808)(item, file, 0, 0);
+}
+// The dash builds its Games list through the content enumerators: make sure our packages exist before any of them starts.
+typedef int (*Enum8)(DWORD, DWORD, DWORD, DWORD, DWORD, DWORD, DWORD, DWORD);
+#define ENUM_HOOK(name, target) \
+    static int name(DWORD a, DWORD b, DWORD c, DWORD d, DWORD e, DWORD f, DWORD g, DWORD h) \
+    { PackagesStart(); PkNote(#name[4]); int r = ((Enum8)(target))(a, b, c, d, e, f, g, h); PkNote(r ? '-' : '+'); return r; }
+ENUM_HOOK(EnumAggHook, 0x92741204)      // XamContentAggregateCreateEnumerator
+ENUM_HOOK(EnumCreateHook, 0x92741b54)   // XamContentCreateEnumerator
+ENUM_HOOK(EnumIntHook, 0x92741904)      // XamContentCreateEnumeratorInternal
 struct Patch { DWORD at, original; void* hook; };
 
 static const Patch kPatches[] = {
@@ -471,22 +585,49 @@ static const Patch kPatches[] = {
     { 0x922D2F08, 0x4BFFFAE9, (void*)ScenePathHook },
     { 0x922E1310, 0x48001159, (void*)SlotImagesHook },
     { 0x922D4A54, 0x4BFFECE5, (void*)CommandHook },
-    // Game Library: metadata of a content record (XamContentGetMetaDataInternal), its launch, and the content worker.
-    { 0x9227A6D0, 0x484C70C5, (void*)GamesMetaDataHook },
-    { 0x9227AEA0, 0x484C68F5, (void*)GamesMetaDataHook },
-    { 0x9227B080, 0x484C6715, (void*)GamesMetaDataHook },
-    { 0x9227B290, 0x484C6505, (void*)GamesMetaDataHook },
-    { 0x9227B438, 0x484C635D, (void*)GamesMetaDataHook },
-    { 0x922A35CC, 0x4849E1C9, (void*)GamesMetaDataHook },
-    { 0x922C0600, 0x48481195, (void*)GamesMetaDataHook },
-    { 0x922C89A0, 0x48478DF5, (void*)GamesMetaDataHook },
-    { 0x92525C2C, 0x4821BB69, (void*)GamesMetaDataHook },
-    { 0x9227A7B4, 0x484C6FB1, (void*)GamesAttributesHook },
-    { 0x921F6874, 0x4854AA01, (void*)GamesLaunchHook },
-    { 0x92202550, 0x4BFFFE01, (void*)GamesRefreshHook },
-    { 0x9220258C, 0x4853E4A9, (void*)GamesLockHook },
+    { 0x921F7358, 0x4BFFF4B0, (void*)LaunchHook },
+    { 0x921F31A4, 0x4854E061, (void*)EnumAggHook },
+    { 0x92201DC8, 0x4853F43D, (void*)EnumAggHook },
+    { 0x92527ADC, 0x48219729, (void*)EnumAggHook },
+    { 0x92527C7C, 0x48219589, (void*)EnumAggHook },
+    { 0x9249BF60, 0x482A5BF4, (void*)EnumCreateHook },
+    { 0x922C04A4, 0x48481461, (void*)EnumIntHook },
 };
 #define PATCHES (sizeof(kPatches) / sizeof(kPatches[0]))
+
+// ---- our game packages count as games, not demos ----
+// The packages are 0x80000 (demo) content because only that type launches without the disc prompt and takes its icon
+// from the package header. The memory/games filter (sub_9226EC40) sorts by type, so for packages we made (file name
+// "PRISM...") the games filter accepts 0x80000 and the demos filter rejects it. Real demos are untouched.
+#define OUR_PREFIX "PRISM"
+static bool IsOurs(void* item)
+{
+    BYTE* c = (BYTE*)((int (*)(void*))0x92278DC8)(item);        // the item's installed copy
+    return c && MmIsAddressValid(c + 264) && !memcmp(c + 264, OUR_PREFIX, 5);
+}
+static int GamesFilterHook(void* item)
+{
+    DWORD type = *(DWORD*)((BYTE*)item + 16);
+    return type == 0x40000 || (type == 0x80000 && IsOurs(item));
+}
+static int DemosFilterHook(void* item)
+{
+    if (*(DWORD*)((BYTE*)item + 16) == 0x80000) return !IsOurs(item);
+    return ((int (*)(void*))0x9226CF18)(item) & 0xFF;
+}
+
+// value is written as is; with call set, it becomes a bl to that function
+struct Raw { DWORD at, original, value; void* call; };
+static const Raw kRaw[] = {
+    { 0x9226ECC4, 0x3D400004, 0x7C832378, 0 },                  // games filter:  mr r3, r4
+    { 0x9226ECC8, 0x7F0B5040, 0, (void*)GamesFilterHook },      //                bl GamesFilterHook
+    { 0x9226ECCC, 0x39600000, 0x7C6B1B78, 0 },                  //                mr r11, r3
+    { 0x9226ECD0, 0x409A0008, 0x48000008, 0 },                  //                b loc_9226ECD8
+    { 0x9226ECE4, 0x3D400008, 0x7C832378, 0 },                  // demos filter:  mr r3, r4
+    { 0x9226ECE8, 0x7F0B5040, 0, (void*)DemosFilterHook },      //                bl DemosFilterHook
+    { 0x9226ECEC, 0x419AFFE8, 0x4800000C, 0 },                  //                b loc_9226ECF8
+};
+#define RAWS (sizeof(kRaw) / sizeof(kRaw[0]))
 
 static void Poke(DWORD at, DWORD value)
 {
@@ -506,6 +647,8 @@ static bool DashIsStock()
 {
     for (int i = 0; i < PATCHES; ++i)
         if (!MmIsAddressValid((void*)kPatches[i].at) || *(DWORD*)kPatches[i].at != kPatches[i].original) return false;
+    for (int i = 0; i < RAWS; ++i)
+        if (!MmIsAddressValid((void*)kRaw[i].at) || *(DWORD*)kRaw[i].at != kRaw[i].original) return false;
     return MmIsAddressValid(CHANNEL) && MmIsAddressValid(CHANNEL + CHANNEL_SIZE - 1) && !memcmp(CHANNEL, "<?xml", 5) &&
         !memcmp(CHANNEL + CHANNEL_SIZE - 15, "</channeldef>\r\n", 15);
 }
@@ -513,15 +656,15 @@ static bool DashIsStock()
 // The plugin outlives titles, so watch for 9199's dash being launched (again).
 // The dash hands its channel to the generic XML parser; the tile goes in right before that call (the poll is a fallback).
 static volatile bool g_tileDone;
-static void AddTileOnce()
+static void AddTileOnce(bool dashThread)
 {
-    if (g_tileDone) return;
-    g_tileDone = true;
-    AddTile();
+    static volatile bool pk;
+    if (!g_tileDone) { g_tileDone = true; AddTile(); }   // the tile first: it must never wait on the packages
+    if (dashThread && !pk) { pk = true; PackagesStart(); }
 }
 static int XmlParseHook(void* ctx, char* buf, int size)
 {
-    if (buf == CHANNEL) AddTileOnce();
+    if (buf == CHANNEL) AddTileOnce(true);
     return ((int (*)(void*, char*, int))0x92527700)(ctx, buf, size);
 }
 
@@ -532,12 +675,15 @@ static DWORD WINAPI Watch(LPVOID)
     for (;;) {
         if (DashIsStock()) {
             g_tileDone = false;
-            AddTileOnce();
-            GamesReset();
+            AddTileOnce(false);
             for (int i = 0; i < PATCHES; ++i) {
                 const Patch& patch = kPatches[i];
                 // b / bl to the hook, keeping the link bit
                 Poke(patch.at, 0x48000000 | (((DWORD)patch.hook - patch.at) & 0x03FFFFFC) | (patch.original & 1));
+            }
+            for (int i = 0; i < RAWS; ++i) {
+                const Raw& r = kRaw[i];
+                Poke(r.at, r.call ? (0x48000001 | (((DWORD)r.call - r.at) & 0x03FFFFFC)) : r.value);
             }
         }
         KeDelayExecutionThread(0, FALSE, &delay);

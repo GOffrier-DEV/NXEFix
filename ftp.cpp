@@ -31,7 +31,18 @@ static char g_ip[16];
 static DWORD g_mounted;
 static volatile DWORD g_bytes;     // data moved so far, for the screen's transfer rate
 DWORD FtpBytes() { return g_bytes; }
+static volatile LONG g_clients;    // control connections open right now
+int FtpClients() { return g_clients; }
 static bool g_net;
+static FtpXfer g_xfer[FTP_RECENT];
+static volatile LONG g_xferN;
+int FtpRecent(FtpXfer* out)
+{
+    const LONG n = g_xferN;
+    const int count = n < FTP_RECENT ? n : FTP_RECENT;
+    for (int k = 0; k < count; ++k) out[k] = g_xfer[(n - 1 - k) % FTP_RECENT];
+    return count;
+}
 
 struct Session {
     SOCKET ctl, pasv, data;
@@ -456,6 +467,15 @@ static void Transfer(Session& s, const char* arg, bool store)
         Reply(s, "425 Data connection failed");
         return;
     }
+    FtpXfer& x = g_xfer[(InterlockedIncrement(&g_xferN) - 1) % FTP_RECENT];
+    memset(&x, 0, sizeof(x));
+    {
+        const char* base = path;
+        for (const char* c = path; *c; ++c) if (*c == '\\' || *c == '/') base = c + 1;
+        strncpy(x.name, base, sizeof(x.name) - 1);
+    }
+    x.store = store;
+    x.size = store ? 0 : GetFileSize(file, NULL);
     Pipe p;
     memset(&p, 0, sizeof(p));
     p.file = file;
@@ -490,6 +510,7 @@ static void Transfer(Session& s, const char* arg, bool store)
                 have += r;
             }
             total += have;
+            x.bytes = total;
             p.len[i] = have;
             ReleaseSemaphore(p.filled, 1, NULL);
             if (r <= 0 || p.failed || g_stop) {
@@ -516,6 +537,7 @@ static void Transfer(Session& s, const char* arg, bool store)
                 break;
             }
             total += n;
+            x.bytes = total;
             ReleaseSemaphore(p.empty, 1, NULL);
         }
     }
@@ -528,6 +550,7 @@ static void Transfer(Session& s, const char* arg, bool store)
     if (p.empty) CloseHandle(p.empty);
     CloseHandle(file);
     Close(s.data);
+    x.done = ok;
     if (!ok) { Reply(s, "426 Transfer aborted"); return; }
     MEMORYSTATUS memory;
     GlobalMemoryStatus(&memory);
@@ -606,7 +629,9 @@ static DWORD WINAPI SessionThread(LPVOID param)
     s.pasv = s.data = INVALID_SOCKET;
     s.cwd[0] = '/';
     int size = sizeof(s.peer);
+    InterlockedIncrement(&g_clients);
     if (!getpeername(s.ctl, (sockaddr*)&s.peer, &size)) Serve(s);
+    InterlockedDecrement(&g_clients);
     Close(s.pasv);
     Close(s.data);
     Close(s.ctl);
@@ -662,6 +687,8 @@ static void Drives(bool mount)
 const char* FtpStart(char* ip)
 {
     g_stop = 0;
+    g_xferN = 0;
+    g_clients = 0;
     strcpy(ip, "-");
     XNetStartupParams params;
     memset(&params, 0, sizeof(params));
