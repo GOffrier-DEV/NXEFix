@@ -22,6 +22,7 @@ void GamesPut(GameIndex*);
 GameRec* GamesFind(GameIndex*, DWORD id);
 void GamesHide(DWORD id);                   // deleted in the dash
 const char* GameName(const GameIndex*, const GameRec*);
+void GameTitle(WCHAR* to, const char* name);    // as it is shown, 64 characters
 bool GamesReady(DWORD wait);                // the saved index is there, or there is none
 const WCHAR* GameIcon(DWORD id);            // a locator of its picture, NULL: none or not there yet
 void GamesStart();                          // on a thread of the dash

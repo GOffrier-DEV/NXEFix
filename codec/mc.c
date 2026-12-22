@@ -18,9 +18,7 @@ struct Mc {
     uint8_t* b;                 /* FLAC: read ahead; Opus: the packet */
     int cap, n, eof;
     uint32_t data;              /* first audio byte (FLAC) or page (Opus) */
-    int minbs, maxbs;           /* FLAC block sizes */
-    int find;                   /* FLAC: after a seek, take the position from the next frame */
-    int64_t target;
+    int maxbs;                  /* FLAC: samples in a block at most */
     uint16_t crc[256];
     uint8_t seg[255];           /* Opus: page being read */
     int ns, si, preskip;
@@ -122,13 +120,12 @@ static int flac_open(Mc* m)     /* after "fLaC" */
     }
     if (!have) return 0;
     m->data = m->pos;
-    m->minbs = si[0] << 8 | si[1];
     m->maxbs = si[2] << 8 | si[3];
     m->rate = si[10] << 12 | si[11] << 4 | si[12] >> 4;
     m->ch = ((si[12] >> 1) & 7) + 1;
     bps = ((si[12] & 1) << 4 | si[13] >> 4) + 1;
     m->total = (int64_t)(si[13] & 15) << 32 | (uint32_t)((uint32_t)si[14] << 24 | si[15] << 16 | si[16] << 8 | si[17]);
-    if (m->maxbs < 16 || m->rate < 4000) return 0;
+    if (m->maxbs < 16 || m->maxbs * m->ch > 131072 || m->rate < 4000) return 0;     /* more would take over 1.2 MB, of the 5 that the system has free */
     worst = (int64_t)m->maxbs * m->ch * ((bps + 8) / 8) + 64;
     k = si[7] << 16 | si[8] << 8 | si[9];
     m->cap = (int)(k <= 0 || k > worst ? worst : k) + 16;
@@ -167,19 +164,10 @@ static int flac_next(Mc* m)     /* 0 at the end */
     }
     if (end) {
         uint8_t save[PAD];
-        int k = n - end < PAD ? n - end : PAD, use = 1;
-        if (m->find) {
-            int64_t at;
-            int bs;
-            if (flac_header(m, b, n, &at, &bs)) {
-                m->find = 0;
-                m->skip = m->target > at ? m->target - at : 0;
-                m->cur = at + m->skip;
-            } else use = 0;
-        }
+        int k = n - end < PAD ? n - end : PAD;
         memcpy(save, b + end, k);
         memset(b + end, 0, PAD);
-        if (use) feed(m, b, end); else m->off = m->avail = 0;
+        feed(m, b, end);
         memcpy(b + end, save, k);
     } else {
         for (end = 1; end + 1 < n && !(b[end] == 0xFF && (b[end + 1] & 0xFE) == 0xF8); end++) ;
@@ -187,38 +175,6 @@ static int flac_next(Mc* m)     /* 0 at the end */
     }
     m->n -= end;
     memmove(b, b + end, m->n);
-    return 1;
-}
-
-/* the first frame at or after a file position; its position in *at, file position in *where */
-static int flac_probe(Mc* m, uint32_t from, uint32_t limit, int64_t* at, uint32_t* where)
-{
-    while (from < limit) {
-        int n, i, bs;
-        if (!go(m, from)) return 0;
-        n = get(m, m->b, m->cap);
-        for (i = 0; i + 16 <= n; i++)
-            if (m->b[i] == 0xFF && flac_header(m, m->b + i, n - i, at, &bs) && (!m->total || *at < m->total)) { *where = from + i; return *where < limit; }
-        if (n < m->cap) return 0;
-        from += n - 15;
-    }
-    return 0;
-}
-
-static int flac_seek(Mc* m, int64_t target)
-{
-    uint32_t lo = m->data, hi = m->io.size, best = m->data, where;
-    int64_t at;
-    int i;
-    for (i = 0; i < 40 && hi - lo > (uint32_t)m->cap; i++) {
-        uint32_t mid = lo + (hi - lo) / 2;
-        if (flac_probe(m, mid, hi, &at, &where) && at <= target) { best = where; lo = where + 1; }
-        else hi = mid;
-    }
-    if (!go(m, best)) return 0;
-    m->n = m->eof = 0;
-    m->find = 1;
-    m->target = m->cur = target;
     return 1;
 }
 
@@ -344,52 +300,6 @@ static int opus_next(Mc* m)
     return 1;
 }
 
-/* the first page at or after a file position that ends a packet, and its granule */
-static int opus_probe(Mc* m, uint32_t from, uint32_t limit, int64_t* granule, uint32_t* where)
-{
-    while (from < limit) {
-        int n, i;
-        if (!go(m, from)) return 0;
-        n = get(m, m->b, m->cap);
-        for (i = 0; i + 27 + 255 <= n || (n < m->cap && i + 27 <= n); i++) {
-            if (m->b[i] != 'O' || memcmp(m->b + i, "OggS", 4) || m->b[i + 4] || l32(m->b + i + 14) != m->serial) continue;
-            if (l32(m->b + i + 10) == 0xFFFFFFFF) continue;
-            *granule = (int64_t)((uint64_t)l32(m->b + i + 10) << 32 | l32(m->b + i + 6));
-            *where = from + i;
-            return *where < limit;
-        }
-        if (n < m->cap) return 0;
-        from += n - (27 + 255);
-    }
-    return 0;
-}
-
-static int opus_seek(Mc* m, int64_t target)
-{
-    int64_t want = target + m->preskip, pre = want - 3840, g, start = 0;    /* 80 ms for the decoder to settle */
-    uint32_t lo = m->data, hi = m->io.size, best = 0, where;
-    int i;
-    for (i = 0; i < 40 && hi - lo > 4096; i++) {
-        uint32_t mid = lo + (hi - lo) / 2;
-        if (opus_probe(m, mid, hi, &g, &where) && g <= pre) { best = where; start = g; lo = where + 1; }
-        else hi = mid;
-    }
-    if (!go(m, best ? best : m->data)) return 0;
-    avcodec_flush_buffers(m->c);
-    m->ns = m->si = 0;
-    if (best) {
-        /* start counted up to the last packet that ends in this page: go on after that one */
-        int t = 0, flags;
-        if (!page(m, &g, &flags)) return 0;
-        for (i = m->ns; i > 0 && m->seg[i - 1] == 255; i--) ;
-        while (m->si < i) t += m->seg[m->si++];
-        if (!go(m, m->pos + t)) return 0;
-    }
-    m->skip = want - start;
-    m->cur = target;
-    return 1;
-}
-
 /* ---- */
 Mc* mc_open(const McIo* io)
 {
@@ -468,16 +378,6 @@ int mc_read(Mc* m, short* to, int frames)
         done += n;
     }
     return done;
-}
-
-int mc_seek(Mc* m, unsigned ms)
-{
-    int64_t target = (int64_t)ms * m->rate / 1000;
-    if (!m->io.size) return 0;
-    if (m->total && target > m->total) target = m->total;
-    m->off = m->avail = 0;
-    m->skip = 0;
-    return m->opus ? opus_seek(m, target) : flac_seek(m, target);
 }
 
 void mc_close(Mc* m)

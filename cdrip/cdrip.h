@@ -8,6 +8,7 @@ enum CdRipFormat { CDRIP_WAV, CDRIP_FLAC, CDRIP_OPUS };
 enum CdRipStatus { CDRIP_READING_DISC, CDRIP_LOOKING_UP, CDRIP_CHOOSE_EDITION, CDRIP_READY, CDRIP_RIPPING, CDRIP_DONE, CDRIP_CANCELLED, CDRIP_FAILED };
 enum CdRipLookup { CDRIP_NONE, CDRIP_FOUND, CDRIP_NO_MATCH, CDRIP_OFFLINE };
 #define CDRIP_AGAIN 1      // ChooseEdition works in every state before Start: -1 ends a lookup that still runs, another can be chosen after one
+#define CDRIP_MORE 2       // StartMore is there
 struct CdRipEdition { WCHAR title[128], artist[128]; WCHAR line[128]; };     // line: year, country, label, catalogue number, format; what tells editions apart
 struct CdRipTrack { WCHAR title[128], artist[128]; DWORD seconds; };
 struct CdRipState {
@@ -33,4 +34,6 @@ struct CdRipApi {
     DWORD flags;                                                               // CDRIP_AGAIN
     HRESULT (*GetLargeCover)(CdRip*, DWORD index, void* data, DWORD room, DWORD* size);     // as GetCover, 500 pixels wide at most. Only the
                                                                                // edition asked for last is fetched; another index gives up the one before
+    // with CDRIP_MORE
+    HRESULT (*StartMore)(CdRip*, const char* root, CdRipFormat, ULONGLONG trackMask, ULONGLONG behind);     // behind: the songs 65 to 128
 };

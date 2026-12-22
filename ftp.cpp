@@ -8,6 +8,7 @@
 #define PATHLEN    260
 #define IDLE_MS    300000
 #define IO_MS      30000
+#define PLACE_MS   60000        // a client that does nothing for so long gives its place to a new one
 #define INVALID_FILE_ATTRIBUTES ((DWORD)-1)
 
 struct KSTR { USHORT len, max; const char* buf; };
@@ -43,7 +44,10 @@ int FtpRecent(FtpXfer* out)
     return count;
 }
 
+static struct { SOCKET socket; volatile DWORD idle; volatile bool leave; } g_place[SESSIONS];   // idle: since when it waits for a command, 0 if not
+
 struct Session {
+    int place;
     SOCKET ctl, pasv, data;
     sockaddr_in peer, port;
     bool active, user, authed;
@@ -98,16 +102,6 @@ static bool SendAll(SOCKET s, const char* p, int n)
         else if (WSAGetLastError() != WSAEWOULDBLOCK || !Wait(s, true, IO_MS)) return false;
     }
     return n == 0;
-}
-
-static int Recv(SOCKET s, char* p, int n, DWORD ms)
-{
-    while (!g_stop) {
-        int r = recv(s, p, n, 0);
-        if (r >= 0) return r;
-        if (WSAGetLastError() != WSAEWOULDBLOCK || !Wait(s, false, ms)) break;
-    }
-    return -1;
 }
 
 // The CRT's printf drags stdio and a heap into the image (~20 KB). This handles
@@ -165,7 +159,17 @@ static bool ReadLine(Session& s, char* out)
             return true;
         }
         if (s.inLen == sizeof(s.in)) return false;
-        int r = Recv(s.ctl, s.in + s.inLen, sizeof(s.in) - s.inLen, IDLE_MS);
+        // xam has no keep-alive for sockets: AcceptThread asks a client that may be gone to leave when it needs the place
+        int r = -1;
+        const DWORD start = GetTickCount();
+        g_place[s.place].leave = false;
+        g_place[s.place].idle = start | 1;
+        while (!g_stop && !g_place[s.place].leave && GetTickCount() - start < IDLE_MS) {
+            r = recv(s.ctl, s.in + s.inLen, sizeof(s.in) - s.inLen, 0);
+            if (r >= 0 || WSAGetLastError() != WSAEWOULDBLOCK) break;
+            Wait(s.ctl, false, 100);
+        }
+        g_place[s.place].idle = 0;
         if (r <= 0) return false;
         s.inLen += r;
     }
@@ -271,25 +275,41 @@ static bool OpenData(Session& s)
     return true;
 }
 
-// send/recv on the blocking data socket, giving up after IO_MS without progress.
-static bool SendData(SOCKET s, const char* p, int n)
+static bool Same(const char* a, const char* b, int n);
+// The data connection rests: does the client call it off (ABOR), or has it gone? Other commands wait for ReadLine.
+static bool CalledOff(Session& s)
 {
+    for (int r = 0; s.inLen < (int)sizeof(s.in); s.inLen += r) {
+        r = recv(s.ctl, s.in + s.inLen, sizeof(s.in) - s.inLen, 0);
+        if (r < 0 && WSAGetLastError() == WSAEWOULDBLOCK) break;
+        if (r <= 0) return true;
+    }
+    for (int i = 0; i + 4 <= s.inLen; ++i)
+        if ((!i || s.in[i - 1] == '\n' || (BYTE)s.in[i - 1] >= 0xF0) && Same(s.in + i, "ABOR", 4)) return true;
+    return false;
+}
+
+// send/recv on the blocking data socket, giving up after IO_MS without progress.
+static bool SendData(Session& c, const char* p, int n)
+{
+    const SOCKET s = c.data;
     DWORD start = GetTickCount();
     while (n > 0 && !g_stop) {
         int r = send(s, p, n, 0);
         if (r > 0) { p += r; n -= r; g_bytes += r; start = GetTickCount(); }
-        else if (r == 0 || WSAGetLastError() != WSAETIMEDOUT || GetTickCount() - start >= IO_MS) return false;
+        else if (r == 0 || WSAGetLastError() != WSAETIMEDOUT || GetTickCount() - start >= IO_MS || CalledOff(c)) return false;
     }
     return n == 0;
 }
 
-static int RecvData(SOCKET s, char* p, int n)
+static int RecvData(Session& c, char* p, int n)
 {
+    const SOCKET s = c.data;
     DWORD start = GetTickCount();
     while (!g_stop) {
         int r = recv(s, p, n, 0);
         if (r > 0) g_bytes += r;
-        if (r >= 0 || WSAGetLastError() != WSAETIMEDOUT || GetTickCount() - start >= IO_MS) return r;
+        if (r >= 0 || WSAGetLastError() != WSAETIMEDOUT || GetTickCount() - start >= IO_MS || CalledOff(c)) return r;
     }
     return -1;
 }
@@ -381,7 +401,7 @@ static void List(Session& s, const char* arg, bool names)
             if (GetFileAttributesA(line) == INVALID_FILE_ATTRIBUTES) continue;
             int n = (int)strlen(kDrive[i]) - 0;
             n = Fmt(line, sizeof(line), names ? "%.*s\r\n" : "drwxr-xr-x 1 xbox xbox 0 Jan 01  2000 %.*s\r\n", n, kDrive[i]);
-            ok = SendData(s.data, line, n);
+            ok = SendData(s, line, n);
         }
     } else {
         if (attr & FILE_ATTRIBUTE_DIRECTORY) strcat(path, path[strlen(path) - 1] == '\\' ? "*" : "\\*");
@@ -392,14 +412,14 @@ static void List(Session& s, const char* arg, bool names)
         DWORD end = GetLastError();
         if (find != INVALID_HANDLE_VALUE) {
             do {
-                if (n > (int)sizeof(lines) - LISTLINE) { ok = SendData(s.data, lines, n); n = 0; }
+                if (n > (int)sizeof(lines) - LISTLINE) { ok = SendData(s, lines, n); n = 0; }
                 n += ListEntry(lines + n, f, names);
             } while (ok && FindNextFileA(find, &f));
             end = GetLastError();
             FindClose(find);
         }
         // a disk that went away is not the end of the folder: the client would take the rest for deleted
-        if (ok) ok = SendData(s.data, lines, n) && (end == ERROR_NO_MORE_FILES || end == ERROR_FILE_NOT_FOUND);
+        if (ok) ok = SendData(s, lines, n) && (end == ERROR_NO_MORE_FILES || end == ERROR_FILE_NOT_FOUND);
     }
     Close(s.data);
     Reply(s, ok ? "226 Done" : "426 Transfer aborted");
@@ -443,33 +463,43 @@ static DWORD WINAPI DiskThread(LPVOID arg)
     return 0;
 }
 
-static void Transfer(Session& s, const char* arg, bool store)
+static const char* Refused()                // why a name could not be opened or made
+{
+    const DWORD e = GetLastError();
+    return e == ERROR_INVALID_NAME ? "553 Not a name for this disk: at most 42 characters, none of \"*+,:;<=>?\\|" :
+        e == ERROR_SHARING_VIOLATION ? "450 The file is in use" : "550 Failed";
+}
+
+static void Transfer(Session& s, const char* arg, bool store, bool append)
 {
     char path[PATHLEN];
     if (!s.buf) s.buf = (char*)VirtualAlloc(NULL, XFER, MEM_COMMIT, PAGE_READWRITE);
     if (!s.buf) { Reply(s, "451 Out of memory"); return; }
     HANDLE file = INVALID_HANDLE_VALUE;
+    const DWORD how = !store || (s.rest && !append) ? OPEN_EXISTING : OPEN_ALWAYS;
+    SetLastError(0);
     if (Target(s, arg, path))
-        file = CreateFileA(path, store ? GENERIC_WRITE : GENERIC_READ, FILE_SHARE_READ, NULL,
-            !store || s.rest ? OPEN_EXISTING : CREATE_ALWAYS, 0, NULL);
-    if (file == INVALID_HANDLE_VALUE) { Reply(s, "550 Cannot open file"); return; }
+        file = CreateFileA(path, store ? GENERIC_WRITE : GENERIC_READ, FILE_SHARE_READ, NULL, how, 0, NULL);
+    const bool made = how == OPEN_ALWAYS && GetLastError() != ERROR_ALREADY_EXISTS;
+    if (file == INVALID_HANDLE_VALUE) { Reply(s, Refused()); return; }
     bool ok = true;
-    if (s.rest) {
-        LONG high = 0;
-        const DWORD size = GetFileSize(file, (DWORD*)&high);
-        if (s.rest > (((ULONGLONG)high << 32) | size)) {
-            CloseHandle(file);
-            Reply(s, "554 The file ends before that");
-            return;
-        }
-        high = (LONG)(s.rest >> 32);
-        SetFilePointer(file, (LONG)s.rest, &high, FILE_BEGIN);
-        if (store) SetEndOfFile(file);
+    DWORD high = 0;
+    const DWORD low = GetFileSize(file, &high);
+    const ULONGLONG size = ((ULONGLONG)high << 32) | low;
+    if (append) s.rest = size;
+    if (s.rest > size) {
+        CloseHandle(file);
+        Reply(s, "554 The file ends before that");
+        return;
     }
+    LONG to = (LONG)(s.rest >> 32);
+    SetFilePointer(file, (LONG)s.rest, &to, FILE_BEGIN);
     Reply(s, "150 Opening data connection");
-    if (!OpenData(s)) {
+    // an old file is cut only now: without a data connection it stays as it was
+    if (!OpenData(s) || (store && s.rest < size && !SetEndOfFile(file))) {
         Close(s.data);
         CloseHandle(file);
+        if (made && !size) DeleteFileA(path);       // the empty one of just now: the client would find a file when it tries again
         Reply(s, "425 Data connection failed");
         return;
     }
@@ -483,7 +513,8 @@ static void Transfer(Session& s, const char* arg, bool store)
         strncpy(x.name, base, sizeof(x.name) - 1);
     }
     x.store = store;
-    x.size = store ? 0 : GetFileSize(file, NULL);
+    x.size = store ? 0 : size;
+    x.bytes = s.rest;
     Pipe p;
     memset(&p, 0, sizeof(p));
     p.file = file;
@@ -506,12 +537,12 @@ static void Transfer(Session& s, const char* arg, bool store)
             // What arrived before an error is kept, for the client to resume.
             int have = 0, r = 1;
             while (have < SLOT && !p.failed) {
-                r = RecvData(s.data, block + have, SLOT - have);
+                r = RecvData(s, block + have, SLOT - have);
                 if (r <= 0) break;
                 have += r;
             }
             total += have;
-            if (LISTED) x.bytes = total;
+            if (LISTED) x.bytes = s.rest + total;
             p.len[i] = have;
             ReleaseSemaphore(p.filled, 1, NULL);
             if (r <= 0 || p.failed || g_stop) {
@@ -526,14 +557,14 @@ static void Transfer(Session& s, const char* arg, bool store)
         } else {
             int n = p.len[i];
             if (!n) break;
-            ok = !g_stop && SendData(s.data, block, n);
+            ok = !g_stop && SendData(s, block, n);
             if (!ok) {
                 p.quit = true;
                 ReleaseSemaphore(p.empty, 1, NULL);
                 break;
             }
             total += n;
-            if (LISTED) x.bytes = total;
+            if (LISTED) x.bytes = s.rest + total;
             ReleaseSemaphore(p.empty, 1, NULL);
         }
     }
@@ -547,7 +578,7 @@ static void Transfer(Session& s, const char* arg, bool store)
     CloseHandle(file);
     Close(s.data);
     if (LISTED) x.done = ok;
-    if (!ok) { Reply(s, !p.failed ? "426 Transfer aborted" : store ? "552 Cannot write: disk full?" : "451 Cannot read the file"); return; }
+    if (!ok) { Reply(s, !p.failed ? "426 Transfer aborted" : store ? "552 Cannot write: the disk is full, or the file would be over 4 GB" : "451 Cannot read the file"); return; }
     char line[64];
     Fmt(line, sizeof(line), "226 Done: %I64u KB in %u ms", total / 1024, GetTickCount() - began);
     Reply(s, line);
@@ -561,14 +592,18 @@ static void Serve(Session& s)
         char* arg = strchr(line, ' ');
         if (arg) *arg++ = 0; else arg = line + strlen(line);
         const char* c = line;
+        while ((BYTE)*c >= 0xF0) ++c;               // Telnet's signs before ABOR
+        if ((*c == 'X' || *c == 'x') && strlen(c) == 4) ++c;    // XMKD, XRMD, XPWD, XCWD: ftp.exe of Windows says it so
         if (Is(c, "QUIT")) { Reply(s, "221 Bye"); return; }
         else if (Is(c, "USER")) { s.user = !strcmp(arg, "xbox"); s.authed = false; Reply(s, "331 Password required"); }
         else if (Is(c, "PASS")) { s.authed = s.user && !strcmp(arg, "xbox"); Reply(s, s.authed ? "230 Logged in" : "530 Login incorrect"); }
         else if (Is(c, "SYST")) Reply(s, "215 UNIX Type: L8");
-        else if (Is(c, "FEAT")) Reply(s, "211-Features\r\n EPSV\r\n PASV\r\n SIZE\r\n REST STREAM\r\n211 End");
+        else if (Is(c, "FEAT")) Reply(s, "211-Features\r\n EPSV\r\n PASV\r\n SIZE\r\n REST STREAM\r\n UTF8\r\n211 End");
+        // names are UTF-8 for xam: without this a client sends them in the PC's own code page and the console can't open the file
+        else if (Is(c, "OPTS")) Reply(s, Is(arg, "UTF8 ON") || Is(arg, "UTF8") ? "200 OK" : "501 Unknown option");
         else if (Is(c, "NOOP")) Reply(s, "200 OK");
         else if (!s.authed) Reply(s, "530 Log in first");
-        else if (Is(c, "PWD") || Is(c, "XPWD")) { Fmt(text, sizeof(text), "257 \"%s\"", s.cwd); Reply(s, text); }
+        else if (Is(c, "PWD")) { Fmt(text, sizeof(text), "257 \"%s\"", s.cwd); Reply(s, text); }
         else if (Is(c, "TYPE")) Reply(s, (*arg == 'A' || *arg == 'a' || *arg == 'I' || *arg == 'i') ? "200 OK" : "504 Unsupported");
         else if (Is(c, "MODE")) Reply(s, Is(arg, "S") ? "200 OK" : "504 Unsupported");
         else if (Is(c, "STRU")) Reply(s, Is(arg, "F") ? "200 OK" : "504 Unsupported");
@@ -590,7 +625,7 @@ static void Serve(Session& s)
             } else Reply(s, "550 No such directory");
         }
         else if (Is(c, "LIST") || Is(c, "NLST")) { List(s, arg, Is(c, "NLST")); s.rest = 0; }
-        else if (Is(c, "RETR") || Is(c, "STOR")) { Transfer(s, arg, Is(c, "STOR")); s.rest = 0; }
+        else if (Is(c, "RETR") || Is(c, "STOR") || Is(c, "APPE")) { Transfer(s, arg, !Is(c, "RETR"), Is(c, "APPE")); s.rest = 0; }
         else if (Is(c, "SIZE")) {
             WIN32_FILE_ATTRIBUTE_DATA d;
             if (Target(s, arg, path) && GetFileAttributesExA(path, GetFileExInfoStandard, &d) && !(d.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)) {
@@ -599,14 +634,18 @@ static void Serve(Session& s)
             } else Reply(s, "550 Not a file");
         }
         else if (Is(c, "DELE")) Reply(s, Target(s, arg, path) && DeleteFileA(path) ? "250 Deleted" : "550 Failed");
-        else if (Is(c, "MKD")) Reply(s, Target(s, arg, path) && CreateDirectoryA(path, NULL) ? "257 Created" : "550 Failed");
+        else if (Is(c, "MKD")) { SetLastError(0); Reply(s, Target(s, arg, path) && CreateDirectoryA(path, NULL) ? "257 Created" : Refused()); }
         else if (Is(c, "RMD")) Reply(s, Target(s, arg, path) && RemoveDirectoryA(path) ? "250 Removed" : "550 Failed");
         else if (Is(c, "RNFR")) {
             if (Target(s, arg, s.from) && GetFileAttributesA(s.from) != INVALID_FILE_ATTRIBUTES) Reply(s, "350 Ready for RNTO");
             else { s.from[0] = 0; Reply(s, "550 Not found"); }
         }
         else if (Is(c, "RNTO")) {
-            Reply(s, s.from[0] && Target(s, arg, path) && MoveFileA(s.from, path) ? "250 Renamed" : "550 Failed");
+            // FATX moves a folder into itself without a word: it would be gone, with all it holds
+            const int n = (int)strlen(s.from);
+            SetLastError(0);
+            Reply(s, n && Target(s, arg, path) && !((int)strlen(path) > n && path[n] == '\\' && Same(path, s.from, n)) &&
+                MoveFileA(s.from, path) ? "250 Renamed" : Refused());
             s.from[0] = 0;
         }
         else Reply(s, "502 Not implemented");
@@ -617,12 +656,14 @@ static DWORD WINAPI SessionThread(LPVOID param)
 {
     Session s;
     memset(&s, 0, sizeof(s));
-    s.ctl = (SOCKET)param;
+    s.place = (int)param;
+    s.ctl = g_place[s.place].socket;
     s.pasv = s.data = INVALID_SOCKET;
     s.cwd[0] = '/';
     int size = sizeof(s.peer);
     InterlockedIncrement(&g_clients);
     if (!getpeername(s.ctl, (sockaddr*)&s.peer, &size)) Serve(s);
+    if (g_place[s.place].leave) Reply(s, "421 Idle, and another client needs the place");
     InterlockedDecrement(&g_clients);
     Close(s.pasv);
     Close(s.data);
@@ -631,24 +672,39 @@ static DWORD WINAPI SessionThread(LPVOID param)
     return 0;
 }
 
+static bool Ended(int i, DWORD ms)          // this place is free
+{
+    if (g_thread[i] && WaitForSingleObject(g_thread[i], ms) == WAIT_OBJECT_0) {
+        CloseHandle(g_thread[i]);
+        g_thread[i] = NULL;
+    }
+    return !g_thread[i];
+}
+
 static DWORD WINAPI AcceptThread(LPVOID)
 {
     while (!g_stop) {
         if (!Wait(g_listen, false, 1000)) continue;
         SOCKET s = accept(g_listen, NULL, NULL);
         if (s == INVALID_SOCKET) continue;
-        int i = 0;
+        int i = 0, oldest = -1;
+        DWORD most = PLACE_MS;
         for (; i < SESSIONS; ++i) {
-            if (g_thread[i] && WaitForSingleObject(g_thread[i], 0) == WAIT_OBJECT_0) {
-                CloseHandle(g_thread[i]);
-                g_thread[i] = NULL;
-            }
-            if (!g_thread[i]) break;
+            if (Ended(i, 0)) break;
+            const DWORD idle = g_place[i].idle, ms = GetTickCount() - idle;
+            if (idle && (int)ms >= (int)most) { most = ms; oldest = i; }
+        }
+        if (i == SESSIONS && oldest >= 0) {
+            g_place[oldest].leave = true;
+            if (Ended(oldest, 1000)) i = oldest;
         }
         if (i < SESSIONS && Prepare(s))
         {
             static const DWORD core[SESSIONS] = { 2, 4, 3, 5 };
-            g_thread[i] = CreateThread(NULL, 0x8000, SessionThread, (LPVOID)s, CREATE_SUSPENDED, NULL);
+            g_place[i].socket = s;
+            g_place[i].idle = 0;
+            g_place[i].leave = false;
+            g_thread[i] = CreateThread(NULL, 0x8000, SessionThread, (LPVOID)i, CREATE_SUSPENDED, NULL);
             if (g_thread[i]) { XSetThreadProcessor(g_thread[i], core[i]); ResumeThread(g_thread[i]); }
         }
         if (i == SESSIONS || !g_thread[i]) {
@@ -729,7 +785,7 @@ const char* FtpStart(char* ip)
     local.sin_port = htons(21);
     if (g_listen == INVALID_SOCKET || bind(g_listen, (sockaddr*)&local, sizeof(local)) || listen(g_listen, SESSIONS))
         return "PORT 21 IN USE";
-    g_accept = CreateThread(NULL, 0x4000, AcceptThread, NULL, CREATE_SUSPENDED, NULL);
+    g_accept = CreateThread(NULL, 0x8000, AcceptThread, NULL, CREATE_SUSPENDED, NULL);
     if (g_accept) { XSetThreadProcessor(g_accept, 1); ResumeThread(g_accept); }
     return g_accept ? NULL : "THREAD ERROR";
 }

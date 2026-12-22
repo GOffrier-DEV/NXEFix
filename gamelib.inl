@@ -39,8 +39,8 @@ static void MakeItem(BYTE* item, DWORD device, const GameIndex* x, const GameRec
     memset(item, 0, ITEM);
     *(DWORD*)item = device;
     *(DWORD*)(item + 4) = 0x7000;
-    const char* name = GameName(x, g);
-    for (int i = 0; i < 63 && name[i]; i++) ((WCHAR*)(item + 8))[i] = ((WCHAR*)(item + 344))[i] = (BYTE)name[i];
+    GameTitle((WCHAR*)(item + 8), GameName(x, g));
+    memcpy(item + 344, item + 8, 128);
     memcpy(item + 264, "PRISM_", 6);
     for (int k = 0; k < 8; k++) item[270 + k] = "0123456789ABCDEF"[g->id >> (28 - 4 * k) & 15];
     *(DWORD*)(item + 320) = g->title;

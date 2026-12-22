@@ -1,4 +1,4 @@
-// Hooks XNotifyBroadcast: feeds the Live status to the sign-in retry (dashftp.cpp) and keeps a boot log in memory
+// Hooks XNotifyBroadcast: feeds the Live status to the sign-in retry (dashftp.cpp) and keeps a log in memory
 // (tick, id, parameter, caller), to be read over XBDM. Ids 0xEnnnnnnn are the plugin's own.
 #include <xtl.h>
 #include <ppcintrinsics.h>
@@ -11,20 +11,25 @@
 #define RESUME  0x816A93EC
 
 struct Entry { DWORD tick, id, param, caller; };
-#define MAXLOG 224                      // with 256 the plugin's data needs one page of 4 KB more
-static Entry g_log[MAXLOG];
-static volatile LONG g_count;
+#define FIRST  64                       // the start of the boot stays,
+#define LATEST 160                      // of the rest there are the latest ones, in a ring. With 32 more the plugin's data may need another page
+static struct {
+    char mark[8];                       // to find it over XBDM
+    volatile LONG count;                // of all entries ever: number n is in log[n < FIRST ? n : FIRST + (n - FIRST) % LATEST]
+    WORD first, latest;
+    Entry log[FIRST + LATEST];
+} g_log = { "NXELOG1", 0, FIRST, LATEST };
 
 extern "C" void LogNotify(DWORD id, DWORD param, DWORD caller)
 {
     if (id == 0x02000001) LiveStatus(param);
     if (id == 0x8A000006) LibraryDatabaseChanged();
-    LONG i;                             // threads of several cores come here at once: each gets a place of its own
-    do if ((i = g_count) >= MAXLOG) return; while (InterlockedCompareExchange(&g_count, i + 1, i) != i);
-    g_log[i].tick = GetTickCount();
-    g_log[i].id = id;
-    g_log[i].param = param;
-    g_log[i].caller = caller;
+    DWORD n = InterlockedIncrement(&g_log.count) - 1;       // threads of several cores come here at once: each gets a place of its own
+    Entry& e = g_log.log[n < FIRST ? n : FIRST + (n - FIRST) % LATEST];
+    e.tick = GetTickCount();
+    e.id = id;
+    e.param = param;
+    e.caller = caller;
 }
 
 // At the site r31 is the notification id, r29 the parameter, and the caller's lr sits at 0x78(r1).

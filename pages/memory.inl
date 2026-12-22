@@ -1,4 +1,4 @@
-// How much memory is left, kept for reading afterwards (the boot log of notifylog.cpp is full by the time a game runs).
+// How much memory is left, kept for reading afterwards (the log of notifylog.cpp has other things in it by the time a game runs).
 // Everything the Guide and the pages use belongs to the system and is the same memory in the dash and in a game:
 // - programs, textures, glyphs, frame: pages of the system's pool (xam 816E5AA8 asks the kernel for pool 2, never the title's)
 // - xam's heaps 1 to 8: fixed sizes, committed when xam starts (816E6618). 4 is all of XUI (3264 KB), 1 is xam's own (1984 KB)

@@ -3,6 +3,8 @@
 #include <xtl.h>
 int MusicType(const WCHAR* name);                           // by extension: 4 MP3 and ours, 8 WMA, others
 int MusicInfo(const WCHAR* path, BYTE* song);               // fills xam's song record; path relative to HDD:\Music
+struct TagFile { HANDLE h; DWORD pos, at, have, chunk; BYTE buf[16384]; };
+DWORD MusicTags(const char* file, const WCHAR* path, TagFile& f, BYTE* song);  // the same for a scan; file: as the title opens it. The disc's number
 int MusicOpen(const WCHAR* path, int type, void** stream);
 void MusicScanLink();                                       // makes PrsmM: for the calling title
 void XamPut(DWORD at, DWORD value);                         // writes a word of code or data in a system module

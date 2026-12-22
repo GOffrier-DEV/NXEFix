@@ -63,10 +63,16 @@ struct Song {
     Text folder, name;                      // UTF-8: "Artist\\Album\\" relative to Music; "file.mp3", 0, the title, 0
     Text performer;
     DWORD stamp, ms;
-    U16 track, format;
+    U16 track, format;                      // track: TrackOf
     U16 in[KINDS];                          // groups, NOGROUP none
 };
 #define NOGROUP 0xFFFF
+// Discs of one album go one after the other: the disc's number less one is in the upper 6 bits of Song::track
+static U16 TrackOf(DWORD track, DWORD disc)
+{
+    if (track > 1023) track = 1023;
+    return (U16)(track && disc > 1 && disc < 65 ? ((disc - 1) << 10) | track : track);
+}
 // A scan makes the index in the dash's memory, where there is plenty. A game ends that, so a copy goes into the system's pages, exactly
 // as large as needed. A library that is too big for those stays in the dash's memory: it is there in the dash as always, and not in games.
 struct Index {
@@ -303,6 +309,7 @@ struct Scan {
     char path[300];                         // "PrsmM:\Music\" and what follows
     WCHAR wide[260];
     BYTE song[984];                         // xam's song record
+    TagFile file;
 };
 #define SCAN_ROOT "PrsmM:\\Music\\"
 #define SCAN_SKIP (sizeof(SCAN_ROOT) - 1)
@@ -366,9 +373,9 @@ static void AddFile(Scan& s, const WIN32_FIND_DATAA& fd)
         } else if (same->in[ARTIST] != NOGROUP) lstrcpynW((WCHAR*)albumArtist, (const WCHAR*)Wide(s.old, s.old->groups[ARTIST][same->in[ARTIST]].name), 40);
         if (same->in[GENRE] != NOGROUP) lstrcpynW((WCHAR*)genre, (const WCHAR*)Wide(s.old, s.old->groups[GENRE][same->in[GENRE]].name), 40);
     } else {
-        MusicInfo(s.wide, s.song);
+        const DWORD disc = MusicTags(s.path, s.wide, s.file, s.song);
         n.ms = *(DWORD*)(s.song + 976);
-        n.track = (U16)*(DWORD*)(s.song + 972);
+        n.track = TrackOf(*(DWORD*)(s.song + 972), disc);
         n.format = (U16)*(DWORD*)(s.song + 980);
         if (!(n.format & 0xC)) n.format = (U16)MusicType(name);
         title[39] = performer[39] = album[39] = albumArtist[39] = genre[39] = 0;
@@ -499,7 +506,7 @@ static bool Arrange(Index* x)               // groups by name, songs by title
 #define CACHE_FOLDER "PrsmM:\\NXEfix"
 #define CACHE        CACHE_FOLDER "\\music.idx"
 #define CACHE_NEW    CACHE_FOLDER "\\music.new"
-#define CACHE_MAGIC  0x504D4932             // PMI2: change it when tags are read differently
+#define CACHE_MAGIC  0x504D4933             // PMI3: change it when tags are read differently
 struct File {
     HANDLE h;
     BYTE buf[4096];
@@ -798,6 +805,7 @@ static DWORD WINAPI ScanThread(LPVOID)
     }
     g_scanTick = GetTickCount();
     InterlockedExchange(&g_scanning, 0);
+    __sync();
     if (g_scanAgain) LibraryScan();
     return 0;
 }
@@ -807,6 +815,7 @@ void LibraryScan()
 {
     while (InterlockedCompareExchange(&g_scanning, 1, 0)) {
         InterlockedExchange(&g_scanAgain, 1);
+        __sync();                           // seen by the thread before this looks whether it has ended; there the other way round
         if (g_scanning) return;             // its thread sees it when it ends
     }
     g_scanAgain = 0;
@@ -1066,7 +1075,7 @@ static void PutSong(const Index* x, const Song& s, BYTE* item, int size)
     if (s.in[ALBUM] != NOGROUP) lstrcpynW((WCHAR*)(item + 732), (const WCHAR*)Wide(x, x->groups[ALBUM][s.in[ALBUM]].name), 40);
     if (s.in[ARTIST] != NOGROUP) lstrcpynW((WCHAR*)(item + 812), (const WCHAR*)Wide(x, x->groups[ARTIST][s.in[ARTIST]].name), 40);
     if (s.in[GENRE] != NOGROUP) lstrcpynW((WCHAR*)(item + 892), (const WCHAR*)Wide(x, x->groups[GENRE][s.in[GENRE]].name), 40);
-    *(DWORD*)(item + 972) = s.track;
+    *(DWORD*)(item + 972) = s.track & 1023;
     *(DWORD*)(item + 976) = s.ms;
     *(DWORD*)(item + 980) = s.format;
 }

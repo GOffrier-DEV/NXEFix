@@ -361,17 +361,41 @@ const WCHAR* GameIcon(DWORD id)                         // the dash's thread
     // a picture that is in games.icn takes one read. One that has to come out of the xex isn't waited for
     if (s.state == ICON_WANTED && now - g_iconMissed > 1000) while (s.state == ICON_WANTED && GetTickCount() - now < 40) Sleep(1);
     if (s.state == ICON_WANTED) { g_iconMissed = now; g_iconLate = true; }
-    return s.state == ICON_READY ? s.url : NULL;
+    if (s.state != ICON_READY) return NULL;
+    __lwsync();                         // the picture and its locator were written before
+    return s.url;
+}
+// Games that come by FTP while the dash runs: once nothing has arrived for some seconds the folders are looked through again. Known games
+// aren't opened for that. Also when a game that was to be started has gone
+static volatile LONG g_scans;                           // a scan is on its way
+static volatile bool g_rescan;
+static struct { DWORD sum, since; bool wait; } g_ftp;
+static bool RunThread(LPTHREAD_START_ROUTINE run, int core);
+static DWORD WINAPI RescanThread(LPVOID);
+static void WatchGames()                                // every 2 s; memory only
+{
+    FtpXfer x[FTP_RECENT];
+    DWORD sum = 0, now = GetTickCount();
+    for (int i = 0, n = FtpRecent(x); i < n; i++) if (x[i].store) {
+        sum = Sum(sum + 1, x[i].name, sizeof(x[i].name));
+        sum = Sum(sum + x[i].done, &x[i].bytes, sizeof(x[i].bytes));
+    }
+    if (sum != g_ftp.sum) { g_ftp.wait = sum != 0; g_ftp.sum = sum; g_ftp.since = now; }
+    if (!g_rescan && !(g_ftp.wait && now - g_ftp.since > 5000)) return;
+    if (!g_loaded || InterlockedCompareExchange(&g_scans, 1, 0)) return;        // when that one is done
+    g_rescan = g_ftp.wait = false;
+    if (!RunThread(RescanThread, 5)) g_scans = 0;
 }
 static DWORD WINAPI IconThread(LPVOID)
 {
     for (;;) {
-        WaitForSingleObject(g_iconWanted, INFINITE);
+        if (WaitForSingleObject(g_iconWanted, 2000) == WAIT_TIMEOUT) { WatchGames(); continue; }
         for (bool any = true; any; ) {
             any = false;
             for (int i = 0; i < ICONS; i++) {
                 IconSlot& s = g_icons[i];
                 if (s.state != ICON_WANTED) continue;
+                __lwsync();             // its id was written before
                 any = true;
                 BYTE* data = g_iconData + i * THUMB_MAX;
                 DWORD id = s.id, length = 0;
@@ -491,13 +515,13 @@ static void Checkpoint(GameScan& s, bool end)
     PublishGames(x);
     GamesChanged();
 }
+static DWORD Stamp(DWORD size, const FILETIME& t) { return (size ^ t.dwLowDateTime ^ t.dwHighDateTime) | 1; }
 static DWORD Stamp(const char* path)        // of a file; 0: it isn't there
 {
     WIN32_FILE_ATTRIBUTE_DATA a;
     SetLastError(ERROR_FILE_NOT_FOUND);     // for a folder of that name
     if (!GetFileAttributesExA(path, GetFileExInfoStandard, &a) || (a.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)) return 0;
-    DWORD v = (a.nFileSizeLow ^ a.ftLastWriteTime.dwLowDateTime ^ a.ftLastWriteTime.dwHighDateTime) | 1;
-    return v;
+    return Stamp(a.nFileSizeLow, a.ftLastWriteTime);
 }
 static bool Taken(GameScan& s, DWORD id)    // also takes it
 {
@@ -520,18 +544,19 @@ static bool AddGame(GameScan& s, char* full, const char* path, char* end, const 
     int was = s.old ? FindGame(s, path, hash) : -1;
     if (was >= 0 && (s.seen[was] || s.old->games[was].created == when)) { if (!s.seen[was]) { s.seen[was] = 1; s.kept++; } return true; }
     Cat(end, "\\default.xex");
-    DWORD stamp = Stamp(full);
+    Xex x;
+    FILETIME t;
+    bool ok = OpenXex(full, x);             // one search through the folder for both; FATX has one source for times and sizes (800D23A0)
+    DWORD error = GetLastError(), stamp = x.file != INVALID_HANDLE_VALUE && GetFileTime(x.file, NULL, NULL, &t) ? Stamp(GetFileSize(x.file, NULL), t) : 0;
+    DWORD title = x.titleId, media = x.mediaId;
+    CloseXex(x);
+    if (!stamp && (x.file != INVALID_HANDLE_VALUE || (error != ERROR_FILE_NOT_FOUND && error != ERROR_PATH_NOT_FOUND))) { stamp = Stamp(full); error = GetLastError(); }
     if (!stamp) {
-        DWORD error = GetLastError();
         if (error != ERROR_FILE_NOT_FOUND && error != ERROR_PATH_NOT_FOUND) s.broken = true;
         *end = 0;
         return false;
     }
     if (s.kept + s.count >= GAMES_MOST) { *end = 0; return true; }
-    Xex x;
-    bool ok = OpenXex(full, x);
-    DWORD title = x.titleId, media = x.mediaId;
-    CloseXex(x);
     *end = 0;
     if (!ok) {                              // damaged, or not for this console
         if (was >= 0 && !s.seen[was] && x.file == INVALID_HANDLE_VALUE) { s.seen[was] = 1; s.kept++; }      // or in use, by FTP: the next scan sees
@@ -645,11 +670,11 @@ static void TendGames()
     GamesPut(x);
     if (changed) ScanGames();
 }
-static void GamesSettings()                 // Games=HDD:\folder in HDD:\NXEfix\nxefix.ini
+static void GamesSettings(char* root)       // 80 characters: Games=HDD:\folder in HDD:\NXEfix\nxefix.ini
 {
     char text[1024];
     DWORD got = 0;
-    Cat(g_gamesRoot, GAMES_ROOT);
+    Cat(root, GAMES_ROOT);
     HANDLE f = CreateFileA(GAMES_FILES "nxefix.ini", GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, 0, NULL);
     if (f == INVALID_HANDLE_VALUE) return;
     ReadFile(f, text, sizeof(text) - 1, &got, NULL);
@@ -657,11 +682,11 @@ static void GamesSettings()                 // Games=HDD:\folder in HDD:\NXEfix\
     text[got] = 0;
     for (char* line = text; line; ) {
         if (!_strnicmp(line, "Games=HDD:\\", 11)) {
-            char* p = Cat(g_gamesRoot, ROOT);
-            for (line += 11; (BYTE)*line >= ' ' && p < g_gamesRoot + sizeof(g_gamesRoot) - 1; ) *p++ = *line++;
-            while (p > g_gamesRoot + sizeof(ROOT) - 1 && (p[-1] == '\\' || p[-1] == ' ')) p--;
+            char* p = Cat(root, ROOT);
+            for (line += 11; (BYTE)*line >= ' ' && p < root + 80 - 1; ) *p++ = *line++;
+            while (p > root + sizeof(ROOT) - 1 && (p[-1] == '\\' || p[-1] == ' ')) p--;
             *p = 0;
-            if (p == g_gamesRoot + sizeof(ROOT) - 1) Cat(g_gamesRoot, GAMES_ROOT);
+            if (p == root + sizeof(ROOT) - 1) Cat(root, GAMES_ROOT);
         }
         line = strchr(line, '\n');
         if (line) line++;
@@ -671,7 +696,7 @@ static DWORD WINAPI GamesThread(LPVOID)
 {
     DWORD start = GetTickCount();
     Link();
-    GamesSettings();
+    GamesSettings(g_gamesRoot);
     g_iconEnd = 0;
     GameIndex* x = LoadGames();
     if (x) CheckIcons(x);
@@ -682,9 +707,18 @@ static DWORD WINAPI GamesThread(LPVOID)
     if (x) PublishGames(x);
     LogNotify(0xE1000004, x ? x->count : 0, GetTickCount() - start);            // games, ms
     g_loaded = true;
+    SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_LOWEST);              // nobody waits for the rest: pictures on screen go first
     for (int i = 0; i < 600 && !g_home; i++) Sleep(50);                         // the home page first
     ScanGames();
     TendGames();
+    g_scans = 0;
+    return 0;
+}
+static DWORD WINAPI RescanThread(LPVOID)
+{
+    SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_LOWEST);
+    ScanGames();
+    g_scans = 0;
     return 0;
 }
 static bool RunThread(LPTHREAD_START_ROUTINE run, int core)
@@ -707,7 +741,8 @@ void GamesStart()
     g_iconLate = false;
     g_iconMissed = GetTickCount() - 5000;
     g_iconWanted = g_icons ? CreateEvent(NULL, FALSE, FALSE, NULL) : NULL;
-    if (!RunThread(GamesThread, 5)) g_loaded = true;
+    g_scans = 1;
+    if (!RunThread(GamesThread, 5)) { g_loaded = true; g_scans = 0; }
     if (g_iconWanted) RunThread(IconThread, 5);
 }
 void GamesHome() { g_home = true; }
@@ -720,7 +755,7 @@ void GamesReset()                           // the last dash's memory and thread
 {
     g_index = NULL;
     g_indexLock = 0;
-    g_loaded = g_home = false;
+    g_loaded = g_home = g_rescan = false;
     g_iconWanted = NULL;
     g_gamesRun = 0;
 }

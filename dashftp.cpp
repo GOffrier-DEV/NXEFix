@@ -172,15 +172,18 @@ static void* SceneRoot() { BYTE* m = (BYTE*)DashModule; void* r = *(void**)(m + 
 static void Park(void* h)
 {
     BYTE* o = ((ObjFn)0x921D9F40)(h, *(void**)0x92807010);
-    if (!o || g_nhid >= 64 || *(float*)(o + 44) >= 4000.0f) return;     // gone, or already parked
+    if (!o || *(float*)(o + 44) >= 4000.0f) return;     // gone, or already parked
+    int i = 0;
+    while (i < g_nhid && g_hid[i] != h) i++;
+    if (i == 64) return;
     float p[3] = { *(float*)(o + 44) + 5000.0f, *(float*)(o + 48), *(float*)(o + 52) };
     ((SetPosFn)0x92189cb8)(h, p);
-    g_hid[g_nhid++] = h;
+    g_hid[i] = h;
+    if (i == g_nhid) g_nhid++;
 }
-static void Hide()
+static void Hide()                          // again and again: a page of Live's that arrives meanwhile brings new layers
 {
     static const char* const names[] = { "ChannelLayer", "AnchorLayer", "XuiScene1", "Legend" };
-    g_nhid = 0;
     for (int i = 0; i < 4; i++) if (void* h = FindByName(SceneRoot(), names[i], 0)) Park(h);
     if (void* hp = FindByName(SceneRoot(), "HomePageScene1", 0))
     {
@@ -198,7 +201,7 @@ static void Unhide()
     // Only x is shifted back, so a y/z the dash animated meanwhile is kept.
     for (int i = 0; i < g_nhid; i++) {
         BYTE* o = ((ObjFn)0x921D9F40)(g_hid[i], *(void**)0x92807010);
-        if (!o) continue;
+        if (!o || *(float*)(o + 44) < 4000.0f) continue;        // gone, or the dash has placed it itself
         float p[3] = { *(float*)(o + 44) - 5000.0f, *(float*)(o + 48), *(float*)(o + 52) };
         ((SetPosFn)0x92189cb8)(g_hid[i], p);
     }
@@ -227,6 +230,18 @@ static void SizeText(WCHAR*& p, ULONGLONG bytes)
         *p++ = (WCHAR)(L'0' + tenths % 10);
         Cat(p, L" MB");
     }
+}
+
+static void FileName(WCHAR*& p, const char* s)          // UTF-8, or Latin-1 where it isn't
+{
+    while (*s) {
+        DWORD c = (BYTE)*s++;
+        int more = c >= 0xC2 && c < 0xE0 ? 1 : (c & 0xF0) == 0xE0 ? 2 : 0;
+        if (more && (s[0] & 0xC0) == 0x80 && (more == 1 || (s[1] & 0xC0) == 0x80))
+            for (c &= more == 1 ? 31 : 15; more--; ) c = c << 6 | (*s++ & 63);
+        *p++ = (WCHAR)c;
+    }
+    *p = 0;
 }
 
 // rate is in tenths of a megabyte per second, or 0 when idle. The dash's own scene is the backdrop.
@@ -335,8 +350,7 @@ static void Frame(void* title, void* body, const char* ip, const char* error, fl
                     WCHAR line[96];
                     WCHAR* p = line;
                     Cat(p, c.done ? (c.store ? L"Downloaded  " : L"Uploaded  ") : c.store ? L"Downloading  " : L"Uploading  ");
-                    for (const char* n = c.name; *n && p < line + 70;) *p++ = (WCHAR)(BYTE)*n++;
-                    *p = 0;
+                    FileName(p, c.name);
                     Shadowed(dc, X, PY + 158.0f, line, Fade(0xFFFFFFFF, a), a);
                     WCHAR sz[32];
                     WCHAR* s2 = sz;
@@ -352,8 +366,7 @@ static void Frame(void* title, void* body, const char* ip, const char* error, fl
                     WCHAR line[96];
                     WCHAR* p = line;
                     Cat(p, f.store ? L"Down  " : L"Up    ");
-                    for (const char* c = f.name; *c && p < line + 70;) *p++ = (WCHAR)(BYTE)*c++;
-                    *p = 0;
+                    FileName(p, f.name);
                     Shadowed(dc, X, y, line, Fade(0xFFD8D8D8, a), a);
                     WCHAR sz[32];
                     WCHAR* s2 = sz;
@@ -394,6 +407,7 @@ static void FtpScreen()
 {
     char ip[16];
     const char* error = FtpStart(ip);
+    g_nhid = 0;
     Hide();
     void* title = 0;
     void* body = 0;
@@ -426,6 +440,7 @@ static void FtpScreen()
             if (rate) XamResetInactivity();     // or auto-off ends a long transfer: nobody touches a controller
             lastBytes = bytes;
             sample = now;
+            Hide();
         }
         float a = t >= 350 ? 1.0f : (float)t / 350.0f;
         a = 1.0f - (1.0f - a) * (1.0f - a);                 // ease out

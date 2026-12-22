@@ -436,7 +436,7 @@ static int* NowPlayingHook(DWORD* s)        // the page's timer
     if (!g_tries || (int)(GetTickCount() - g_next) < 0) return r;
     g_tries--;
     DWORD id;
-    HANDLE t = CreateThread(NULL, 0x8000, InfoThread, NULL, CREATE_SUSPENDED, &id);
+    HANDLE t = CreateThread(NULL, 0x10000, InfoThread, NULL, CREATE_SUSPENDED, &id);
     if (!t) return r;
     g_running = true;
     XSetThreadProcessor(t, 3);              // not where the dash draws

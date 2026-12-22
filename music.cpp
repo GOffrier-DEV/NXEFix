@@ -232,7 +232,7 @@ static DWORD ReadWav(Song& s, short* to, DWORD n)
                 int r = Sample(w, p + step);
                 if (w.channels > 2) {                       // front pair, plus the rest at half level on both sides
                     int rest = 0;
-                    for (DWORD c = 2; c < w.channels; c++) if (c != 3) rest += Sample(w, p + c * step);
+                    for (DWORD c = 2; c < w.channels; c++) if (c != 3 || w.channels < 6) rest += Sample(w, p + c * step);
                     l = (l + rest / 4) / 2;
                     r = (r + rest / 4) / 2;
                     if (l > 32767) l = 32767; if (l < -32768) l = -32768;
@@ -311,26 +311,6 @@ static int Decode(void* codec, DWORD room, DWORD* out)
     return ((int (*)(void*, DWORD))VT(sink, 72))(sink, *out);
 }
 
-static int Seek(void* codec, DWORD ms, DWORD* actual)
-{
-    Song& s = Of(codec);
-    if (s.mc) { if (!mc_seek(s.mc, ms)) return FAIL; }
-    else {
-        Wav& w = s.w;
-        if (!w.frame) return FAIL;
-        ULONGLONG at = (ULONGLONG)ms * w.rate / 1000 * w.frame;
-        if (at > w.dataSize) at = w.dataSize / w.frame * w.frame;
-        if (at + w.dataPos > 0x7FFFFFFF || !IoSeek(s.io.h, w.dataPos + (DWORD)at)) return FAIL;
-        w.left = w.dataSize - (DWORD)at;
-    }
-    PaceLock();                             // what was waiting is dropped
-    PaceReset(g_pace, Ms(), s.rate / s.div * s.channels * 2);
-    Decide();
-    PaceUnlock();
-    if (actual) *actual = ms;
-    return 0;
-}
-
 static void* NewCodec()
 {
     static DWORD vt[36];
@@ -340,7 +320,6 @@ static void* NewCodec()
         vt[68 / 4] = (DWORD)SetSource;
         vt[76 / 4] = (DWORD)DropSource;
         vt[120 / 4] = (DWORD)Decode;
-        vt[124 / 4] = (DWORD)Seek;
     }
     BYTE* c = (BYTE*)((void* (*)(DWORD))0x819D1980)(PCM_SIZE + sizeof(Song));
     if (!c) return NULL;
@@ -388,19 +367,8 @@ static int TypeHook(const WCHAR* name, int what)
     return !type && what == 1 && IsOurs(name) ? 4 : type;
 }
 
-// sub_8187F4F8: fills a song record from the file
-static int TagHook(void* reader, const char* device, const WCHAR* path, BYTE* song)
+static void PutTags(BYTE* song, Tags& t, const WCHAR* path)
 {
-    if (!IsOurs(path)) return ((int (*)(void*, const char*, const WCHAR*, BYTE*))0x8187F4F8)(reader, device, path, song);
-    Tags t;
-    void* stream = NULL;
-    memset(&t, 0, sizeof(t));
-    if (((int (*)(void*, const char*, const WCHAR*, int, void**))0x8187F310)(reader, device, path, 4, &stream) >= 0 && stream) {
-        McIo io;
-        OpenIo(stream, io);
-        ReadTags(&io, t);
-        Release(stream);
-    }
     if (!t.title[0]) {                      // the file's name
         const WCHAR *name = path, *dot = NULL;
         for (const WCHAR* p = path; *p; p++) if (*p == '\\') name = p + 1; else if (*p == '.') dot = p;
@@ -414,6 +382,22 @@ static int TagHook(void* reader, const char* device, const WCHAR* path, BYTE* so
     *(DWORD*)(song + 972) = t.track;
     *(DWORD*)(song + 976) = t.ms;
     *(DWORD*)(song + 980) = 4;
+}
+
+// sub_8187F4F8: fills a song record from the file
+static int TagHook(void* reader, const char* device, const WCHAR* path, BYTE* song)
+{
+    if (!IsOurs(path)) return ((int (*)(void*, const char*, const WCHAR*, BYTE*))0x8187F4F8)(reader, device, path, song);
+    Tags t;
+    void* stream = NULL;
+    memset(&t, 0, sizeof(t));
+    if (((int (*)(void*, const char*, const WCHAR*, int, void**))0x8187F310)(reader, device, path, 4, &stream) >= 0 && stream) {
+        McIo io;
+        OpenIo(stream, io);
+        ReadTags(&io, t);
+        Release(stream);
+    }
+    PutTags(song, t, path);
     return 0;
 }
 
@@ -474,6 +458,47 @@ static bool Install()
 #define FOLDER "\\Device\\Harddisk0\\Partition1\\Music\\"
 int MusicType(const WCHAR* name) { return TypeHook(name, 1); }
 int MusicInfo(const WCHAR* path, BYTE* song) { return TagHook(NULL, FOLDER, path, song); }
+
+// For a scan: xam's stream has 128 KB read at every opening and every jump, this one 4 KB, and more when it goes straight on
+static int FileRead(void* h, unsigned char* to, int n)
+{
+    TagFile& f = *(TagFile*)h;
+    int done = 0;
+    while (done < n) {
+        DWORD in = f.pos - f.at;
+        if (f.pos < f.at || in >= f.have) {
+            f.chunk = f.have && f.pos == f.at + f.have ? (f.chunk * 2 < sizeof(f.buf) ? f.chunk * 2 : sizeof(f.buf)) : 4096;
+            f.at = f.pos & ~4095;
+            f.have = 0;
+            if (SetFilePointer(f.h, f.at, NULL, FILE_BEGIN) != f.at || !ReadFile(f.h, f.buf, f.chunk, &f.have, NULL)) { f.have = 0; break; }
+            in = f.pos - f.at;
+            if (in >= f.have) break;        // the end
+        }
+        DWORD k = f.have - in < (DWORD)(n - done) ? f.have - in : n - done;
+        memcpy(to + done, f.buf + in, k);
+        done += k;
+        f.pos += k;
+    }
+    return done;
+}
+static int FileSeek(void* h, unsigned at) { ((TagFile*)h)->pos = at; return 1; }
+DWORD MusicTags(const char* file, const WCHAR* path, TagFile& f, BYTE* song)
+{
+    if (!IsOurs(path)) { MusicInfo(path, song); return 0; }
+    Tags t;
+    McIo io = { &f, FileRead, FileSeek, 0 };
+    memset(&t, 0, sizeof(t));
+    f.pos = f.at = f.have = 0;
+    f.h = CreateFileA(file, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, 0, NULL);
+    if (f.h != INVALID_HANDLE_VALUE) {
+        DWORD size = GetFileSize(f.h, NULL);
+        if (size <= 0x7FFFFFFF) io.size = size;
+        ReadTags(&io, t);
+        CloseHandle(f.h);
+    }
+    PutTags(song, t, path);
+    return t.disc;
+}
 int MusicOpen(const WCHAR* path, int type, void** stream)
 {
     return ((int (*)(void*, const char*, const WCHAR*, int, void**))0x8187F310)(NULL, FOLDER, path, type, stream);
@@ -489,8 +514,8 @@ void MusicScanLink()
 }
 bool DashRunning()
 {
-    const DWORD* p = (const DWORD*)0x92141F40;      // dashftp.cpp's patch
-    return MmIsAddressValid((void*)p) && *p == 0x60000000;
+    const DWORD* p = (const DWORD*)0x92141F40;      // two words of dashftp.cpp's patch: the first alone is a nop, which a game at this address can have
+    return MmIsAddressValid((void*)p) && *p == 0x60000000 && MmIsAddressValid((void*)0x9214287C) && *(const DWORD*)0x9214287C == 0x39600003;
 }
 
 // Once per power-on

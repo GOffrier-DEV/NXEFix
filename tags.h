@@ -4,7 +4,7 @@
 typedef unsigned short U16;
 struct Tags {
     U16 title[40], artist[40], album[40], albumArtist[40], genre[40];
-    unsigned track, ms;
+    unsigned track, disc, ms;               // 0: not there
 };
 // the file is at its start; false when it isn't one of the three. Fields it doesn't have stay empty.
 bool ReadTags(const McIo* io, Tags& t);

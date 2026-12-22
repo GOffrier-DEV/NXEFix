@@ -51,6 +51,7 @@ static bool Inside()
 static void Alone()                         // a broadcast may still be in a module that is about to go (one second at most)
 {
     LONG me = (LONG)GetCurrentThreadId();
+    __sync();                               // whoever comes in now sees that it is going
     for (int n = 0, i = 0; n < 200 && i < 4; n++) {
         for (i = 0; i < 4 && (!g_inside[i] || g_inside[i] == me); i++);
         if (i < 4) Sleep(5);
@@ -548,7 +549,10 @@ static void OpeningHook(void* hud, DWORD user)
         Look(g_now != NULL, g_now);
     } else {
         g_now = app ? Find(app, *(const DWORD**)0x81AA20F8) : NULL;
-        if (!Look(g_now != NULL, g_now)) g_now = NULL;
+        if (!Look(g_now != NULL, g_now)) {
+            g_now = NULL;
+            EarlyDrop();                    // it is where 17559's has to go, most of them are at 90100000
+        }
         if (app) SetMark(app, g_now);
     }
     ((void (*)(void*, DWORD))0x81693E08)(hud, user);        // the gamer picture: of the new frame
@@ -637,7 +641,10 @@ static int GuideProc(DWORD message, DWORD* a, DWORD b)
     }
     // Its application object is missing when a broadcast comes before the open: it would read through NULL.
     // 80000005 comes with xam's lock on the application, when no broadcast is in here (816BCF60)
-    int r = g_module && *(void* volatile*)(BASE + 0x23F70) ? Call(g_nxe, message, a, b) : 0;
+    LONG* slot = Enter();                   // in first, then the look whether it still is there: Alone()
+    __sync();
+    int r = g_module && *(void* volatile*)(BASE + 0x23F70) ? g_nxe(message, a, b) : 0;
+    Leave(slot);
     if (message == 0x80000005) {
         memset(g_scenes, 0, sizeof(g_scenes));              // they are gone. The look stays: OpeningHook, ClosedHook
         GuideGone();
@@ -682,8 +689,12 @@ static int PageProc(DWORD message, DWORD* a, DWORD b)
         LogNotify(0xE9000012, r, a[0]);
         return r;
     }
-    if (!g_page.open) return (int)0x80004005;               // a broadcast before it was opened: as if it wasn't there yet
-    int r = Call(proc, message, a, b);
+    LONG* slot = Enter();                   // in first, then the look whether it still is there: PageGone()
+    __sync();
+    bool open = g_page.open;                // no: a broadcast before it was opened, as if it wasn't there yet
+    int r = open ? proc(message, a, b) : (int)0x80004005;
+    Leave(slot);
+    if (!open) return r;
     if (message == 0x80000005) {
         g_page.open = false;
         memset(g_scenes, 0, sizeof(g_scenes));
@@ -704,10 +715,11 @@ static int PageRegister(HANDLE module, DWORD id, Proc proc, DWORD number)       
 static void PageGone(bool attached)         // before the module goes: its entry point is a stub, its own DllMain is ours to call
 {
     HANDLE module = g_page.module;
+    g_page.open = false;
+    Alone();                                // it didn't open: xam unloads it without the lock that keeps broadcasts out (816BCF14)
     if (attached) Main(module, 0);
     if (g_page.room) ((void (*)(void*))0x816E6AB0)(g_page.room);            // XMemFree
     g_page.room = NULL;
-    g_page.open = false;
     g_page.proc = NULL;
     g_page.module = NULL;
     g_page.app = NULL;
@@ -770,7 +782,6 @@ static int OpenHook(BYTE* app, DWORD message, DWORD* a, DWORD* b)
     if (g_now) Failed_(g_now);
     g_now = NULL;
     SetMark(app, NULL);
-    Alone();
     PageGone(true);
     *(Proc*)(app + 12) = NULL;
     *(HANDLE*)(app + 8) = NULL;

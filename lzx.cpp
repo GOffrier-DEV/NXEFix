@@ -1,12 +1,20 @@
 #include "lzx.h"
 #include <string.h>
+#ifdef _XBOX
+#include <ppcintrinsics.h>
+#endif
 
 static unsigned int g_extra[51], g_base[51];
-static bool g_tab;
+static volatile bool g_tab;
 
 static void InitTab()
 {
-    if (g_tab) return;
+    if (g_tab) {
+#ifdef _XBOX
+        __lwsync();
+#endif
+        return;
+    }
     int j = 0;
     for (int i = 0; i < 51; i += 2) {
         g_extra[i] = j; if (i + 1 < 51) g_extra[i + 1] = j;
@@ -14,6 +22,9 @@ static void InitTab()
     }
     unsigned int b = 0;
     for (int i = 0; i < 51; i++) { g_base[i] = b; b += 1u << g_extra[i]; }
+#ifdef _XBOX
+    __lwsync();                             // two threads unpack: the table first, then that it is there
+#endif
     g_tab = true;
 }
 

@@ -1,8 +1,9 @@
 #include <xtl.h>
+#include "barrier.h"
 
 const char* FtpStart(char* ip);   // ip holds 16 chars; returns an error text or NULL
 void FtpStop();
-struct FtpXfer { char name[40]; bool store, done; ULONGLONG bytes, size; };    // size is 0 while unknown (uploads)
+struct FtpXfer { char name[44]; bool store, done; ULONGLONG bytes, size; };    // size is 0 while unknown (uploads)
 #define FTP_RECENT 4
 int FtpRecent(FtpXfer* out);        // the latest transfers, newest first
 int FtpClients();                   // clients connected right now

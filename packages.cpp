@@ -1,4 +1,4 @@
-// Fake NXE entries for the games in HDD:\Games, in the style of Shortcut 360.
+// Fake NXE entries for the games in HDD:\Games (or the folder of Games= in nxefix.ini), in the style of Shortcut 360.
 // Each game folder gets a header-only STFS package (type 0x7000) named PRISM_<hash of the folder name> under
 // Content\0000000000000000\<title id>\00007000. The dash lists it as a game (see dashftp.cpp) with the game's own
 // icon, and the launch hook starts the real default.xex. A package is written once; packages whose game is gone
@@ -317,9 +317,33 @@ static DWORD TitleIcon(Xex& x, BYTE* out)
 }
 
 // ---- writing the package ----
+void GameTitle(WCHAR* to, const char* s)            // 64 characters. A folder's name is UTF-8, as FTP sends it, or Latin-1 when it isn't
+{
+    int k = 0;
+    bool utf = true;
+    for (int pass = 0; pass < 2; pass++) {
+        k = 0;
+        for (const BYTE* p = (const BYTE*)s; *p && k < 63; ) {
+            DWORD c = *p++;
+            if (utf && c >= 0x80) {
+                int more = c >= 0xC2 && c < 0xE0 ? 1 : (c & 0xF0) == 0xE0 ? 2 : c >= 0xF0 && c < 0xF5 ? 3 : 0;
+                if (!more) utf = false;
+                c &= 0x3F >> more;
+                for (; more && utf; more--) if ((*p & 0xC0) == 0x80) c = c << 6 | (*p++ & 63); else utf = false;
+                if (!utf) break;
+                if (c >= 0x10000) c = '?';
+            }
+            to[k++] = (WCHAR)c;
+        }
+        if (utf) break;                             // else once more, byte by byte
+    }
+    to[k] = 0;
+}
 static void PutName(BYTE* at, const char* s)        // UTF-16BE, 0x80 bytes
 {
-    for (int i = 0; i < 63 && s[i]; i++) { at[i * 2] = 0; at[i * 2 + 1] = (BYTE)s[i]; }
+    WCHAR w[64];
+    GameTitle(w, s);
+    for (int i = 0; w[i]; i++) { at[i * 2] = (BYTE)(w[i] >> 8); at[i * 2 + 1] = (BYTE)w[i]; }
 }
 
 // The end of the second picture's room: a picture never gets there. A package without it, or made from another default.xex, is made again
@@ -327,6 +351,13 @@ static void PutName(BYTE* at, const char* s)        // UTF-16BE, 0x80 bytes
 #define MARK_IS 0x50525332
 #define NEW_THUMB (THUMB_MAX - 8)
 static DWORD Stamp(const char* path);
+static void GamesSettings(char* root);
+static DWORD Marked(const char* name, const char* xex)      // names with other letters looked wrong in packages of before
+{
+    DWORD v = Stamp(xex);
+    while (*name && (BYTE)*name < 0x80) name++;
+    return *name ? v ^ 0x55544638 : v;
+}
 static void BuildPackage(BYTE* t, const char* name, DWORD titleId, DWORD mediaId, const BYTE* icon, DWORD iconLen, DWORD stamp)
 {
     memset(t, 0, PKG_SIZE);
@@ -373,6 +404,8 @@ struct Game { DWORD hash; bool have; char name[71]; };
 static Game g_games[MAX_GAMES];
 static int g_count;
 static int g_made;
+static char g_packRoot[80];                         // the games folder g_games was read from
+static void PackPath(char* path, const char* name) { Cat(Cat(Cat(Cat(path, g_packRoot), "\\"), name), "\\default.xex"); }
 
 static void Dirs(char* path, DWORD titleId)         // ROOT Content\0000000000000000\<tid>\00007000\ ; returns the end
 {
@@ -393,16 +426,15 @@ static void Create(Game& g)
     Xex x;
     BYTE* pkg = NULL;
     BYTE* icon = NULL;
-    char* p = Cat(path, ROOT "Games\\");
-    p = Cat(p, g.name);
-    Cat(p, "\\default.xex");
+    char* p;
+    PackPath(path, g.name);
     if (!OpenXex(path, x)) goto done;
     pkg = (BYTE*)malloc(PKG_SIZE);
     icon = (BYTE*)malloc(THUMB_MAX);
     if (!pkg || !icon) goto done;
     {
         DWORD len = TitleIcon(x, icon);
-        BuildPackage(pkg, g.name, x.titleId, x.mediaId, icon, len, Stamp(path));
+        BuildPackage(pkg, g.name, x.titleId, x.mediaId, icon, len, Marked(g.name, path));
         p = path;
         Dirs(path, x.titleId);
         p = path + strlen(path);
@@ -429,7 +461,7 @@ done:
     free(icon);
 }
 
-// remember the packages that are already there; when the whole Games folder was read, delete those whose game is gone
+// remember the packages that are already there; when the whole games folder was read, delete those whose game is gone
 static void Sweep(bool all)
 {
     char pattern[300], path[300];
@@ -461,9 +493,9 @@ static void Sweep(bool all)
             if (i < g_count) {
                 BYTE mark[8];
                 char xex[300];
-                Cat(Cat(Cat(xex, ROOT "Games\\"), g_games[i].name), "\\default.xex");
+                PackPath(xex, g_games[i].name);
                 HANDLE f = CreateFileA(path, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, 0, NULL);
-                bool good = f != INVALID_HANDLE_VALUE && file.nFileSizeLow == PKG_SIZE && ReadAt(f, MARK, mark, 8) && B32(mark) == MARK_IS && B32(mark + 4) == Stamp(xex);
+                bool good = f != INVALID_HANDLE_VALUE && file.nFileSizeLow == PKG_SIZE && ReadAt(f, MARK, mark, 8) && B32(mark) == MARK_IS && B32(mark + 4) == Marked(g_games[i].name, xex);
                 if (f != INVALID_HANDLE_VALUE) CloseHandle(f);
                 if (good) { g_games[i].have = true; continue; }
             } else if (!all) continue;
@@ -496,17 +528,17 @@ static void Generate()
     if (!Exists(ROOT "Content")) return;
     MusicStart();                                   // they don't need the packages, which can take minutes
     GuideStart();
-    SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);     // the pictures: a CD's reader and all else go first
+    SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_LOWEST);     // a CD's reader and the pictures on screen go first
     WIN32_FIND_DATAA fd;
     DWORD error;
-    HANDLE h = FindFirstFileA(ROOT "Games\\*", &fd);
+    char path[300];
+    GamesSettings(g_packRoot);
+    Cat(Cat(path, g_packRoot), "\\*");
+    HANDLE h = FindFirstFileA(path, &fd);
     if (h != INVALID_HANDLE_VALUE) {
         do {
             if (!(fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) || fd.cFileName[0] == '.' || strlen(fd.cFileName) > 70) continue;
-            char path[300];
-            char* p = Cat(path, ROOT "Games\\");
-            p = Cat(p, fd.cFileName);
-            Cat(p, "\\default.xex");
+            PackPath(path, fd.cFileName);
             if (count < MAX_GAMES && Exists(path)) {
                 g_games[count].hash = Fnv(fd.cFileName);
                 g_games[count].have = false;
@@ -560,8 +592,8 @@ void PackagesStart()
     GameIndex* x = GamesGrab();
     GamesPut(x);
     if (x) return;                                  // the games come from the index
-    for (int i = 0; i < 2000 && g_state == 1; i++) Sleep(10);
-    if (g_state == 1) g_state = 2;                  // it goes on, but nobody waits for it any more
+    for (int i = 0; i < 2000 && g_state == 1 && !g_index; i++) Sleep(10);
+    if (g_state == 1 && !g_index) g_state = 2;                  // it goes on, but nobody waits for it any more
 }
 
 // a new dash is starting: a run its predecessor didn't live to finish starts over, also one PackagesStart gave up waiting for
@@ -570,9 +602,20 @@ void PackagesReset()
     if (g_state) { g_worker = 0; g_state = g_finished ? 2 : 0; }    // 1 with the work done: it ended before it could say so
 }
 
+// A launch ends the title that is running, also when there is nothing to start. xam looks first (816EFED0) and gives an error, which the dash
+// doesn't show; the Guide does. "false" would have the dash start the package, which has only an empty default.xex
+static bool NotStarted() { return KeGetCurrentProcessType() != 2; }
 static bool StartGame(const char* path, DWORD flags)
 {
     Link();                                         // Generate ran once, maybe in an earlier run of the dash
+    if (!Exists(path)) {
+        DWORD error = GetLastError();
+        if ((error == ERROR_FILE_NOT_FOUND || error == ERROR_PATH_NOT_FOUND) && Exists(ROOT "Content")) {       // the disk is there, the game isn't
+            LogNotify(0xE1000007, error, 0);
+            g_rescan = true;
+            return NotStarted();
+        }
+    }
     // XLaunchNewImage never comes back: it ends with the title it was called in. The Guide's thread isn't the title's
     if (KeGetCurrentProcessType() == 2) return ((LONG (*)(const char*, DWORD))0x816A1820)(path, flags) >= 0;     // 420 XamLoaderLaunchTitle
     XLaunchNewImage(path, 0);
@@ -593,16 +636,14 @@ bool PackageLaunch(const char* name, DWORD flags)       // flags: XamLoaderLaunc
         return StartGame(path, flags);
     }
     GamesPut(x);
-    // from the list Generate made: file I/O doesn't work on the dash's thread
+    // from the list Generate made
     for (int i = 0; i < g_count; i++) {
         if (g_games[i].hash != want) continue;
         char path[300];
         // not a \Device path: XLaunchNewImage makes xam drop any path starting with a backslash and boot the
         // default dash instead (0x816A0E5C)
-        char* p = Cat(path, ROOT "Games\\");
-        p = Cat(p, g_games[i].name);
-        Cat(p, "\\default.xex");
+        PackPath(path, g_games[i].name);
         return StartGame(path, flags);
     }
-    return false;
+    return NotStarted();
 }

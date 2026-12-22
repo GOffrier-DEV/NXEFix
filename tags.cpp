@@ -120,15 +120,16 @@ static void Comments(Src& s, U32 size, Tags& t)     // Vorbis comments, in FLAC 
         if (!eq) continue;
         int key = (int)(eq - b), len = (int)k - key - 1;
         U16* to = Is(b, key, "TITLE") ? t.title : Is(b, key, "ARTIST") ? t.artist : Is(b, key, "ALBUM") ? t.album :
-            Is(b, key, "ALBUMARTIST") ? t.albumArtist : Is(b, key, "GENRE") ? t.genre : NULL;
+            Is(b, key, "ALBUMARTIST") || Is(b, key, "ALBUM ARTIST") ? t.albumArtist : Is(b, key, "GENRE") ? t.genre : NULL;
         if (to) { if (!to[0]) Text(to, eq + 1, len); }
         else if (Is(b, key, "TRACKNUMBER")) t.track = Number(eq + 1, len);
+        else if (Is(b, key, "DISCNUMBER")) t.disc = Number(eq + 1, len);
     }
 }
 
 static bool FlacTags(Src& s, Tags& t)               // after "fLaC"
 {
-    bool have = false;
+    bool have = false, texts = false;
     U8 b[34];
     for (int i = 0; i < 128; i++) {
         if (!s.Get(b, 4)) break;
@@ -140,8 +141,8 @@ static bool FlacTags(Src& s, Tags& t)               // after "fLaC"
             U64 total = ((U64)(b[13] & 15) << 32) | ((U32)b[14] << 24) | B24(b + 15);
             if (rate) t.ms = (U32)(total * 1000 / rate);
             have = rate != 0;
-        } else if (type == 4) Comments(s, size, t);
-        if (last || !s.Go(next)) break;
+        } else if (type == 4) { Comments(s, size, t); texts = true; }
+        if (last || (have && texts) || !s.Go(next)) break;       // behind them: the cover
     }
     return have;
 }
@@ -195,24 +196,26 @@ static void Info(Src& s, U32 size, Tags& t)         // LIST chunk of a WAV
     }
 }
 
-static void AlbumArtist(Src& s, U32 size, Tags& t)  // ID3 chunk of a WAV: INFO has no field for it. 2.3, as the ripper and most write it
+static void Id3(Src& s, U32 size, Tags& t)          // ID3 chunk of a WAV: INFO has no field for the album's artist and the disc. 2.3, as the ripper and most write it
 {
-    U8 b[3 + 78];
+    U8 b[3 + 120];                                  // Text wants 100 or more to see that it was cut off
     if (size < 10 || !s.Get(b, 10) || memcmp(b, "ID3", 3) || b[3] != 3 || b[5]) return;
     size -= 10;
-    while (size >= 10 && s.Get(b, 10) && b[0]) {
+    while ((!t.albumArtist[0] || !t.disc) && size >= 10 && s.Get(b, 10) && b[0]) {
         U32 n = ((U32)b[4] << 24) | B24(b + 5);
         size -= 10;
         if (n > size) return;
         size -= n;
-        if (memcmp(b, "TPE2", 4)) { if (!s.Get(NULL, n)) return; continue; }
-        U32 k = n < sizeof(b) ? n : sizeof(b), i = 0;
-        if (!k || !s.Get(b, k)) return;
-        if (b[0] == 0 || b[0] == 3) { Text(t.albumArtist, b + 1, (int)k - 1); return; }
-        if (b[0] != 1 || b[1] != 0xFF) return;
-        for (; i < 39 && 4 + 2 * i < k; i++) t.albumArtist[i] = (U16)L16(b + 3 + 2 * i);
-        t.albumArtist[i] = 0;
-        return;
+        U16 disc[40], *to = !memcmp(b, "TPE2", 4) ? t.albumArtist : !memcmp(b, "TPOS", 4) ? disc : NULL;
+        U32 k = !to ? 0 : n < sizeof(b) ? n : sizeof(b), i = 0;
+        if ((k && !s.Get(b, k)) || !s.Get(NULL, n - k)) return;
+        if (!k) continue;
+        if (b[0] == 0 || b[0] == 3) Text(to, b + 1, (int)k - 1);
+        else {
+            if (b[0] == 1 && k > 2 && b[1] == 0xFF) for (; i < 39 && 4 + 2 * i < k; i++) to[i] = (U16)L16(b + 3 + 2 * i);
+            to[i] = 0;
+        }
+        if (to == disc) for (t.disc = i = 0; i < 2 && disc[i] >= '0' && disc[i] <= '9'; i++) t.disc = t.disc * 10 + disc[i] - '0';
     }
 }
 
@@ -242,7 +245,7 @@ static bool Chunks(Src& s, Wav& w, Tags* t, bool toData)
             if (!w.channels || w.channels > 8 || w.rate < 4000 || w.rate > 384000) return false;
             w.frame = w.channels * w.bits / 8;
         } else if (t && !memcmp(b, "LIST", 4)) Info(s, size, *t);
-        else if (t && (!memcmp(b, "ID3 ", 4) || !memcmp(b, "id3 ", 4))) AlbumArtist(s, size, *t);
+        else if (t && (!memcmp(b, "ID3 ", 4) || !memcmp(b, "id3 ", 4))) Id3(s, size, *t);
         if (!s.Go(start + size + (size & 1))) return false;
     }
     return false;
