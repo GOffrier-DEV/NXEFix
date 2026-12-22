@@ -93,12 +93,12 @@ bool CdNames(const Names* names)            // takes a copy
 // ---- one lookup ----
 #define KEEP 8                              // discs in the file: newest first, each {key, Names}
 #define MOST 0x20000                        // of the file
-struct Key { DWORD a, b; };
+struct Key { DWORD a, b, sum; };             // sum: of the names
 struct Job {
     DWORD* reader;
     DWORD songs;
     Key key;
-    bool broken;                            // the connection
+    bool over, whole;                       // the connection; the answer came to its end
     SOCKET socket;
     int at, got;                            // of buffer
     char id[29];
@@ -118,7 +118,7 @@ static bool Gone(const Job& j) { return j.names.disc != DISC; }
 static int Next(Job& j)                     // one byte of the answer, -1 at its end
 {
     if (j.at == j.got) {
-        if (Gone(j) || (j.got = recv(j.socket, j.buffer, sizeof(j.buffer), 0)) <= 0) { j.broken = j.got != 0; j.at = j.got = 0; return -1; }
+        if (j.over || Gone(j) || (j.got = recv(j.socket, j.buffer, sizeof(j.buffer), 0)) <= 0) { j.over = true; j.at = j.got = 0; return -1; }
         j.at = 0;
     }
     return (BYTE)j.buffer[j.at++];
@@ -138,6 +138,7 @@ static void Entity(Job& j)                  // behind &
     const bool hex = (s[1] | 32) == 'x';
     DWORD v = 0;
     for (const char* p = s + 1 + hex; *p; p++) v = v * (hex ? 16 : 10) + (*p <= '9' ? *p - '0' : (*p | 32) - 'a' + 10);
+    if (!v || v > 0x10FFFF || v >> 11 == 0x1B) return;      // no sign
     if (v < 0x80) { Put(j, v); return; }
     if (v >= 0x10000) { Put(j, 0xF0 | (v >> 18)); Put(j, 0x80 | ((v >> 12) & 63)); }
     else if (v >= 0x800) Put(j, 0xE0 | (v >> 12));
@@ -163,8 +164,10 @@ static void Append(WCHAR* to, int room, const WCHAR* w)
 }
 static void AppendText(const Job& j, WCHAR* to, int room = NAME)
 {
-    WCHAR w[256];
-    if (to && MultiByteToWideChar(CP_UTF8, 0, j.text, -1, w, 256) > 0) Append(to, room, w);
+    WCHAR w[257];
+    if (!to) return;
+    w[MultiByteToWideChar(CP_UTF8, 0, j.text, -1, w, 256)] = 0;     // it writes no end behind a sign that is cut off
+    Append(to, room, w);
 }
 static bool Is(const char* a, const char* b) { return !strcmp(a, b); }
 static WCHAR* Empty(WCHAR* to) { return to && !*to ? to : NULL; }       // the first name for something counts
@@ -192,6 +195,7 @@ static void Start(Job& j)                   // MusicBrainz: <release><title/><ar
 {
     if (Is(j.tag, "release")) Clear(j);
     else if (Is(j.tag, "medium")) { j.medium = true; j.match = false; j.next = 0; }
+    else if (Is(j.tag, "data-track-list")) j.match = false;         // CD Extra: not among the disc's songs
     else if (Is(j.tag, "track")) j.track = true;
     else if (Is(j.tag, "artist-credit")) j.credit = !j.track ? j.medium ? NULL : Empty(j.names.artist) : j.match ? Song(j, true) : NULL;
     else if (Is(j.tag, "name-credit")) { j.named = false; j.join[0] = 0; }
@@ -209,13 +213,14 @@ static void End(Job& j)                     // with the text before it
 static bool Parse(Job& j, bool cuetools)
 {
     Clear(j);
+    j.whole = false;
     while (Text(j, '<')) {
         int c, n = 0;
         while ((c = Next(j)) > ' ' && c != '>' && (c != '/' || !n)) if (n < sizeof(j.tag) - 1) j.tag[n++] = (char)c;
         j.tag[n] = 0;
-        const bool song = cuetools && Is(j.tag, "track");
         if (j.tag[0] == '/') {
             if (!cuetools) End(j);
+            j.whole = Is(j.tag, cuetools ? "/ctdb" : "/metadata");
             if (j.next == j.songs && j.names.album[0] && Is(j.tag, cuetools ? "/metadata" : "/medium")) return true;
         } else if (!cuetools) Start(j);
         else if (Is(j.tag, "metadata")) Clear(j);
@@ -224,11 +229,11 @@ static bool Parse(Job& j, bool cuetools)
             n = 0;
             while ((c = Next(j)) >= 0 && c != '=' && c != '>') if (c > ' ' && n < sizeof(name) - 1) name[n++] = (char)c;
             name[n] = 0;
-            if (c != '=') break;
+            if (c != '=') { if (Is(name, "/") && Is(j.tag, "ctdb")) j.whole = true; break; }        // it holds nothing
             if (!Text(j, Next(j))) return false;    // in " or '
             Attribute(j, name);
         }
-        j.next += song;
+        if (cuetools && Is(j.tag, "track") && !Song(j, false)) j.next++;    // one without a title: not this release
     }
     return false;
 }
@@ -290,7 +295,7 @@ static Answer Ask(Job& j, bool cuetools)
     const char* host = cuetools ? "db.cuetools.net" : "musicbrainz.org";
     Answer answer = BUSY;
     j.at = j.got = 0;
-    j.broken = false;
+    j.over = false;
     j.socket = INVALID_SOCKET;
     if (Connect(j, host)) {
         char* p = Add(j.buffer, cuetools ? "GET /lookup2.php?version=3&ctdb=0&fuzzy=0&metadata=fast&toc=" : "GET /ws/2/discid/");
@@ -305,7 +310,7 @@ static Answer Ask(Job& j, bool cuetools)
             if (Is(j.text, "404")) answer = NONE;
             int c = 0, lines = 0;
             while (ok && lines < 2 && (c = Next(j)) >= 0) if (c == '\n') lines++; else if (c != '\r') lines = 0;
-            if (ok && c >= 0) answer = Parse(j, cuetools) ? FOUND : j.broken ? BUSY : NONE;
+            if (ok && c >= 0) answer = Parse(j, cuetools) ? FOUND : j.whole ? NONE : BUSY;
         }
     }
     if (j.socket != INVALID_SOCKET) closesocket(j.socket);
@@ -318,14 +323,22 @@ static Answer Search(Job& j)
     Answer answer = BUSY;
     if (!NetStart(ip)) return BUSY;
     if (*ip != '-' && (answer = Ask(j, true)) != FOUND) {
+        const Answer first = answer;
         DiscId(j);
         for (int pause = 1000; (answer = Ask(j, false)) == BUSY && pause < 8000 && !Gone(j); pause *= 2) Sleep(pause);   // "currently busy"
+        if (answer == NONE) answer = first;             // the other one may know it
     }
     NetEnd();
     return answer;
 }
 
 // ---- the last discs ----
+static DWORD Sum(const Key& k, const Names& n)
+{
+    DWORD sum = k.a ^ k.b;
+    for (const WCHAR *p = n.album, *end = (const WCHAR*)((const BYTE*)&n + Size(n.tracks)); p < end; p++) sum = (sum ^ *p) * 16777619;
+    return sum;
+}
 static bool File(Job& j, bool save)         // finds this one, or puts it in front
 {
     const char* const name = "PrsmM:\\NXEfix\\cdinfo.dat";
@@ -346,7 +359,7 @@ static bool File(Job& j, bool save)         // finds this one, or puts it in fro
         const Key key = *(const Key*)(old + at);
         const Names* n = (const Names*)(old + at + sizeof(Key));
         const DWORD one = sizeof(Key) + Size(n->tracks);
-        if (n->tracks - 1 >= 99 || at + one > size) break;      // not whole
+        if (n->tracks - 1 >= 99 || at + one > size || key.sum != Sum(key, *n)) break;      // not whole
         const bool same = n->tracks == j.songs && key.a == j.key.a && key.b == j.key.b;
         if (same && !save) {
             const DWORD disc = j.names.disc;
@@ -356,10 +369,11 @@ static bool File(Job& j, bool save)         // finds this one, or puts it in fro
         } else if (!same && kept < KEEP) { memmove(to, old + at, one); to += one; kept++; }
         at += one;
     }
-    if (save && (f = CreateFileA(name, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, 0, NULL)) != INVALID_HANDLE_VALUE) {
+    if (save && (f = CreateFileA(name, GENERIC_WRITE, 0, NULL, OPEN_ALWAYS, 0, NULL)) != INVALID_HANDLE_VALUE) {   // over the old one: its room is there on a full disk
+        j.key.sum = Sum(j.key, j.names);
         *(Key*)data = j.key;
         memcpy(data + sizeof(Key), &j.names, Size(j.songs));
-        WriteFile(f, data, to - data, &size, NULL);
+        if (WriteFile(f, data, to - data, &size, NULL)) SetEndOfFile(f);
         CloseHandle(f);
     }
     free(data);

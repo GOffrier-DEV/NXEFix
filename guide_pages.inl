@@ -52,7 +52,7 @@ static const Page kPages[] = {
     { "signin.xex", "signin", OpenSignin, SHIMS(kSignin) },
     { "createprofile.xex", "createprofile", OpenCreateProfile, SHIMS(kCreateProfile) },
     { "deviceselector.xex", "deviceselector", OpenDeviceSelector, SHIMS(kDeviceSelector) },
-    { "vk.xex", "vk", OpenKeyboard, SHIMS(kVk) },
+    { "vk.xex", "vk", OpenKeyboard, NONE },
     { "minimediaplayer.xex", "minimediaplayer", Same, NONE },           // no parameters
     { "Guide.AvatarMiniCreator.xex", "avatarminicreator", Same, SHIMS(kEditor) }, // 8 bytes in both
     { "Guide.MP.Download.xex", "marketplace", OpenMarketplace, SHIMS(kMarketplace) },

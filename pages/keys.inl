@@ -10,9 +10,6 @@ static int (*g_keysCreate)(const DWORD* p, HANDLE* scene);
 static int NotAnApp(HANDLE, DWORD, void*, DWORD) { return 0; }                  // the page is the application
 static const Shim kKeys[] = {
     { 587, (void*)NotAnApp }, { 588, (void*)NotAnApp },
-#ifdef VK_SHIMS
-    VK_SHIMS                                // what vk.xex needs changed on its own
-#endif
 };
 static LONG LoadProgram(const char* name, DWORD flags, DWORD version, HANDLE* module)
 {

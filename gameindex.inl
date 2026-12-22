@@ -64,6 +64,13 @@ GameRec* GamesFind(GameIndex* x, DWORD id)
     for (int i = 0; x && i < x->count; i++) if (x->games[i].id == id) return &x->games[i];
     return NULL;
 }
+void GamesHide(DWORD id)
+{
+    IndexLock();                            // a scan may be putting a new index in its place
+    GameRec* g = GamesFind(g_index, id);
+    if (g) g->hidden = 1;
+    IndexUnlock();
+}
 static DWORD Sum(DWORD h, const void* p, DWORD size)
 {
     const BYTE* b = (const BYTE*)p;
@@ -84,6 +91,10 @@ static bool GetBytes(HANDLE f, void* p, DWORD size)
     DWORD done;
     return !size || (ReadFile(f, p, size, &done, NULL) && done == size);
 }
+static DWORD SumGames(const GamesHead& h, const GameIndex* x)
+{
+    return Sum(Sum(Sum(0x811C9DC6, &h, 20), x->games, h.count * sizeof(GameRec)), x->text, h.textSize);
+}
 static bool SaveGames(const GameIndex* x)
 {
     char at[100], to[100];
@@ -95,8 +106,12 @@ static bool SaveGames(const GameIndex* x)
     GamesHead h = { GAMES_MAGIC, x->count, x->textSize, 0, Fnv(g_gamesRoot), 0 };
     EnterCriticalSection(&g_iconFile);      // no picture may be written between iconEnd and the records
     h.iconEnd = g_iconEnd;
-    h.sum = Sum(Sum(Sum(0x811C9DC6, &h, 20), x->games, x->count * sizeof(GameRec)), x->text, x->textSize);
+    h.sum = SumGames(h, x);
     bool ok = PutBytes(f, &h, sizeof(h)) && PutBytes(f, x->games, x->count * sizeof(GameRec)) && PutBytes(f, x->text, x->textSize);
+    for (DWORD sum; ok && (sum = SumGames(h, x)) != h.sum; ) {      // a game was deleted in the dash meanwhile
+        h.sum = sum;
+        ok = SetFilePointer(f, 0, NULL, FILE_BEGIN) != INVALID_SET_FILE_POINTER && PutBytes(f, &h, sizeof(h)) && PutBytes(f, x->games, x->count * sizeof(GameRec));
+    }
     LeaveCriticalSection(&g_iconFile);
     ok = FlushFileBuffers(f) && ok;
     CloseHandle(f);
@@ -115,7 +130,7 @@ static GameIndex* LoadFrom(const char* name)
     if (GetBytes(f, &h, sizeof(h)) && h.magic == GAMES_MAGIC && h.root == Fnv(g_gamesRoot) && h.count <= GAMES_MOST && h.textSize <= GAMES_MOST * 160 &&
         GetFileSize(f, NULL) == sizeof(h) + h.count * sizeof(GameRec) + h.textSize && (x = NewGames(h.count, h.textSize)) != NULL) {
         bool ok = GetBytes(f, x->games, h.count * sizeof(GameRec)) && GetBytes(f, x->text, h.textSize) &&
-            h.sum == Sum(Sum(Sum(0x811C9DC6, &h, 20), x->games, h.count * sizeof(GameRec)), x->text, h.textSize) &&
+            h.sum == SumGames(h, x) &&
             (!h.textSize || !x->text[h.textSize - 1]);
         for (DWORD i = 0; ok && i < h.count; i++) {
             ok = x->games[i].path < h.textSize && x->games[i].iconLength <= THUMB_MAX;
@@ -127,6 +142,17 @@ static GameIndex* LoadFrom(const char* name)
         else { GamesPut(x); x = NULL; }
     }
     CloseHandle(f);
+    return x;
+}
+static GameIndex* LoadGames()
+{
+    GameIndex* x = LoadFrom("games.idx");
+    if (x || (x = LoadFrom("games.new")) == NULL) return x;
+    char at[100], to[100];                  // the next SaveGames writes over games.new
+    Cat(Cat(at, GAMES_FILES), "games.new");
+    Cat(Cat(to, GAMES_FILES), "games.idx");
+    DeleteFileA(to);
+    MoveFileA(at, to);
     return x;
 }
 
@@ -200,7 +226,8 @@ static void GamePath(char* path, const GameIndex* x, const GameRec* g)
 {
     Cat(Cat(Cat(Cat(path, g_gamesRoot), "\\"), x->text + g->path), "\\default.xex");
 }
-static bool AddIcon(GameIndex* x, GameRec* g, BYTE* icon)       // out of the xex into games.icn; icon: THUMB_MAX bytes, zeroed behind the picture
+// out of the xex into games.icn; icon: THUMB_MAX bytes, zeroed behind the picture. length: of what is there, also when it can't be saved
+static bool AddIcon(GameIndex* x, GameRec* g, BYTE* icon, DWORD* length)
 {
     char path[300];
     Xex xex;
@@ -208,9 +235,11 @@ static bool AddIcon(GameIndex* x, GameRec* g, BYTE* icon)       // out of the xe
     memset(icon, 0, THUMB_MAX);
     IconHead h = { ICON_MAGIC, g->id, 0, 0 };
     bool opened = OpenXex(path, xex);
+    *length = 0;
     if (opened) h.length = TitleIcon(xex, icon);
     CloseXex(xex);
     if (!opened) return false;                          // busy or gone: another time
+    *length = h.length;
     h.sum = Sum(0, icon, h.length);
     DWORD whole = (h.length + 15) & ~15;
     EnterCriticalSection(&g_iconFile);
@@ -285,8 +314,7 @@ static bool PackIcons(GameIndex* x, BYTE* room)         // room: THUMB_MAX
         for (n = i = 0; i < x->count; i++) if (x->games[i].icon > end) v[n++] = &x->games[i];
         HeapSort((void**)v, n, ByPlace);
         for (i = 0; i < n; i++) MoveIcon(f, v[i], to, room);
-        g_iconEnd = to;
-        CutIcons(f);
+        g_iconEnd = to;                                 // the file is cut when the index is saved
         LeaveCriticalSection(&g_iconFile);
         CloseHandle(f);
         LogNotify(0xE1000006, end, to);                 // bytes before, now
@@ -298,7 +326,7 @@ static bool PackIcons(GameIndex* x, BYTE* room)         // room: THUMB_MAX
 // The rows on screen ask for their pictures as they come into view; the latest ones are kept
 #define ICONS 128
 enum { ICON_FREE, ICON_WANTED, ICON_READY, ICON_NONE };
-struct IconSlot { volatile DWORD id, state, used; WCHAR url[32]; };
+struct IconSlot { volatile DWORD id, state, used, tried; GameIndex* volatile from; volatile bool again; WCHAR url[32]; };    // again: none, but that may change
 static IconSlot* g_icons;
 static BYTE* g_iconData;                                // THUMB_MAX for each
 static volatile DWORD g_iconMissed;                     // when a row last went without its picture
@@ -329,6 +357,7 @@ const WCHAR* GameIcon(DWORD id)                         // the dash's thread
     }
     IconSlot& s = g_icons[i];
     s.used = now;
+    if (s.state == ICON_NONE && s.again && (s.from != g_index || now - s.tried > 5000)) { s.state = ICON_WANTED; SetEvent(g_iconWanted); }
     // a picture that is in games.icn takes one read. One that has to come out of the xex isn't waited for
     if (s.state == ICON_WANTED && now - g_iconMissed > 1000) while (s.state == ICON_WANTED && GetTickCount() - now < 40) Sleep(1);
     if (s.state == ICON_WANTED) { g_iconMissed = now; g_iconLate = true; }
@@ -349,7 +378,10 @@ static DWORD WINAPI IconThread(LPVOID)
                 GameIndex* x = GamesGrab();
                 GameRec* g = GamesFind(x, id);
                 if (g && g->icon > 1 && ReadIcon(g, data)) length = g->iconLength;
-                else if (g && !g->icon && AddIcon(x, g, data) && g->icon > 1) length = g->iconLength;
+                else if (g && !g->icon) AddIcon(x, g, data, &length);
+                s.again = !g || g->icon != 1;           // not in the index yet, or its file is in use
+                s.from = x;
+                s.tried = GetTickCount();
                 GamesPut(x);
                 if (length) {
                     WCHAR* p = s.url;
@@ -372,7 +404,7 @@ struct GameScan {
     GameIndex* old;
     int *table, *ids;                       // old's games by path hash: index + 1, 0 free. ids: all ids that are taken, new ones too
     DWORD mask;
-    BYTE* seen;                             // old's games that are still there
+    BYTE* seen;                             // old's games: 1 still there, 2 made anew
     GameRec* made;                          // new ones
     char* text;
     int count, room, kept;
@@ -397,18 +429,30 @@ static int __cdecl ByTitle(const void* a, const void* b)
     const GameRec *x = *(GameRec* const*)a, *y = *(GameRec* const*)b;
     return x->title != y->title ? (x->title < y->title ? -1 : 1) : x->id < y->id ? -1 : x->id > y->id;
 }
+// A scan starts from the index as it was. What is in use by now knows more: new pictures, games deleted in the dash
+static void KeepState(GameIndex* x, const GameIndex* now)
+{
+    for (int i = 0, k = 0; now && i < x->count && k < now->count; ) {
+        GameRec* g = &x->games[i];
+        const GameRec* h = &now->games[k];
+        int order = ByTitle(&g, &h);
+        if (!order && g->stamp == h->stamp) { g->icon = h->icon; g->iconLength = h->iconLength; g->hidden = h->hidden; }
+        if (order <= 0) i++;
+        if (order >= 0) k++;
+    }
+}
 static GameIndex* BuildGames(const GameScan& s, bool all)      // all: old ones that weren't come across yet stay
 {
     int i, n = 0, old = s.old ? s.old->count : 0;
     DWORD text = s.used;
-    for (i = 0; i < old; i++) if (all || s.seen[i]) { n++; text += (DWORD)strlen(s.old->text + s.old->games[i].path) + 1; }
+    for (i = 0; i < old; i++) if (s.seen[i] < 2 && (all || s.seen[i])) { n++; text += (DWORD)strlen(s.old->text + s.old->games[i].path) + 1; }
     n += s.count;
     if (n > GAMES_MOST) n = GAMES_MOST;
     GameRec** v = (GameRec**)malloc((old + s.count + 1) * sizeof(GameRec*));
     GameIndex* x = v ? NewGames(n, text) : NULL;
     if (x) {
         int k = 0;
-        for (i = 0; i < old && k < n; i++) if (all || s.seen[i]) v[k++] = &s.old->games[i];
+        for (i = 0; i < old && k < n; i++) if (s.seen[i] < 2 && (all || s.seen[i])) v[k++] = &s.old->games[i];
         for (i = 0; i < s.count && k < n; i++) v[k++] = &s.made[i];
         HeapSort((void**)v, n, ByTitle);
         EnterCriticalSection(&g_iconFile);  // a picture's length and place belong together
@@ -418,18 +462,24 @@ static GameIndex* BuildGames(const GameScan& s, bool all)      // all: old ones 
             x->games[i].path = x->textSize;
             x->textSize += (DWORD)(Cat(x->text + x->textSize, from) - (x->text + x->textSize)) + 1;
         }
-        LeaveCriticalSection(&g_iconFile);
         x->count = n;
+        GameIndex* now = GamesGrab();
+        if (now != s.old) KeepState(x, now);
+        LeaveCriticalSection(&g_iconFile);
+        GamesPut(now);
     }
     free(v);
     return x;
 }
 static void PublishGames(GameIndex* x)
 {
+    EnterCriticalSection(&g_iconFile);
     IndexLock();
     GameIndex* old = g_index;
+    KeepState(x, old);
     g_index = x;
     IndexUnlock();
+    LeaveCriticalSection(&g_iconFile);
     GamesPut(old);
 }
 static void Checkpoint(GameScan& s, bool end)
@@ -444,6 +494,7 @@ static void Checkpoint(GameScan& s, bool end)
 static DWORD Stamp(const char* path)        // of a file; 0: it isn't there
 {
     WIN32_FILE_ATTRIBUTE_DATA a;
+    SetLastError(ERROR_FILE_NOT_FOUND);     // for a folder of that name
     if (!GetFileAttributesExA(path, GetFileExInfoStandard, &a) || (a.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)) return 0;
     DWORD v = (a.nFileSizeLow ^ a.ftLastWriteTime.dwLowDateTime ^ a.ftLastWriteTime.dwHighDateTime) | 1;
     return v;
@@ -467,20 +518,28 @@ static bool AddGame(GameScan& s, char* full, const char* path, char* end, const 
     ULONGLONG when = ((ULONGLONG)created.dwHighDateTime << 32) | created.dwLowDateTime;
     DWORD hash = Fnv(path), id;
     int was = s.old ? FindGame(s, path, hash) : -1;
-    if (was >= 0 && s.old->games[was].created == when) { if (!s.seen[was]) { s.seen[was] = 1; s.kept++; } return true; }
+    if (was >= 0 && (s.seen[was] || s.old->games[was].created == when)) { if (!s.seen[was]) { s.seen[was] = 1; s.kept++; } return true; }
     Cat(end, "\\default.xex");
     DWORD stamp = Stamp(full);
-    if (!stamp) { *end = 0; return false; }
+    if (!stamp) {
+        DWORD error = GetLastError();
+        if (error != ERROR_FILE_NOT_FOUND && error != ERROR_PATH_NOT_FOUND) s.broken = true;
+        *end = 0;
+        return false;
+    }
     if (s.kept + s.count >= GAMES_MOST) { *end = 0; return true; }
     Xex x;
     bool ok = OpenXex(full, x);
     DWORD title = x.titleId, media = x.mediaId;
     CloseXex(x);
     *end = 0;
-    if (!ok) return true;                   // damaged, or not for this console
+    if (!ok) {                              // damaged, or not for this console
+        if (was >= 0 && !s.seen[was] && x.file == INVALID_HANDLE_VALUE) { s.seen[was] = 1; s.kept++; }      // or in use, by FTP: the next scan sees
+        return true;
+    }
     DWORD length = (DWORD)strlen(path) + 1;
     if (!GrowPages((void**)&s.made, (DWORD*)&s.room, s.count + 1, sizeof(GameRec)) || !GrowPages((void**)&s.text, &s.textRoom, s.used + length, 1)) { s.failed = true; return true; }
-    if (was >= 0) id = s.old->games[was].id;                    // another game in a folder of the same name
+    if (was >= 0) { id = s.old->games[was].id; s.seen[was] = 2; }       // another game in a folder of the same name
     else { id = hash ? hash : 1; while (Taken(s, id)) if (!++id) id = 1; }
     GameRec& g = s.made[s.count++];
     memset(&g, 0, sizeof(g));
@@ -562,7 +621,13 @@ static void TendGames()
     BYTE* icon = malloc(THUMB_MAX);
     bool changed = false, icons = false;
     char path[300];
-    if (x && icon && PackIcons(x, icon)) SaveGames(x);
+    DWORD length;
+    if (x && icon && PackIcons(x, icon) && SaveGames(x)) {      // only now: an index that points behind the file's end loses all pictures
+        EnterCriticalSection(&g_iconFile);
+        HANDLE f = OpenIcons(true);
+        if (f != INVALID_HANDLE_VALUE) { CutIcons(f); CloseHandle(f); }
+        LeaveCriticalSection(&g_iconFile);
+    }
     for (int k = 0, from = GetTickCount() & 0x7FFFFFFF; x && icon && k < x->count; k++) {
         GameRec* g = &x->games[(from % x->count + k) % x->count];
         if (k >= 500 && g->icon) continue;  // opening a path is a search through the whole folder
@@ -571,7 +636,7 @@ static void TendGames()
         if (stamp != g->stamp) {
             DWORD error = stamp ? 0 : GetLastError();
             if (stamp || error == ERROR_FILE_NOT_FOUND || error == ERROR_PATH_NOT_FOUND) { g->created = 0; changed = true; }     // the next scan reads it again
-        } else if (!g->icon && AddIcon(x, g, icon)) icons = true;
+        } else if (!g->icon && AddIcon(x, g, icon, &length)) icons = true;
         if (icons && !(k & 255)) { SaveGames(x); icons = false; }
         Sleep(k & 7 ? 1 : 20);              // the disk is the dash's
     }
@@ -608,8 +673,7 @@ static DWORD WINAPI GamesThread(LPVOID)
     Link();
     GamesSettings();
     g_iconEnd = 0;
-    GameIndex* x = LoadFrom("games.idx");
-    if (!x) x = LoadFrom("games.new");
+    GameIndex* x = LoadGames();
     if (x) CheckIcons(x);
     if (!g_iconEnd) {                                   // no index, or another folder's: these are nobody's pictures
         HANDLE f = OpenIcons(true);

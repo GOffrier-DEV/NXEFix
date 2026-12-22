@@ -345,19 +345,17 @@ static void Port(Session& s, const char* p)
     Reply(s, "200 PORT accepted");
 }
 
-static bool ListEntry(SOCKET data, const WIN32_FIND_DATAA& f, bool names)
+#define LISTLINE 400
+static int ListEntry(char* line, const WIN32_FIND_DATAA& f, bool names)     // its length
 {
-    char line[400];
     SYSTEMTIME t;
     memset(&t, 0, sizeof(t));
     FileTimeToSystemTime(&f.ftLastWriteTime, &t);
-    int n;
-    if (names) n = Fmt(line, sizeof(line), "%s\r\n", f.cFileName);
-    else n = Fmt(line, sizeof(line), "%crw-r--r-- 1 xbox xbox %I64u %s %02d %5d %s\r\n",
+    if (names) return Fmt(line, LISTLINE, "%s\r\n", f.cFileName);
+    return Fmt(line, LISTLINE, "%crw-r--r-- 1 xbox xbox %I64u %s %02d %5d %s\r\n",
         (f.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) ? 'd' : '-',
         ((ULONGLONG)f.nFileSizeHigh << 32) | f.nFileSizeLow,
         kMonth[(t.wMonth + 11) % 12], t.wDay, t.wYear, f.cFileName);
-    return n > 0 && SendData(data, line, n);
 }
 
 static void List(Session& s, const char* arg, bool names)
@@ -388,12 +386,20 @@ static void List(Session& s, const char* arg, bool names)
     } else {
         if (attr & FILE_ATTRIBUTE_DIRECTORY) strcat(path, path[strlen(path) - 1] == '\\' ? "*" : "\\*");
         WIN32_FIND_DATAA f;
+        char lines[2800];           // two packets: one for each file is slow
+        int n = 0;
         HANDLE find = FindFirstFileA(path, &f);
+        DWORD end = GetLastError();
         if (find != INVALID_HANDLE_VALUE) {
-            do ok = ListEntry(s.data, f, names);
-            while (ok && FindNextFileA(find, &f));
+            do {
+                if (n > (int)sizeof(lines) - LISTLINE) { ok = SendData(s.data, lines, n); n = 0; }
+                n += ListEntry(lines + n, f, names);
+            } while (ok && FindNextFileA(find, &f));
+            end = GetLastError();
             FindClose(find);
         }
+        // a disk that went away is not the end of the folder: the client would take the rest for deleted
+        if (ok) ok = SendData(s.data, lines, n) && (end == ERROR_NO_MORE_FILES || end == ERROR_FILE_NOT_FOUND);
     }
     Close(s.data);
     Reply(s, ok ? "226 Done" : "426 Transfer aborted");
@@ -445,11 +451,18 @@ static void Transfer(Session& s, const char* arg, bool store)
     HANDLE file = INVALID_HANDLE_VALUE;
     if (Target(s, arg, path))
         file = CreateFileA(path, store ? GENERIC_WRITE : GENERIC_READ, FILE_SHARE_READ, NULL,
-            !store ? OPEN_EXISTING : s.rest ? OPEN_ALWAYS : CREATE_ALWAYS, 0, NULL);
+            !store || s.rest ? OPEN_EXISTING : CREATE_ALWAYS, 0, NULL);
     if (file == INVALID_HANDLE_VALUE) { Reply(s, "550 Cannot open file"); return; }
     bool ok = true;
     if (s.rest) {
-        LONG high = (LONG)(s.rest >> 32);
+        LONG high = 0;
+        const DWORD size = GetFileSize(file, (DWORD*)&high);
+        if (s.rest > (((ULONGLONG)high << 32) | size)) {
+            CloseHandle(file);
+            Reply(s, "554 The file ends before that");
+            return;
+        }
+        high = (LONG)(s.rest >> 32);
         SetFilePointer(file, (LONG)s.rest, &high, FILE_BEGIN);
         if (store) SetEndOfFile(file);
     }
@@ -534,7 +547,7 @@ static void Transfer(Session& s, const char* arg, bool store)
     CloseHandle(file);
     Close(s.data);
     if (LISTED) x.done = ok;
-    if (!ok) { Reply(s, "426 Transfer aborted"); return; }
+    if (!ok) { Reply(s, !p.failed ? "426 Transfer aborted" : store ? "552 Cannot write: disk full?" : "451 Cannot read the file"); return; }
     char line[64];
     Fmt(line, sizeof(line), "226 Done: %I64u KB in %u ms", total / 1024, GetTickCount() - began);
     Reply(s, line);

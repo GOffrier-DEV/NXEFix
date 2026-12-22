@@ -17,6 +17,19 @@ static int SendMessage28(HANDLE object, PageMessage* m)
     m->dataSize = 8;
     return r;
 }
+// 978 (8193B138): 9199 has the languages 1 to 12, anything else is English there. 17559 has 13 to 16 too, and Simplified Chinese is 17, not 10
+static DWORD OldLanguage()
+{
+    DWORD language = Language();
+    return language == 17 ? 10 : !language || language > 12 ? 1 : language;
+}
+// 974 (8193B1E0): was a function without arguments that returns a name; 17559's prints one to (room, buffer) and returns 0. Called the old way
+// it writes to whatever is in r4, and the caller gets NULL for the name. Friends (a message with a text of the server's) and the dash
+const char* OldLocale()
+{
+    static const char names[12][8] = { "en-US", "ja-JP", "de-DE", "fr-FR", "es-ES", "it-IT", "ko-KR", "zh-TW", "pt-PT", "zh-CHS", "pl-PL", "ru-RU" };
+    return names[OldLanguage() - 1];
+}
 // 550, 574, 575 of 9199 (8192A450, 8192A530; 537 and 538 kept their arguments): a DWORD setting of a profile
 static int GetSetting(DWORD user, DWORD id, DWORD* value)
 {

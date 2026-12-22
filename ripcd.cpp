@@ -40,6 +40,7 @@ static const RipHost* g_host;
 #define DashAlloc     ((void* (*)(DWORD))0x92144098)
 #define MusicBusy     ((int (*)())0x92238108)
 #define LockPlayer    ((int (*)(DWORD))0x921E8C30)                   // xam 7004C: stops the music, it can't start until 7004D (the page's end)
+#define UnlockPlayer  ((int (*)(DWORD))0x921E8CA8)                   // 7004D
 #define StockProgress ((int (*)(DWORD*, DWORD*))0x92236428)
 #define StockList     ((int (*)(DWORD*, DWORD*))0x92235850)
 #define DeleteItems   ((int (*)(DWORD, int, int))0x9224C010)
@@ -73,6 +74,7 @@ static const RipHost* g_host;
 #define ALBUM_ARTIST(d) ((WCHAR*)((d) + 836))
 #define ALBUM_KNOWN(d)  (*(DWORD*)((d) + 996))      // 0: it asks for the album's name before it rips
 #define SONG(d, i)      ((d) + 1000 + 984 * (i))
+#define SONG_TIME(d, i) (*(DWORD*)(SONG(d, i) + 976))                // ms
 #define SONGS(d)        (*(DWORD*)((d) + 100384))
 #define CHOSEN(d)       (*(BYTE***)((d) + 100388))
 #define CHOSEN_COUNT(d) (*(DWORD*)((d) + 100392))
@@ -82,6 +84,7 @@ static const RipHost* g_host;
 enum { XM_DESTROY = 10, XM_NOTIFY = 14, XM_INIT = 19, XM_NAV_RETURN = 26, XM_TRANSITION_START = 29, XM_TIMER = 39,
     XM_GET_ITEMCOUNT = 2012, XM_GET_TEXT = 2015, XM_GET_IMAGE = 2017 };
 enum { NOTIFY_PRESS = 1, NOTIFY_SELCHANGED = 4 };
+enum { BACK_FROM = 4 };                             // XM_TRANSITION_START: the page is left for one before it, and goes
 #define TIMER 0x4344                                // of ours; the pages use 0 and 1
 
 enum Stage { NONE, LOADING, OPEN, CLOSING };
@@ -99,6 +102,7 @@ static struct {
     CdRip* rip;
     CdRipState state;
     DWORD number;                                   // DISC when it was opened
+    DWORD page;                                     // DISC when 1020 read its songs
     bool begin;                                     // a page wants a session
     bool applied;                                   // 1020 shows the names
     bool sent;                                      // cdrip has had its answer: it can't be asked again
@@ -112,6 +116,7 @@ static struct {
     HRESULT lost;                                   // why the phase is LOST
     bool shown, touched, leaving;                   // it is on screen; the user has changed the format; it is closing
     bool go;                                        // A: rip as soon as cdrip is ready
+    bool retried;                                   // the names of the chosen edition have been asked for once more
     LONG choice;
     int legendText;
     Edition* editions;
@@ -124,6 +129,8 @@ static struct {
     DWORD* worker;                                  // the ripping object of 1021, ours
     BYTE* disc;
     bool started, told, finished;
+    HRESULT refused;                                // what Start said, when it was no
+    bool whole;                                     // cdrip rips all songs, also those behind the 64 it can be told
     volatile bool locked;                           // the player has stopped
     DWORD percent, wanted;                          // songs cdrip was asked for
 } g;
@@ -153,10 +160,10 @@ static void Format(WCHAR* to, int room, const WCHAR* format, const WCHAR* s)    
         else { *to++ = *format++; *to = 0; }
     }
 }
-static bool Thread(LPTHREAD_START_ROUTINE function)
+static bool Thread(LPTHREAD_START_ROUTINE function, void* parameter = NULL)
 {
     DWORD id;
-    HANDLE t = CreateThread(NULL, 0x10000, function, NULL, CREATE_SUSPENDED, &id);
+    HANDLE t = CreateThread(NULL, 0x10000, function, parameter, CREATE_SUSPENDED, &id);
     if (!t) return false;
     XSetThreadProcessor(t, 3);              // not where the dash draws
     ResumeThread(t);
@@ -329,6 +336,7 @@ static bool Open() { return g.stage == OPEN; }
 static bool Poll() { return Open() && g.api->GetState(g.rip, &g.state) >= 0; }
 
 // ---- errors ----
+static HRESULT Why() { return g.number != DISC ? HRESULT_FROM_WIN32(ERROR_MEDIA_CHANGED) : g.state.error; }     // reading fails before xam says so
 static bool ShowError(HRESULT error)        // false: not now, the Guide is open
 {
     static const WCHAR* ok = L"OK";         // read while the box is there
@@ -340,6 +348,8 @@ static bool ShowError(HRESULT error)        // false: not now, the Guide is open
             text = L"The disc was removed. Insert the disc and try again."; break;
         case ERROR_CRC: case ERROR_READ_FAULT: case ERROR_SECTOR_NOT_FOUND: case ERROR_IO_DEVICE: case ERROR_DISK_CORRUPT:
             text = L"Can't read this disc. It may be scratched or dirty. Clean the disc with a soft cloth and try again."; break;     // 9199's words
+        case ERROR_HOST_UNREACHABLE:
+            text = L"Can't get the names of this album. Check your network connection and try again."; break;
         default:
             text = L"Can't rip this CD. Please try again.";
     }
@@ -420,6 +430,21 @@ static bool Collect(DWORD* s)               // the checked songs, as 92236710 do
     for (DWORD i = 0; i < SONGS(d); i++) if (IsChecked(s[5], i)) CHOSEN(d)[CHOSEN_COUNT(d)++] = SONG(d, i);
     return CHOSEN_COUNT(d) != 0;
 }
+// The page has the songs of the disc it was opened with. When that comes back it can go on, but not with another one
+static bool OtherDisc()                     // the lookup is over
+{
+    if (!g.select || g.page == g.number || !g.state.tracks) return false;
+    BYTE* d = (BYTE*)g.select[9];
+    if (SONGS(d) != g.state.tracks) return true;
+    CdRipTrack* track = (CdRipTrack*)malloc(sizeof(CdRipTrack));
+    if (!track) return false;
+    bool other = false;
+    for (DWORD i = 0; i < SONGS(d) && !other; i++)
+        other = g.api->GetTrack(g.rip, i, track) >= 0 && SONG_TIME(d, i) / 1000 + 2 - track->seconds > 4;
+    free(track);
+    if (!other) g.page = g.number;
+    return other;
+}
 static bool Slow() { return (g.stage == LOADING || g.stage == CLOSING) && GetTickCount() - g.began > SLOW; }
 static void SelectTick(DWORD* s)
 {
@@ -429,7 +454,7 @@ static void SelectTick(DWORD* s)
     if (Poll()) {
         if (g.number != DISC) Finish();     // taken out
         else if (g.state.status == CDRIP_CHOOSE_EDITION && g.again) g.api->ChooseEdition(g.rip, 0);     // for the list; the popup asks
-        else if (g.state.status == CDRIP_READY && !g.applied) { g.applied = true; ShowNames(s); }
+        else if (g.state.status == CDRIP_READY && !g.applied) { g.applied = true; if (!OtherDisc()) ShowNames(s); }
     }
     const bool looking = Open() ? g.state.status < CDRIP_CHOOSE_EDITION || (g.again && !g.applied && g.state.status == CDRIP_CHOOSE_EDITION) :
         (g.begin || g.stage == LOADING) && !g.broken && !Slow();
@@ -457,6 +482,7 @@ static int SelectProc(DWORD* s, DWORD* m)
             if (r < 0 || !s[9] || !SONGS((BYTE*)s[9])) return r;            // no CD
             g.select = s;
             g.pressed = g.broken = g.applied = false;
+            g.page = DISC;
             g.began = GetTickCount();
             g.begin = true;
             g.wait = Control(s[1], L"XuiControl", L"ripWait", L"Loading_Large", 180.0f, 280.0f, 96.0f, 96.0f);
@@ -475,6 +501,9 @@ static int SelectProc(DWORD* s, DWORD* m)
             g.pressed = true;
             SelectTick(s);
             return 0;
+        case XM_TRANSITION_START:           // B while cdrip.xex comes in: no popup over the page before
+            if (s == g.select && p[0] == BACK_FROM) g.pressed = false;
+            break;
         case XM_DESTROY:
             if (s != g.select) break;
             KillTimer_(s[1], TIMER);
@@ -529,7 +558,12 @@ static void ShowEdition(DWORD* s)           // all of the selected one: a line i
         p = Add(p, end, e.title);
         p = Add(Add(p, end, L"\n"), end, e.artist);
         Add(Add(p, end, L"\n"), end, e.line);
-    } else if (!g.go) Add(p, end, L"The songs will be named by their number.");
+    } else if (!g.go) {
+        CdRipEdition* own = g.phase == EMPTY && Open() ? (CdRipEdition*)malloc(sizeof(CdRipEdition)) : NULL;     // the disc's own names, CD-TEXT
+        if (own && g.api->GetAlbum(g.rip, own) == S_OK) Add(Add(Add(p, end, own->title), end, L"\n"), end, own->artist);
+        else Add(p, end, L"The songs will be named by their number.");
+        free(own);
+    }
     if (h) SetText_(h, text);
     if (g.phase == LIST) StockCount(s);     // "1 of 9"
     void* old = NULL;
@@ -575,8 +609,8 @@ static int PhaseNow()
     if (g.phase == LOST) return LOST;
     if (g.broken || Slow()) { g.lost = E_FAIL; return LOST; }
     if (!Poll()) return WAITING;
-    if (g.state.status == CDRIP_FAILED) { g.lost = g.state.error; return LOST; }
-    if (g.number != DISC) { g.lost = HRESULT_FROM_WIN32(ERROR_MEDIA_CHANGED); return LOST; }
+    if (g.state.status == CDRIP_FAILED || g.number != DISC) { g.lost = Why(); return LOST; }
+    if (g.state.status >= CDRIP_CHOOSE_EDITION && OtherDisc()) { g.lost = HRESULT_FROM_WIN32(ERROR_MEDIA_CHANGED); return LOST; }
     if (g.go || g.state.status < CDRIP_CHOOSE_EDITION) return WAITING;
     return GetEditions() ? LIST : EMPTY;
 }
@@ -654,7 +688,17 @@ static void Proceed(DWORD* s)               // A was pressed
         if (!Poll()) return;
     }
     if (g.state.status != CDRIP_READY || !g.select) return;     // the details of the chosen one are on their way
-    if (!ShowNames(g.select)) NumberNames(g.select);
+    if (!ShowNames(g.select)) {
+        if (g.choice >= 0) {                // MusicBrainz is busy or gone. Not an album without names instead of the chosen one
+            if (g.retried && !ShowError(HRESULT_FROM_WIN32(ERROR_HOST_UNREACHABLE))) return;
+            g.api->ChooseEdition(g.rip, -1);                    // it only asks again for another one than it has
+            g.sent = false;
+            if (g.retried) g.go = g.touched = false;            // back to the list
+            g.retried = true;
+            return;
+        }
+        NumberNames(g.select);
+    }
     BYTE* d = (BYTE*)g.select[9];
     ALBUM_KNOWN(d) = 1;                     // cdrip finds a name of its own
     g.go = false;
@@ -749,6 +793,7 @@ static int PopupProc(DWORD* s, DWORD* m)
                 g.choice = g.phase == LIST && i < g.editionCount ? (LONG)i : -1;
                 g_format = CurSel(g.format, NULL);
                 g.go = true;
+                g.retried = false;
                 Lay(s, WAITING);
             }
             return 0;
@@ -766,7 +811,10 @@ static int PopupProc(DWORD* s, DWORD* m)
             g.sent = false;
             Drop();
             return 0;
-        case XM_NAV_RETURN: case XM_TRANSITION_START: return 0;
+        case XM_TRANSITION_START:           // also when Now Playing closes all pages, because the disc is out: nothing to say then
+            if (p[0] == BACK_FROM) g.leaving = true;
+            return 0;
+        case XM_NAV_RETURN: return 0;
     }
     return StockProgress(s, m);
 }
@@ -800,9 +848,10 @@ static int ListProc(DWORD* list, DWORD* m)  // the list of 1021 asks for what it
 // ---- the page 1021 while it rips ----
 // The object the page asks: 11 {state, size, done, -} for each song, 12 their number, 14 not 0: xam is still making the files, which
 // also turns "edit this song" off. States: 0 waiting, 1 at work, 2 done, 3 failed.
-static DWORD WINAPI StartThread(LPVOID)
+static DWORD WINAPI StartThread(LPVOID w)
 {
     LockPlayer(0);
+    if (*(DWORD* volatile*)&g.worker != w) { UnlockPlayer(0); return 0; }       // the page has gone, and its unlocking may have come first
     g_host->Link();
     WriteFormat();
     g.locked = true;
@@ -824,10 +873,11 @@ static int WorkerHook(DWORD* w, BYTE* disc)
     g.disc = disc;
     g.percent = ~0u;
     g.started = g.told = g.finished = g.locked = false;
-    if (!Thread(StartThread)) StartThread(NULL);
+    g.refused = S_OK;
+    if (!Thread(StartThread, w)) StartThread(w);
     return 0;
 }
-static ULONGLONG ChosenMask()               // 64 songs at most: the last ones of a longer disc show as failed
+static ULONGLONG ChosenMask()               // 64 songs at most, or all with ~0: only some of those behind show as failed
 {
     ULONGLONG mask = 0;
     g.wanted = 0;
@@ -835,6 +885,7 @@ static ULONGLONG ChosenMask()               // 64 songs at most: the last ones o
         DWORD i = (CHOSEN(g.disc)[k] - SONG(g.disc, 0)) / 984;
         if (i < 64) { mask |= 1ull << i; g.wanted++; }
     }
+    g.whole = mask == ~0ull;
     return mask;
 }
 static int ProgressHook(DWORD* s)           // the page's timer, every 300 ms
@@ -846,21 +897,25 @@ static int ProgressHook(DWORD* s)           // the page's timer, every 300 ms
         if (!g.locked) return 0;
         HRESULT r = g.api->Start(g.rip, ROOT, (CdRipFormat)g_format, ChosenMask());
         g.started = true;
-        if (r < 0) { g.state.status = CDRIP_FAILED; g.state.error = r; }
-        else if (!Poll()) return 0;
-    } else if (g.state.status < CDRIP_RIPPING) return 0;
+        g.refused = r;
+        if (r >= 0 && !Poll()) return 0;
+    }
+    if (g.refused < 0) { g.state.status = CDRIP_FAILED; g.state.error = g.refused; }        // every time: it may have to wait for the Guide
+    if (g.state.status < CDRIP_RIPPING) return 0;
     const bool over = g.state.status > CDRIP_RIPPING;
     if (g.state.done || g.state.status == CDRIP_DONE) g.wrote = true;
     if (g.state.status == CDRIP_FAILED && !g.told) {
-        if (!ShowError(g.state.error)) return 0;        // the Guide is open: when it is closed
+        if (!ShowError(Why())) return 0;                // the Guide is open: when it is closed
         g.told = true;
     }
     DWORD* song = (DWORD*)g.worker[11];
     for (DWORD k = 0; k < g.worker[12]; k++, song += 4) {   // cdrip goes through them in the same order
         song[1] = 100;
         song[2] = 0;
-        song[0] = k >= g.wanted ? 3 : k < g.state.done || g.state.status == CDRIP_DONE ? 2 : over ? 3 : 0;
-        if (!over && k == g.state.done && k < g.wanted) { song[0] = 1; song[2] = g.state.trackPercent < 100 ? g.state.trackPercent : 99; }
+        const DWORD at = g.whole ? (CHOSEN(g.disc)[k] - SONG(g.disc, 0)) / 984 : k;
+        const bool never = !g.whole && k >= g.wanted;
+        song[0] = never ? 3 : at < g.state.done || g.state.status == CDRIP_DONE ? 2 : over ? 3 : 0;
+        if (!over && at == g.state.done && !never) { song[0] = 1; song[2] = g.state.trackPercent < 100 ? g.state.trackPercent : 99; }
     }
     if (!over && g.percent != g.state.discPercent) {        // "Ripping CD: 45%"
         WCHAR number[8], text[64];

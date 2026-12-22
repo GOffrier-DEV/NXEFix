@@ -11,7 +11,7 @@
 #define RESUME  0x816A93EC
 
 struct Entry { DWORD tick, id, param, caller; };
-#define MAXLOG 256
+#define MAXLOG 224                      // with 256 the plugin's data needs one page of 4 KB more
 static Entry g_log[MAXLOG];
 static volatile LONG g_count;
 
@@ -19,9 +19,8 @@ extern "C" void LogNotify(DWORD id, DWORD param, DWORD caller)
 {
     if (id == 0x02000001) LiveStatus(param);
     if (id == 0x8A000006) LibraryDatabaseChanged();
-    LONG i = g_count;
-    if (i >= MAXLOG) return;
-    g_count = i + 1;
+    LONG i;                             // threads of several cores come here at once: each gets a place of its own
+    do if ((i = g_count) >= MAXLOG) return; while (InterlockedCompareExchange(&g_count, i + 1, i) != i);
     g_log[i].tick = GetTickCount();
     g_log[i].id = id;
     g_log[i].param = param;

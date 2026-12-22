@@ -86,7 +86,7 @@ struct Index {
 };
 #define BLOCK 0xFF0                         // with PageAlloc's 16 bytes: a page
 static Index* volatile g_index;
-static volatile LONG g_lock, g_scanning;
+static volatile LONG g_lock, g_scanning, g_scanAgain;    // again: files came while a scan was on its way, maybe behind it
 static volatile DWORD g_scanTick;
 static volatile bool g_databaseChanged;
 static bool g_kept;                         // g_index is in the system's pages
@@ -412,7 +412,9 @@ static void Walk(Scan& s, char* end)        // end: where names go in s.path
     if (h == INVALID_HANDLE_VALUE) return;
     do {
         int n = (int)strlen(fd.cFileName);
-        if (fd.cFileName[0] == '.' || (fd.dwFileAttributes & FILE_ATTRIBUTE_HIDDEN) || end + n + 2 > s.path + sizeof(s.path)) continue;
+        // . and .. and what a Mac leaves; an album can be "...And Justice for All"
+        const char* c = fd.cFileName;
+        if ((c[0] == '.' && (!c[1] || c[1] == '_' || (c[1] == '.' && !c[2]))) || (fd.dwFileAttributes & FILE_ATTRIBUTE_HIDDEN) || end + n + 2 > s.path + sizeof(s.path)) continue;
         memcpy(end, fd.cFileName, n + 1);
         if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) {
             end[n] = '\\';
@@ -497,7 +499,7 @@ static bool Arrange(Index* x)               // groups by name, songs by title
 #define CACHE_FOLDER "PrsmM:\\NXEfix"
 #define CACHE        CACHE_FOLDER "\\music.idx"
 #define CACHE_NEW    CACHE_FOLDER "\\music.new"
-#define CACHE_MAGIC  0x504D4931             // PMI1: change it when tags are read differently
+#define CACHE_MAGIC  0x504D4932             // PMI2: change it when tags are read differently
 struct File {
     HANDLE h;
     BYTE buf[4096];
@@ -795,14 +797,19 @@ static DWORD WINAPI ScanThread(LPVOID)
         free(s);
     }
     g_scanTick = GetTickCount();
-    g_scanning = 0;
+    InterlockedExchange(&g_scanning, 0);
+    if (g_scanAgain) LibraryScan();
     return 0;
 }
 
 // On one of the dash's threads: file I/O needs a thread of a title's
 void LibraryScan()
 {
-    if (InterlockedCompareExchange(&g_scanning, 1, 0)) return;
+    while (InterlockedCompareExchange(&g_scanning, 1, 0)) {
+        InterlockedExchange(&g_scanAgain, 1);
+        if (g_scanning) return;             // its thread sees it when it ends
+    }
+    g_scanAgain = 0;
     DWORD id;
     HANDLE t = CreateThread(NULL, 0x20000, ScanThread, NULL, CREATE_SUSPENDED, &id);    // stack for deep folders
     if (!t) { g_scanning = 0; return; }
@@ -812,7 +819,7 @@ void LibraryScan()
 }
 void LibraryReset()                         // a new dash: the last one's threads and memory are gone, whatever they held
 {
-    g_scanning = g_lock = 0;
+    g_scanning = g_scanAgain = g_lock = 0;
     g_dashes++;
     if (!g_kept) g_index = NULL;
     for (int i = 0; i < 4; i++) {
@@ -937,7 +944,7 @@ static int Open(void* self, const DWORD* c, DWORD mask, DWORD kind, DWORD sort, 
     const OpenFn stockOpen = (OpenFn)STOCK(0x10);
     const int what = mask == 1 ? KINDS : mask == 8 ? ALBUM : mask == 16 ? ARTIST : mask == 32 ? GENRE : -1;
     const DWORD type = c ? c[11] : 8, id = c ? c[12] : 0;
-    if (mask == 8 && !c && GetTickCount() - g_scanTick > 30000 && DashRunning() && KeGetCurrentProcessType() == 1) LibraryScan();
+    if (mask == 8 && !c && !g_scanning && GetTickCount() - g_scanTick > 30000 && DashRunning() && KeGetCurrentProcessType() == 1) LibraryScan();
     Index* x = what >= 0 && (!c || (c[0] == 0 && type >= 3 && type <= 5)) ? Hold() : NULL;
     if (!x) return stockOpen(self, c, mask, kind, sort, start, flags, st, opened, sorted, total);
 

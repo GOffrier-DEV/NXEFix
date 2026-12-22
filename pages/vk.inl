@@ -1,14 +1,5 @@
-// vk.xex: calls it needs changed beyond guide.cpp's table, and its line in guide_pages.inl.
+// vk.xex: how it is opened. It needs no changed calls beyond guide.cpp's table.
 // 74 imports, 70 of them are in 17559's own vk.xex with the same arguments.
-
-// Simplified Chinese is language 17 in 17559 (xconfig.h), 10 in 9199: its scene (917D8244), its layout (917DC060)
-static DWORD KeyboardLanguage()
-{
-    DWORD language = ((DWORD (*)())0x81699010)();
-    return language == 17 ? 10 : language;
-}
-static const Shim kVk[] = { { 978, (void*)KeyboardLanguage } };
-#define VK_SHIMS { 978, (void*)KeyboardLanguage },
 
 // 17559: {user, length, flags, text, title, description, result, overlapped} (816C1F38, 32 bytes; branded 816C1FC0, 36)
 // 9199:  {user, length, flags, conversation, text, title, description, result, overlapped} (819152A0, 36 bytes)

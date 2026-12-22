@@ -8,20 +8,18 @@ extern "C" KRNL_VERSION *XboxKrnlVersion;
 
 #define SETDASHCONTEXT ((DWORD *)0x816E1680) // xam 17559
 
-// Replaces the value 7 with 0 when the caller is inside the 9199 dash image
-// (0x92000000, size 0xE63000), then runs the four overwritten instructions.
+// Replaces the value 7 with 0 for the one place of dash.xex 9199 that passes it (922ECE34, the welcome of the first run), then runs
+// the four overwritten instructions. By its return address: 17559's own dash, at the same base, passes 7 at 92300DCC and means it.
 static __declspec(naked) void SetDashContextHook()
 {
     __asm {
         cmpwi r3, 7
         bne run
         mflr r11
-        lis r12, 0x9200
-        subf r11, r12, r11
-        lis r12, 0x00E6
-        ori r12, r12, 0x3000
+        lis r12, 0x922E
+        ori r12, r12, 0xCE38
         cmplw r11, r12
-        bge run
+        bne run
         li r3, 0
     run:
         mflr r12

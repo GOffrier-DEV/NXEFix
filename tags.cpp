@@ -70,8 +70,11 @@ static void Text(U16* to, const U8* p, int n)
     for (int j = 0; j < n && utf; ) {
         int more = p[j] < 0x80 ? 0 : p[j] >= 0xC2 && p[j] < 0xE0 ? 1 : (p[j] & 0xF0) == 0xE0 ? 2 : (p[j] & 0xF8) == 0xF0 ? 3 : 9;
         if (more == 9) utf = false;
-        else if (j + more >= n + (more ? 0 : 1)) { n = j; break; }      // cut off in the middle
-        else for (int m = 1; m <= more; m++) if ((p[j + m] & 0xC0) != 0x80) utf = false;
+        else for (int m = 1; m <= more && utf; m++) {
+            if (j + m < n) { if ((p[j + m] & 0xC0) != 0x80) utf = false; }
+            else if (m == 1 && n < 100) utf = false;                    // nothing behind it: "Caf\xE9" in Latin-1
+            else { n = j; break; }                                      // cut off in the middle
+        }
         j += more + 1;
     }
     while (i < n && k < 39 && p[i]) {
@@ -192,7 +195,7 @@ static void Info(Src& s, U32 size, Tags& t)         // LIST chunk of a WAV
     }
 }
 
-static void AlbumArtist(Src& s, U32 size, Tags& t)  // ID3 chunk of a WAV: INFO has no field for it. 2.3 as the ripper writes it
+static void AlbumArtist(Src& s, U32 size, Tags& t)  // ID3 chunk of a WAV: INFO has no field for it. 2.3, as the ripper and most write it
 {
     U8 b[3 + 78];
     if (size < 10 || !s.Get(b, 10) || memcmp(b, "ID3", 3) || b[3] != 3 || b[5]) return;
@@ -204,7 +207,9 @@ static void AlbumArtist(Src& s, U32 size, Tags& t)  // ID3 chunk of a WAV: INFO 
         size -= n;
         if (memcmp(b, "TPE2", 4)) { if (!s.Get(NULL, n)) return; continue; }
         U32 k = n < sizeof(b) ? n : sizeof(b), i = 0;
-        if (!s.Get(b, k) || b[0] != 1 || b[1] != 0xFF) return;
+        if (!k || !s.Get(b, k)) return;
+        if (b[0] == 0 || b[0] == 3) { Text(t.albumArtist, b + 1, (int)k - 1); return; }
+        if (b[0] != 1 || b[1] != 0xFF) return;
         for (; i < 39 && 4 + 2 * i < k; i++) t.albumArtist[i] = (U16)L16(b + 3 + 2 * i);
         t.albumArtist[i] = 0;
         return;
@@ -237,7 +242,7 @@ static bool Chunks(Src& s, Wav& w, Tags* t, bool toData)
             if (!w.channels || w.channels > 8 || w.rate < 4000 || w.rate > 384000) return false;
             w.frame = w.channels * w.bits / 8;
         } else if (t && !memcmp(b, "LIST", 4)) Info(s, size, *t);
-        else if (t && !memcmp(b, "ID3 ", 4)) AlbumArtist(s, size, *t);
+        else if (t && (!memcmp(b, "ID3 ", 4) || !memcmp(b, "id3 ", 4))) AlbumArtist(s, size, *t);
         if (!s.Go(start + size + (size & 1))) return false;
     }
     return false;

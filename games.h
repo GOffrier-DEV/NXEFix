@@ -20,6 +20,7 @@ struct GameIndex {
 GameIndex* GamesGrab();                     // NULL: none (yet), or not in the dash. Give it back with GamesPut
 void GamesPut(GameIndex*);
 GameRec* GamesFind(GameIndex*, DWORD id);
+void GamesHide(DWORD id);                   // deleted in the dash
 const char* GameName(const GameIndex*, const GameRec*);
 bool GamesReady(DWORD wait);                // the saved index is there, or there is none
 const WCHAR* GameIcon(DWORD id);            // a locator of its picture, NULL: none or not there yet

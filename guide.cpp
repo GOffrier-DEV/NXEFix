@@ -243,6 +243,7 @@ static int LaunchContentEx(BYTE* item, const char* file, DWORD flags);
 #define COUNT(table) (sizeof(table) / sizeof(table[0]))
 static const Shim kOurs[] = {                               // for every module
     { 842, (void*)RegisterClass_ }, { 798, (void*)DynamicLocator }, { 834, (void*)LoadTexts },
+    { 974, (void*)OldLocale }, { 978, (void*)OldLanguage },
     { 487, (void*)FormatTime }, { 488, (void*)FormatDate }, { 500, (void*)InProcessCall }, { 503, (void*)StartRequest }, { 863, (void*)SendMessage28 },
     { 421, (void*)LaunchTitle }, { 660, (void*)LaunchContentEx }, { 550, (void*)Zero }, { 766, (void*)ShowMessenger }, { 957, (void*)ShowStore },
     { 1400, (void*)NotFound }, { 1403, (void*)NotFound }, { 1404, (void*)NotFound },
@@ -336,20 +337,23 @@ static const WCHAR* PrefixHook(HANDLE object)
     return ((int (*)(HANDLE, void*))0x817B3D98)(outer, message) < 0 ? NULL : prefix;
 }
 
-static void Skin(bool load)                 // in memory only while a 9199 page is open
+static bool Skin(bool load)                 // in memory only while a 9199 page is open. False: no room for all of it
 {
-    if (g_skin == load) return;
+    static bool whole;
+    if (g_skin == load) return !load || whole;
     if (load) {
         WCHAR file[64];
         DynamicLocator(0, SkinModule(), L"skin", L"skin.xur", file, 64);
         int r = ((int (*)(const WCHAR*, const WCHAR*))0x817C62C0)(file, kPrefix);
         LogNotify(0xE9000008, r, GetCurrentThreadId());
         g_skin = true;                      // also after a failure: part of it may be there
+        whole = r >= 0;                     // the visuals behind the one that failed are missing (817C62C0)
     } else {
         ((void (*)(const WCHAR*))0x817C6170)(kPrefix);
         g_skin = false;
         memset(g_scenes, 0, sizeof(g_scenes));
     }
+    return !load || whole;
 }
 
 // 9199's typeface. 9199 (81919AF8) takes XenonJKLatin for every language but Traditional Chinese. The latin, greek and cyrillic letters
@@ -522,8 +526,7 @@ static bool Look(bool ours, const Page* page = NULL)        // on the Guide's th
         if (!g_framed) Memory(0xE9000016);
         if (SkinFile(true)) {
             if (page) EarlyStart(page);     // behind the skin: the kernel loads one file at a time
-            Skin(true);
-            if (Reframe(true)) { Font(true); CardScore(true); Memory(0xE9000017); return true; }
+            if (Skin(true) && Reframe(true)) { Font(true); CardScore(true); Memory(0xE9000017); return true; }
         }
     }
     if (!Reframe(false)) return false;      // the frame is still made of the skin's files

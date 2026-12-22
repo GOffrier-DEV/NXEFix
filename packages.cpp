@@ -52,7 +52,7 @@ struct Xex {
     HANDLE file;
     BYTE* hdr;
     DWORD peoff, load, titleId, mediaId, nblocks, resVa, resSize;
-    bool enc, basic, lzx, started, have;
+    bool enc, flat, basic, lzx, started, have;       // flat: neither compressed nor cut into blocks
     DWORD winSize, firstBlock, imgSize;              // LZX: window size, size of the first block, size of the image
     DWORD cpos, cs, bend, bnext, imgNext, cacheOff;  // LZX stream position: next chunk, its size, block end, next block's size, next image offset, offset of the cached chunk
     LzxCtx* lz; BYTE* lzWin; BYTE* lzBuf; const BYTE* cache;
@@ -120,7 +120,7 @@ static bool ReadFile2(Xex& x, DWORD fileOff, BYTE* out, DWORD n)
 static bool LzxBlockAt(Xex& x, DWORD p, DWORD size)
 {
     BYTE h[4];
-    if (!ReadFile2(x, p, h, 4)) return false;
+    if (p + size < p || !ReadFile2(x, p, h, 4)) return false;
     x.bnext = B32(h); x.bend = p + size; x.cpos = p + 24;
     return true;
 }
@@ -181,6 +181,7 @@ static bool ReadImage(Xex& x, DWORD imgOff, BYTE* out, DWORD n)
         }
         return true;
     }
+    if (x.flat) return imgOff <= x.imgSize && n <= x.imgSize - imgOff && ReadFile2(x, x.peoff + imgOff, out, n);
     if (!x.basic) return false;
     DWORD img = 0, file = x.peoff;
     for (DWORD i = 0; i < x.nblocks && n; i++) {
@@ -236,8 +237,9 @@ static bool OpenXex(const char* path, Xex& x)
         DWORD key = B32(x.hdr + 0x18 + i * 8), val = B32(x.hdr + 0x1C + i * 8);
         if (val > x.peoff - 0x20) continue;
         if (key == 0x40006) { x.mediaId = B32(x.hdr + val); x.titleId = B32(x.hdr + val + 0xC); }
-        else if (key == 0x3FF) {
+        else if (key == 0x3FF && !x.lzWin && !x.blocks) {
             x.enc = (B32(x.hdr + val + 4) >> 16) == 1;
+            x.flat = (B32(x.hdr + val + 4) & 0xFFFF) == 0;
             x.basic = (B32(x.hdr + val + 4) & 0xFFFF) == 1;
             if ((B32(x.hdr + val + 4) & 0xFFFF) == 2 && B32(x.hdr + val) >= 0x24) {
                 x.lzx = true; x.winSize = B32(x.hdr + val + 8); x.firstBlock = B32(x.hdr + val + 12);
@@ -367,7 +369,7 @@ static void BuildPackage(BYTE* t, const char* name, DWORD titleId, DWORD mediaId
 
 static bool Exists(const char* path) { return GetFileAttributesA(path) != INVALID_FILE_ATTRIBUTES; }
 
-struct Game { DWORD hash; bool have; char name[80]; };
+struct Game { DWORD hash; bool have; char name[71]; };
 static Game g_games[MAX_GAMES];
 static int g_count;
 static int g_made;
@@ -494,6 +496,7 @@ static void Generate()
     if (!Exists(ROOT "Content")) return;
     MusicStart();                                   // they don't need the packages, which can take minutes
     GuideStart();
+    SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);     // the pictures: a CD's reader and all else go first
     WIN32_FIND_DATAA fd;
     DWORD error;
     HANDLE h = FindFirstFileA(ROOT "Games\\*", &fd);
@@ -545,6 +548,7 @@ void PackagesBegin()
     HANDLE t = CreateThread(NULL, 0x10000, Worker, NULL, CREATE_SUSPENDED, &id);
     if (!t) { g_state = 2; return; }
     g_worker = id;
+    XSetThreadProcessor(t, 5);                      // else where its maker runs, which can be the thread that draws
     ResumeThread(t);
     CloseHandle(t);
 }

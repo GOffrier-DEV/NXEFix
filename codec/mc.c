@@ -128,7 +128,7 @@ static int flac_open(Mc* m)     /* after "fLaC" */
     m->ch = ((si[12] >> 1) & 7) + 1;
     bps = ((si[12] & 1) << 4 | si[13] >> 4) + 1;
     m->total = (int64_t)(si[13] & 15) << 32 | (uint32_t)((uint32_t)si[14] << 24 | si[15] << 16 | si[16] << 8 | si[17]);
-    if (m->maxbs < 16 || m->maxbs > 16384 || m->rate < 4000) return 0;      /* what sane encoders write */
+    if (m->maxbs < 16 || m->rate < 4000) return 0;
     worst = (int64_t)m->maxbs * m->ch * ((bps + 8) / 8) + 64;
     k = si[7] << 16 | si[8] << 8 | si[9];
     m->cap = (int)(k <= 0 || k > worst ? worst : k) + 16;
@@ -160,6 +160,11 @@ static int flac_next(Mc* m)     /* 0 at the end */
             c = (c << 8 & 0xFFFF) ^ m->crc[c >> 8 ^ b[i]];
             if (!c && i > 8 && (i + 1 == n ? m->eof || n == m->cap : b[i + 1] == 0xFF && (i + 2 >= n || (b[i + 2] & 0xFE) == 0xF8))) { end = i + 1; break; }
         }
+    if (!end && m->total) {     /* the last frame, with something else behind it (ID3v1, APE): the decoder finds its end */
+        int64_t at;
+        int bs;
+        if (flac_header(m, b, n, &at, &bs) && at < m->total && at + bs >= m->total) end = n;
+    }
     if (end) {
         uint8_t save[PAD];
         int k = n - end < PAD ? n - end : PAD, use = 1;

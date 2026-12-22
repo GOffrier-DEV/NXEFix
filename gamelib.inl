@@ -62,7 +62,7 @@ static void MergeGames(DWORD* list, DWORD device)       // list: items, order, c
 {
     GameIndex* x = GamesGrab();
     if (!x) return;
-    BYTE* items = (BYTE*)list[0];
+    BYTE *items = (BYTE*)list[0], one[ITEM];
     int stock = 0, count = GamesThatFit(x->count), i, n = 0;
     // the packages xam found: the index has the same games. Those that aren't in it any more go too
     BYTE* has = (BYTE*)DASH_NEW(x->count + 1);
@@ -89,15 +89,10 @@ static void MergeGames(DWORD* list, DWORD device)       // list: items, order, c
         int to = stock + n - 1, from = stock - 1;
         for (i = count - 1; i >= 0; ) {
             if (x->games[i].hidden) { i--; continue; }
-            BYTE* item = items + to-- * ITEM;
-            MakeItem(item, device, x, &x->games[i]);
-            if (!has[i]) *(DWORD*)(item + 472) = ONLY;
-            while (from >= 0 && ITEM_ORDER(items + from * ITEM, item) > 0) {
-                memcpy(item - ITEM, item, ITEM);                                    // ours goes further down
-                memcpy(item, items + from-- * ITEM, ITEM);
-                item -= ITEM;
-                to--;
-            }
+            MakeItem(one, device, x, &x->games[i]);     // not in the list yet: before the first of ours the others lie right behind the gap
+            if (!has[i]) *(DWORD*)(one + 472) = ONLY;
+            for (; from >= 0 && ITEM_ORDER(items + from * ITEM, one) > 0; from--) memcpy(items + to-- * ITEM, items + from * ITEM, ITEM);
+            memcpy(items + to-- * ITEM, one, ITEM);
             i--;
         }
         g_gamesShown = n;
@@ -469,10 +464,7 @@ static int VisibleHook(DWORD library, DWORD title, int front)           // 92275
 static int DeleteHook(const BYTE* item, void* overlapped)   // XamContentDeleteInternal. The game's folder is never touched
 {
     if (!OurItem(item)) return ((int (*)(const BYTE*, void*))0x927415A4)(item, overlapped);
-    GameIndex* x = GamesGrab();
-    GameRec* g = GamesFind(x, ItemId(item));
-    if (g) g->hidden = 1;                   // comes back with the next start of the dash, as before
-    GamesPut(x);
+    GamesHide(ItemId(item));                // comes back with the next start of the dash, as before
     if (*(const DWORD*)(item + 472) != ONLY) return ((int (*)(const BYTE*, void*))0x927415A4)(item, overlapped);
     ((void (*)(int, const BYTE*))0x922009D8)(1, item);      // xam's word for "deleted"
     return 0;

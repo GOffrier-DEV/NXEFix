@@ -4,6 +4,7 @@
 #include "../music.h"                    // XamPut
 
 #define WELCOME 0x4E584538             // first word of its request for the welcome page; the same in guide_pages.inl
+const char* OldLocale();                // 974, pages/host.inl. The dash: pictures of a game for a country or language it doesn't know
 bool GuideReady();                      // this and the next: pages/dashlink.inl
 int DashMessenger(DWORD user, DWORD conversation);
 int DashMessengerSignIn(DWORD user, DWORD on);
@@ -53,8 +54,10 @@ static void LivePackCall(DWORD site, DWORD call, DWORD stub, void* to)
     XamPut(stub, 0x3D600000 | ((DWORD)to >> 16));
     XamPut(stub + 4, 0x616B0000 | ((DWORD)to & 0xFFFF));
 }
+static DWORD g_dashThread;                                  // its UI thread
 static int LivePackHook()                                   // 921446A0, once while the dash starts
 {
+    g_dashThread = GetCurrentThreadId();
     PackagesBegin();                                        // the first list that needs them is asked for 0.25 s later
     int r = ((int (*)())0x921446A0)();
     if (*(volatile DWORD*)0x92801730) {
@@ -113,12 +116,23 @@ static int DiscHook(DWORD a, DWORD b, DWORD c, DWORD flags, DWORD e)
     DWORD media = 0, title = 0;
     if (flags == 0x12) ((void (*)(DWORD*, DWORD*))0x8169CF20)(&media, &title);          // XamLoaderGetMediaInfo
     if (media != 7) return ((int (*)(DWORD, DWORD, DWORD, DWORD, DWORD))0x921F66D8)(a, b, c, flags, e);
-    LogNotify(0xE6000005, 0, 0);
-    ((void (*)())0x922E15A8)();                             // TraySlot_Activate
+    // While a video plays full screen, another thread looks after the disc (92141980). It can't open pages; the UI thread hears of the
+    // disc too, after the video
+    if (g_dashThread && GetCurrentThreadId() != g_dashThread) return 0;
+    // The tile only works on the home page: with the music pages open already (the box "The disc was removed" over them) the class of the
+    // first one is in use, 9222D7A0 can't register it again and goes home. Then as the new dash of 9199 begins: its command 6, the
+    // music, with 1 for "play the CD" (9222D988). It closes all pages first
+    const DWORD* page = ((const DWORD* (*)(const WCHAR*))0x9217FA70)(L"MediaSourceSelectionScene");     // 13: how many there are
+    const bool open = page && page[13];
+    LogNotify(0xE6000005, open, 0);
+    static const DWORD play = 0x01000000;
+    if (open) ((int (*)(DWORD, const void*, DWORD))0x921F74D8)(6, &play, sizeof(play));
+    else ((void (*)())0x922E15A8)();                        // TraySlot_Activate
     return 0;
 }
 
 #define DASH_CALLS \
+    { 0x921FEB28, 0x4854281D, (void*)OldLocale }, \
     { 0x921F691C, 0x4BFFFDBD, (void*)DiscHook }, \
     { 0x921421A4, 0x480024FD, (void*)LivePackHook }, \
     { 0x92143F54, 0x485FD011, (void*)FindPackageHook }, { 0x921446C8, 0x485FC89D, (void*)FindPackageHook }, \
