@@ -1,0 +1,30 @@
+// A large library of game folders. gameindex.inl (in packages.cpp) knows them, gamelib.inl (in dashftp.cpp) puts them into the 9199 dash.
+#pragma once
+struct GameRec {
+    DWORD id;                               // hash of the folder's path: the PRISM_ name's number
+    DWORD title;                            // title id
+    ULONGLONG created;                      // of the folder
+    DWORD media, stamp;                     // media id; size and time of default.xex
+    volatile DWORD icon;                    // where its picture is in games.icn. 0: not looked for yet, 1: it has none
+    WORD iconLength;
+    volatile WORD hidden;                   // deleted in the dash: gone until the dash starts again
+    DWORD path;                             // place in GameIndex::text: Game or Group\Game
+};
+struct GameIndex {
+    volatile LONG refs;
+    int count;                              // sorted by title id and id, as the dash's own list of content is
+    DWORD textSize;
+    GameRec* games;
+    char* text;
+};
+GameIndex* GamesGrab();                     // NULL: none (yet), or not in the dash. Give it back with GamesPut
+void GamesPut(GameIndex*);
+GameRec* GamesFind(GameIndex*, DWORD id);
+const char* GameName(const GameIndex*, const GameRec*);
+bool GamesReady(DWORD wait);                // the saved index is there, or there is none
+const WCHAR* GameIcon(DWORD id);            // a locator of its picture, NULL: none or not there yet
+void GamesStart();                          // on a thread of the dash
+void GamesHome();                           // the home page is up: time to look for changes
+void GamesReset();                          // a new dash
+void GamesChanged();                        // gamelib.inl: the dash reads its content again
+void GamesIconLate();                       // a picture came after its row was drawn

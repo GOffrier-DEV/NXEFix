@@ -2,7 +2,8 @@
 // Each game folder gets a header-only STFS package (type 0x7000) named PRISM_<hash of the folder name> under
 // Content\0000000000000000\<title id>\00007000. The dash lists it as a game (see dashftp.cpp) with the game's own
 // icon, and the launch hook starts the real default.xex. A package is written once; packages whose game is gone
-// are deleted at the next boot.
+// are deleted at the next boot. The dash itself shows all games from the index in gameindex.inl; the packages, for the first
+// MAX_GAMES, are what xam can list: the Guide's Quick Launch, also while a game runs.
 #include "plugin.h"
 #include "lzx.h"
 #include <string.h>
@@ -29,6 +30,7 @@ extern "C" {
 #define PREFIX    "PRISM_"
 #define THUMB_MAX 0x4000
 
+static const BYTE kDevKey[16] = { 0 };
 static const BYTE kRetailKey[16] = { 0x20, 0xB1, 0x85, 0xA5, 0x9D, 0x28, 0xFD, 0xC3, 0x40, 0x58, 0x3F, 0xBB, 0x08, 0x96, 0xBF, 0x91 };
 
 static DWORD B32(const BYTE* p) { return ((DWORD)p[0] << 24) | (p[1] << 16) | (p[2] << 8) | p[3]; }
@@ -55,6 +57,8 @@ struct Xex {
     DWORD cpos, cs, bend, bnext, imgNext, cacheOff;  // LZX stream position: next chunk, its size, block end, next block's size, next image offset, offset of the cached chunk
     LzxCtx* lz; BYTE* lzWin; BYTE* lzBuf; const BYTE* cache;
     const BYTE* blocks;
+    const BYTE* key;                                 // the file's, encrypted
+    BYTE* ahead; DWORD aheadAt, aheadSize;           // AHEAD bytes of the file, and behind them room to decrypt into
     __declspec(align(16)) BYTE state[512];
 };
 
@@ -67,22 +71,48 @@ static bool ReadAt(HANDLE f, DWORD off, BYTE* out, DWORD n)
     return SetFilePointer(f, off, NULL, FILE_BEGIN) != INVALID_SET_FILE_POINTER && ReadFile(f, out, n, &got, NULL) && got == n;
 }
 
+// a compressed image is read in pieces of some bytes up to 32 KB, one behind the other
+#define AHEAD 0x10000
+#define PIECE 0x10040
+static bool ReadRaw(Xex& x, DWORD off, BYTE* out, DWORD n)
+{
+    if (!x.ahead) {
+        x.ahead = AllocA(AHEAD + 2 * PIECE);
+        x.aheadSize = 0;
+        if (!x.ahead) return false;
+    }
+    while (n) {
+        if (off < x.aheadAt || off - x.aheadAt >= x.aheadSize) {
+            if (n >= AHEAD) return ReadAt(x.file, off, out, n);
+            x.aheadAt = off;
+            if (SetFilePointer(x.file, off, NULL, FILE_BEGIN) == INVALID_SET_FILE_POINTER || !ReadFile(x.file, x.ahead, AHEAD, &x.aheadSize, NULL)) x.aheadSize = 0;
+            if (!x.aheadSize) return false;
+        }
+        DWORD c = x.aheadSize - (off - x.aheadAt);
+        if (c > n) c = n;
+        memcpy(out, x.ahead + (off - x.aheadAt), c);
+        out += c; off += c; n -= c;
+    }
+    return true;
+}
+
 // n bytes of the file at fileOff, decrypted with the image's CBC chain (the block before gives the IV)
 static bool ReadFile2(Xex& x, DWORD fileOff, BYTE* out, DWORD n)
 {
-    if (!x.enc) return ReadAt(x.file, fileOff, out, n);
+    if (!x.enc) return ReadRaw(x, fileOff, out, n);
     DWORD a = x.peoff + ((fileOff - x.peoff) & ~15u), lead = fileOff - a, total = (lead + n + 15) & ~15u;
     __declspec(align(16)) BYTE iv[16];
     memset(iv, 0, 16);
-    if (a > x.peoff && !ReadAt(x.file, a - 16, iv, 16)) return false;
-    BYTE* buf = AllocA(total * 2);
+    if (a > x.peoff && !ReadRaw(x, a - 16, iv, 16)) return false;
+    if (!x.ahead && !ReadRaw(x, a, iv, 0)) return false;
+    BYTE* buf = total <= PIECE ? x.ahead + AHEAD : AllocA(total * 2);
     if (!buf) return false;
-    bool ok = ReadAt(x.file, a, buf, total);
+    bool ok = ReadRaw(x, a, buf, total);
     if (ok) {
         XeCryptAesCbc(x.state, buf, total, buf + total, iv, FALSE);
         memcpy(out, buf + total + lead, n);
     }
-    FreeA(buf);
+    if (total > PIECE) FreeA(buf);
     return ok;
 }
 
@@ -173,6 +203,19 @@ static bool ReadImage(Xex& x, DWORD imgOff, BYTE* out, DWORD n)
     return n == 0;
 }
 
+static void SetKey(Xex& x, const BYTE* key)
+{
+    __declspec(align(16)) BYTE session[16];
+    __declspec(align(16)) BYTE fk[16];
+    memcpy(fk, x.key, 16);
+    __declspec(align(16)) BYTE rk[16];
+    memcpy(rk, key, 16);
+    XeCryptAesKey(x.state, rk);
+    XeCryptAesEcb(x.state, fk, session, FALSE);
+    XeCryptAesKey(x.state, session);
+    x.started = false;
+}
+
 static bool OpenXex(const char* path, Xex& x)
 {
     memset(&x, 0, sizeof(x));
@@ -213,14 +256,8 @@ static bool OpenXex(const char* path, Xex& x)
     }
     if (!x.titleId) return false;
     if (x.enc) {
-        __declspec(align(16)) BYTE session[16];
-        __declspec(align(16)) BYTE fk[16];
-        memcpy(fk, x.hdr + sec + 0x150, 16);
-        __declspec(align(16)) BYTE rk[16];
-        memcpy(rk, kRetailKey, 16);
-        XeCryptAesKey(x.state, rk);
-        XeCryptAesEcb(x.state, fk, session, FALSE);
-        XeCryptAesKey(x.state, session);
+        x.key = x.hdr + sec + 0x150;
+        SetKey(x, kRetailKey);
     }
     if (res) {
         char name[9];
@@ -239,15 +276,16 @@ static void CloseXex(Xex& x)
     if (x.file != INVALID_HANDLE_VALUE && x.file) CloseHandle(x.file);
     free(x.hdr);
     free(x.lzWin);
+    free(x.ahead);
 }
 
 // the title's icon from its XDBF resource: namespace 2, id 0x8000; returns its size (0 when there is none)
-static DWORD TitleIcon(Xex& x, BYTE* out)
+static DWORD TitleIcon(Xex& x, BYTE* out, bool* wrong)    // wrong: this isn't the resource, the key may be another
 {
     if (!x.resVa || x.resVa < x.load) return 0;
     DWORD base = x.resVa - x.load;
     BYTE h[24];
-    if (!ReadImage(x, base, h, 24) || memcmp(h, "XDBF", 4)) return 0;
+    if (!ReadImage(x, base, h, 24) || memcmp(h, "XDBF", 4)) { *wrong = true; return 0; }
     DWORD tableLen = B32(h + 8), count = B32(h + 12), freeLen = B32(h + 16);
     if (!count || count > 2000) return 0;
     BYTE* t = (BYTE*)malloc(count * 18);
@@ -267,13 +305,27 @@ static DWORD TitleIcon(Xex& x, BYTE* out)
     return size;
 }
 
+static DWORD TitleIcon(Xex& x, BYTE* out)
+{
+    bool wrong = false;
+    DWORD size = TitleIcon(x, out, &wrong);
+    if (!wrong || !x.enc) return size;
+    SetKey(x, kDevKey);                             // made for a development kit
+    return TitleIcon(x, out, &wrong);
+}
+
 // ---- writing the package ----
 static void PutName(BYTE* at, const char* s)        // UTF-16BE, 0x80 bytes
 {
     for (int i = 0; i < 63 && s[i]; i++) { at[i * 2] = 0; at[i * 2 + 1] = (BYTE)s[i]; }
 }
 
-static void BuildPackage(BYTE* t, const char* name, DWORD titleId, DWORD mediaId, const BYTE* icon, DWORD iconLen)
+// The end of the second picture's room: a picture never gets there. A package without it, or made from another default.xex, is made again
+#define MARK    0x9712
+#define MARK_IS 0x50525332
+#define NEW_THUMB (THUMB_MAX - 8)
+static DWORD Stamp(const char* path);
+static void BuildPackage(BYTE* t, const char* name, DWORD titleId, DWORD mediaId, const BYTE* icon, DWORD iconLen, DWORD stamp)
 {
     memset(t, 0, PKG_SIZE);
     memcpy(t, "LIVE", 4);
@@ -290,7 +342,9 @@ static void BuildPackage(BYTE* t, const char* name, DWORD titleId, DWORD mediaId
     P32(t + 0x395, 2);
     PutName(t + 0x411, name);
     PutName(t + 0x1691, name);
-    if (iconLen) {
+    P32(t + MARK, MARK_IS);
+    P32(t + MARK + 4, stamp);
+    if (iconLen && iconLen <= NEW_THUMB) {
         P32(t + 0x1712, iconLen);
         P32(t + 0x1716, iconLen);
         memcpy(t + 0x171A, icon, iconLen);
@@ -346,7 +400,7 @@ static void Create(Game& g)
     if (!pkg || !icon) goto done;
     {
         DWORD len = TitleIcon(x, icon);
-        BuildPackage(pkg, g.name, x.titleId, x.mediaId, icon, len);
+        BuildPackage(pkg, g.name, x.titleId, x.mediaId, icon, len, Stamp(path));
         p = path;
         Dirs(path, x.titleId);
         p = path + strlen(path);
@@ -400,10 +454,17 @@ static void Sweep(bool all)
             int i = 0;
             while (i < g_count && g_games[i].hash != hash) i++;
             // a short one was cut off while it was written: Create writes it again
-            if (i < g_count) { if (file.nFileSizeLow == PKG_SIZE) g_games[i].have = true; continue; }
-            if (!all) continue;
             memcpy(path, pattern, dir - pattern);
             Cat(path + (dir - pattern), file.cFileName);
+            if (i < g_count) {
+                BYTE mark[8];
+                char xex[300];
+                Cat(Cat(Cat(xex, ROOT "Games\\"), g_games[i].name), "\\default.xex");
+                HANDLE f = CreateFileA(path, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, 0, NULL);
+                bool good = f != INVALID_HANDLE_VALUE && file.nFileSizeLow == PKG_SIZE && ReadAt(f, MARK, mark, 8) && B32(mark) == MARK_IS && B32(mark + 4) == Stamp(xex);
+                if (f != INVALID_HANDLE_VALUE) CloseHandle(f);
+                if (good) { g_games[i].have = true; continue; }
+            } else if (!all) continue;
             DeleteFileA(path);
         } while (FindNextFileA(hf, &file));
         FindClose(hf);
@@ -425,12 +486,14 @@ static volatile bool g_finished;                    // Generate got to its end
 static void Generate()
 {
     LARGE_INTEGER delay;
-    g_count = 0;
+    int count = 0;                                  // g_count stays: the Guide may be starting a game from the last list
     g_made = 0;
     Link();
     delay.QuadPart = -10000000;                     // 1 s
     for (int i = 0; i < 15 && !Exists(ROOT "Content"); i++) KeDelayExecutionThread(0, FALSE, &delay);
     if (!Exists(ROOT "Content")) return;
+    MusicStart();                                   // they don't need the packages, which can take minutes
+    GuideStart();
     WIN32_FIND_DATAA fd;
     DWORD error;
     HANDLE h = FindFirstFileA(ROOT "Games\\*", &fd);
@@ -441,23 +504,24 @@ static void Generate()
             char* p = Cat(path, ROOT "Games\\");
             p = Cat(p, fd.cFileName);
             Cat(p, "\\default.xex");
-            if (g_count < MAX_GAMES && Exists(path)) {
-                g_games[g_count].hash = Fnv(fd.cFileName);
-                g_games[g_count].have = false;
-                Cat(g_games[g_count].name, fd.cFileName);
-                g_count++;
+            if (count < MAX_GAMES && Exists(path)) {
+                g_games[count].hash = Fnv(fd.cFileName);
+                g_games[count].have = false;
+                Cat(g_games[count].name, fd.cFileName);
+                count++;
             }
         } while (FindNextFileA(h, &fd));
         error = GetLastError();
         FindClose(h);
     } else error = GetLastError();
+    g_count = count;
     // after a read error the list isn't complete: no reason to delete anything
     Sweep(error == ERROR_NO_MORE_FILES || error == ERROR_FILE_NOT_FOUND || error == ERROR_PATH_NOT_FOUND);
     for (int i = 0; i < g_count; i++)
         if (!g_games[i].have) Create(g_games[i]);
-    MusicStart();
-    GuideStart();
 }
+
+#include "gameindex.inl"
 
 // 0 not run, 1 running, 2 done. Whoever comes first starts it; the lists wait until the packages are there.
 static volatile LONG g_state;
@@ -473,6 +537,7 @@ static DWORD WINAPI Worker(LPVOID)
 }
 void PackagesBegin()
 {
+    GamesStart();
     if (g_state || InterlockedCompareExchange(&g_state, 1, 0)) return;
     LogNotify(0xE1000000, 0, 0);
     // a worker does the file work: the dash's own thread can't
@@ -485,8 +550,12 @@ void PackagesBegin()
 }
 void PackagesStart()
 {
-    if (g_state == 2 || GetCurrentThreadId() == g_worker) return;
+    if (GetCurrentThreadId() == g_worker) return;
     PackagesBegin();
+    GamesReady(3000);
+    GameIndex* x = GamesGrab();
+    GamesPut(x);
+    if (x) return;                                  // the games come from the index
     for (int i = 0; i < 2000 && g_state == 1; i++) Sleep(10);
     if (g_state == 1) g_state = 2;                  // it goes on, but nobody waits for it any more
 }
@@ -497,11 +566,29 @@ void PackagesReset()
     if (g_state) { g_worker = 0; g_state = g_finished ? 2 : 0; }    // 1 with the work done: it ended before it could say so
 }
 
+static bool StartGame(const char* path, DWORD flags)
+{
+    Link();                                         // Generate ran once, maybe in an earlier run of the dash
+    // XLaunchNewImage never comes back: it ends with the title it was called in. The Guide's thread isn't the title's
+    if (KeGetCurrentProcessType() == 2) return ((LONG (*)(const char*, DWORD))0x816A1820)(path, flags) >= 0;     // 420 XamLoaderLaunchTitle
+    XLaunchNewImage(path, 0);
+    return true;
+}
+
 // the dash is launching one of our packages: start the game folder it stands for
 bool PackageLaunch(const char* name, DWORD flags)       // flags: XamLoaderLaunchTitle's, from the Guide only
 {
     if (memcmp(name, PREFIX, 6) || strlen(name) != 14) return false;
     DWORD want = ParseHex8(name + 6);
+    GameIndex* x = GamesGrab();
+    const GameRec* g = GamesFind(x, want);
+    if (g) {
+        char path[300];
+        GamePath(path, x, g);
+        GamesPut(x);
+        return StartGame(path, flags);
+    }
+    GamesPut(x);
     // from the list Generate made: file I/O doesn't work on the dash's thread
     for (int i = 0; i < g_count; i++) {
         if (g_games[i].hash != want) continue;
@@ -511,11 +598,7 @@ bool PackageLaunch(const char* name, DWORD flags)       // flags: XamLoaderLaunc
         char* p = Cat(path, ROOT "Games\\");
         p = Cat(p, g_games[i].name);
         Cat(p, "\\default.xex");
-        Link();                                     // Generate ran once, maybe in an earlier run of the dash
-        // XLaunchNewImage never comes back: it ends with the title it was called in. The Guide's thread isn't the title's
-        if (KeGetCurrentProcessType() == 2) return ((LONG (*)(const char*, DWORD))0x816A1820)(path, flags) >= 0;     // 420 XamLoaderLaunchTitle
-        XLaunchNewImage(path, 0);
-        return true;
+        return StartGame(path, flags);
     }
     return false;
 }

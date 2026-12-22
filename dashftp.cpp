@@ -1,5 +1,6 @@
 // Adds an "FTP Server" tile after Settings on the 9199 dash's My Xbox channel and draws its still screen.
 #include "plugin.h"
+#include "games.h"
 #include <ppcintrinsics.h>
 #include "ftpicon.h"
 // Satisfies the float reference ourselves: libcmt's would drag its float formatting and heap into the plugin.
@@ -609,6 +610,7 @@ static void ChannelTickHook(void* manager)      // the channel page's 20 ms time
     if (g_liveSync && ChannelReady) {
         g_liveSync = false;
         LibraryScan();
+        GamesHome();
         GuideDashPath();
         LogNotify(0xE4000000, *(volatile DWORD*)0x92828CEC, *(volatile DWORD*)0x92800F84);     // caller: launch data type
         // as sub_92141DA0 sends it: the handler reads the XUID through the pointer
@@ -639,7 +641,9 @@ static const Word kWords[] = {
 };
 #define WORDS (sizeof(kWords) / sizeof(kWords[0]))
 
+static void Poke(DWORD at, DWORD value);
 #include "pages/dashcalls.inl"
+#include "gamelib.inl"
 struct Patch { DWORD at, original; void* hook; };
 
 static const Patch kPatches[] = {        // all or none, with kWords
@@ -655,6 +659,7 @@ static const Patch kPatches[] = {        // all or none, with kWords
     { 0x922C04A4, 0x48481461, (void*)EnumIntHook },
     { 0x922D81D0, 0x4BFF64C1, (void*)ChannelTickHook },
     { 0x92141E2C, 0x48187C7D, (void*)SignInEventHook },
+    GAME_CALLS
 };
 #define PATCHES (sizeof(kPatches) / sizeof(kPatches[0]))
 static const Patch kCalls[] = { DASH_CALLS };       // each on its own: one that isn't as expected is left as it is
@@ -705,6 +710,8 @@ static DWORD WINAPI Watch(LPVOID)
         if (DashIsStock() && (again || !(again = UnknownCalls() != 0))) {
             again = false;
             PackagesReset();
+            GamesReset();
+            GameLibReset();
             LibraryReset();
             LogNotify(0xE2000000, 0, 0);
             AddTile();
