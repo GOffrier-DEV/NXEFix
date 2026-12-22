@@ -7,8 +7,6 @@
 // Another plugin already hooks XNotifyBroadcast's first instructions, so patch further in:
 // the four instructions at +0x14 (bl KeEnterCriticalRegion, stw r31, lis, addi) are replaced by a jump.
 #define SITE ((DWORD*)0x816A93DC)
-#define KEENTER 0x81A722D4          // KeEnterCriticalRegion
-#define RESUME  0x816A93EC
 
 struct Entry { DWORD tick, id, param, caller; };
 #define FIRST  64                       // the start of the boot stays,
@@ -47,14 +45,14 @@ static __declspec(naked) void BroadcastHook()
         mtlr r12
         addi r1, r1, 0x70
         lis r11, 0x81A7
-        ori r11, r11, 0x22D4
+        ori r11, r11, 0x22D4            // 81A722D4 KeEnterCriticalRegion
         mtctr r11
         bctrl                           // the displaced bl KeEnterCriticalRegion
         stw r31, 0x50(r1)
         lis r11, 0x81AA
         addi r31, r11, 0x06F4
         lis r11, 0x816A
-        ori r11, r11, 0x93EC
+        ori r11, r11, 0x93EC            // behind SITE's four
         mtctr r11
         bctr
     }

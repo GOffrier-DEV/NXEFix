@@ -1,5 +1,5 @@
-// DashLaunch plugin: keeps the Guide working under the 9199 dash on a 17559 system.
-// 9199 passes XamSetDashContext a value that 17559's xam treats as "Guide disabled".
+// DashLaunch plugin for the 9199 dash on a 17559 system. What it does and which file does it: README.md.
+// Here: the start, what puts hooks into xam, and the first hook: 9199 passes XamSetDashContext a value that 17559's xam treats as "Guide disabled".
 #include <xtl.h>
 #include "plugin.h"
 #include "music.h"                          // XamPut

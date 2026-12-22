@@ -560,7 +560,9 @@ static DWORD WINAPI Worker(LPVOID)                  // the dash's own thread can
     Link();
     delay.QuadPart = -10000000;                     // 1 s
     while (!Exists(ROOT "Content")) KeDelayExecutionThread(0, FALSE, &delay);      // a slow disk: music and Guide start when it comes
+    KeEnterCriticalRegion();                        // a game that starts now doesn't end this thread between two patches: the next dash couldn't put in the rest
     MusicStart();
+    KeLeaveCriticalRegion();
     GuideStart();
     g_state = 2;
     return 0;

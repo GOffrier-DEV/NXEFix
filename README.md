@@ -1,0 +1,57 @@
+# NXEfix
+
+A DashLaunch plugin that runs the dashboard of 2.0.9199 (NXE) on a console with system 2.0.17559, with that version's Guide and some things
+neither had. It changes nothing on the disk of the system: every patch is made in memory and is gone after power-off.
+With another kernel than 17559 it doesn't load. A dash that isn't 9199's is left alone, and each patch looks first whether the code there is
+what it was written for.
+
+## What it does
+
+| Part | Files |
+|---|---|
+| Start, hooks into xam, a guard for files that crash their reader | `nxefix.cpp`, `plugin.h`, `barrier.h` |
+| The dash: found when it starts and patched; no wait for Xbox LIVE at boot, signing in again when the network came late; calls 17559 no longer has | `dashftp.cpp`, `pages/dashcalls.inl` |
+| "FTP Server" in My Xbox, after the settings. It runs only while its screen is open: port 21, user `xbox`, password `xbox` | `ftp.cpp`, `dashftp.cpp`, `ftpicon.h` |
+| Game folders in the game library and in the Guide's Quick Launch | `packages.cpp`, `gameindex.inl`, `gamelib.inl`, `lzx.cpp` |
+| WAV, FLAC and Opus in the player, and `HDD:\Music` in the music library | `music.cpp`, `library.cpp`, `tags.cpp`, `pace.h`, [`codec`](codec/README.md) |
+| Names for the CD that plays (CUETools, MusicBrainz) | `cdinfo.cpp` |
+| Rip CD to WAV, FLAC or Opus | `cdrip.cpp`, `ripcd.cpp`, [`cdrip`](cdrip/README.md) |
+| 9199's Guide, system pages and pop-ups | `guide.cpp`, `guide_pages.inl`, `pages`, [`guide`](guide/README.md) |
+| A log in memory | `notifylog.cpp` |
+
+- Games: `HDD:\Games\<game>\default.xex`, or one level deeper in a group. The folders are only read. "Delete" in the library hides a game until the
+  dash starts again. Quick Launch has the 96 folders with the latest dates, first level only: for those the plugin writes small packages named
+  `PRISM_<number>` into `HDD:\Content\0000000000000000`, and deletes the ones it no longer needs.
+- Music: the folder is looked through each time home comes up and after a rip.
+
+## On the console
+
+Everything is in `HDD:\NXEfix`. Only the plugin itself is needed; without one of the others that part is Microsoft's own again.
+
+| File | |
+|---|---|
+| `NXEfix.xex` | the plugin, a line in DashLaunch's `launch.ini` |
+| `cdrip.xex`, `ripcd.xex` | Rip CD. Both belong together: copy them, and the plugin, from the same build |
+| `guide.xex`, `skin.xex`, `toast.xex`, `friends.xex`, .. | made from Microsoft's files, see `guide\README.md`; or one set for a language in `<locale>\` |
+| `XenonCLatin.xtt`, `.xttp1` | 9199's typeface; `XenonJKLatin` as well for Japanese, Korean and more signs |
+| `FFFE07DF00000001`, `..6`, `..7` | 9199's own update packages: membership pictures, Friends channel and themes, the welcome video |
+| `nxefix.ini` | settings, below |
+| `games.idx`, `games.icn`, `music.idx`, `cdinfo.dat`, `cdrip.ini` | written by the plugin: indexes, pictures, names of the last CDs, the last format. They may be deleted |
+
+`nxefix.ini` has one setting in a line, without spaces in front. The file is read when the console or the dash starts.
+
+    Games=HDD:\Folder     another folder than HDD:\Games
+    InGames=1             9199's Guide and pages in games too, while there is enough memory. Otherwise 17559's open there
+
+## Building
+
+`build.cmd` makes `build\NXEfix.xex` and `build\ripcd.xex`. It needs Microsoft's Xbox 360 SDK (`XEDK` is set by its setup). The decoders in
+`codec\obj` are there already. `cdrip.xex` and the Guide's files have builds of their own, see the two READMEs.
+
+The plugin is always in memory, 78 pages of 4 KB (with its section for relocations): `build\NXEfix.map` tells what a change costs.
+
+## The log
+
+The last 224 entries (the first 64 stay) can be read over XBDM: look for `NXELOG1` in the plugin's data (`notifylog.cpp`). Each has time, id, a
+value and the caller. Besides xam's own notifications: `E1` games and packages, `E2` the dash was found, `E4` and `E5` home and signing in,
+`E6` calls of the dash and crashes in files, `E7` player, `E8` music library, `E9` Guide, `EA` Rip CD, `EB` names of a CD.

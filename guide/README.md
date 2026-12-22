@@ -6,7 +6,7 @@
 - `xenonclatin.xtt` + `.xttp1` (also copied to `HDD:\NXEfix`); `xenonjklatin.xtt` + `.xttp1`, 9199's own choice for every language but
   Traditional Chinese, are used when they are there too: 114 KB more memory while something is open, for Japanese, Korean and more signs
 
-`..\guide.cpp` loads it when the Guide opens, connects its imports and lets it answer for the Guide button in the dash.
+`..\guide.cpp` loads it when the Guide opens, connects its imports and lets it answer for the Guide button.
 It is unloaded when the Guide closes. Without the file the stock Guide stays.
 
 | Step | Script |
@@ -29,7 +29,7 @@ What changed between 9199 and 17559 and is handled: `XUIClass` (two members), `A
 `HDD:\NXEfix\name.xex`: same address, no imports, pages in 17559's format, the word patches from `patches\NAME.py`. The loader in
 `..\guide.cpp` gives them to xam in place of 17559's programs (`..\guide_pages.inl`), with each page's changed calls in
 `..\pages\`. `patches\NAME.md` has how a page is opened in both versions. A missing or failing file means 17559's page.
-`mkpage.py skin` and `mkpage.py toast` build `skin.xex` (visuals, frame, sounds; loaded while something of 9199's is open) and
+`mkpage.py skin` and `mkpage.py toast` build `skin.xex` (visuals, frame, sounds; loaded while something of 9199's is open and three seconds longer, not compressed: it loads faster) and
 `toast.xex` (pop-ups and message box icons; the only one that is always in memory, 36 KB).
 
 `mkpage.py NAME lang` also builds one file per language into `<locale>\`, with that language's texts only (`..\pages\files.inl`).
@@ -38,6 +38,6 @@ pt-br, pl-pl, ru-ru); the files without a folder are taken for what isn't there.
 Party and XMsgr are services, not pages: 17559 runs its own party service, `..\pages\messenger.inl` answers for the messenger.
 
 ## In games
-Off unless `HDD:\NXEfix\nxefix.ini` has the line `InGames=1` (read once per power-on). `..\pages\games.inl` checks the free memory before
+Off (17559's Guide opens there) unless `HDD:\NXEfix\nxefix.ini` has the line `InGames=1` (read once per power-on). `..\pages\games.inl` checks the free memory before
 opening and leaves the Guide to 17559 when there is too little; it also sends the rows that start the dash to the 9199 dash, by its path.
 `..\pages\memory.inl` keeps the last 32 measurements in memory, behind the marker `NXEMEM1`.
