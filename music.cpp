@@ -438,6 +438,8 @@ static void Put(DWORD at, DWORD value)
     __emit(0x4C00012C);                     // isync
     if (protect) MmSetAddressProtect(p, 4, protect);
 }
+void XamPut(DWORD at, DWORD value) { Put(at, value); }
+
 static bool Install()
 {
     int i;
@@ -467,6 +469,8 @@ void MusicScanLink()
     KSTR link, target;
     RtlInitAnsiString(&link, "\\??\\PrsmM:");
     RtlInitAnsiString(&target, "\\Device\\Harddisk0\\Partition1");
+    ObCreateSymbolicLink(&link, &target);
+    RtlInitAnsiString(&link, "\\System??\\PrsmM:");        // what system threads see
     ObCreateSymbolicLink(&link, &target);
 }
 bool DashRunning()

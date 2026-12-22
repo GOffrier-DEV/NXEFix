@@ -1,0 +1,10 @@
+<?xml version="1.0"?>
+<xex>
+  <format><compressed/></format>
+  <mediatypes><allpackages/></mediatypes>
+  <sysdll/>
+  <baseaddr addr="0x91A00000"/>
+  <section name="hud" file="hud.xzp"/>
+  <section name="skin" file="skin.xzp"/>
+  <section name="imports" file="imports.bin"/>
+</xex>

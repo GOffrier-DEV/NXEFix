@@ -433,6 +433,7 @@ static DWORD WINAPI Generate(LPVOID)
     for (int i = 0; i < g_count; i++)
         if (!g_games[i].have) Create(g_games[i]);
     MusicStart();
+    GuideStart();
     return 0;
 }
 

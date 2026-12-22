@@ -11,6 +11,7 @@ void DashStartPatcher();
 void NotifyLogStart();
 void PackagesStart();
 void PackagesReset();
+void GuideStart();                      // the 9199 Guide (guide.cpp)
 void LibraryScan();                     // looks for changes in HDD:\Music, in the background (library.cpp)
 void LibraryReset();
 void LibraryDatabaseChanged();

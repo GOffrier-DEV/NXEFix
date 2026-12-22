@@ -1,0 +1,210 @@
+diff -ruN -x bin -x obj --strip-trailing-cr xo/XUIHelper.Core/XU/Animation/XUKeyframe.cs xsrc/XUIHelper.Core/XU/Animation/XUKeyframe.cs
+--- xo/XUIHelper.Core/XU/Animation/XUKeyframe.cs	2026-12-22 13:46:20.121036200 +0100
++++ xsrc/XUIHelper.Core/XU/Animation/XUKeyframe.cs	2026-12-22 12:41:36.339720200 +0100
+@@ -38,7 +38,7 @@
+             InterpolationType = xurKeyframe.InterpolationType;
+             EaseIn = xurKeyframe.EaseIn;
+             EaseOut = xurKeyframe.EaseOut;
+-            EaseScale *= xurKeyframe.EaseScale;
++            EaseScale = xurKeyframe.EaseScale;
+             Properties = properties;
+         }
+     }
+diff -ruN -x bin -x obj --strip-trailing-cr xo/XUIHelper.Core/XU/XUExtensions.cs xsrc/XUIHelper.Core/XU/XUExtensions.cs
+--- xo/XUIHelper.Core/XU/XUExtensions.cs	2026-12-22 13:46:20.103571900 +0100
++++ xsrc/XUIHelper.Core/XU/XUExtensions.cs	2026-12-22 12:40:43.663683900 +0100
+@@ -1,4 +1,4 @@
+-﻿using System;
++using System;
+ using System.Collections.Generic;
+ using System.Linq;
+ using System.Text;
+@@ -8,6 +8,23 @@
+ {
+     public static class XUExtensions
+     {
++        static bool SameValue(object? a, object? b)
++        {
++            if (a is List<XUProperty> x && b is List<XUProperty> y)
++            {
++                if (x.Count != y.Count) return false;
++                for (int i = 0; i < x.Count; i++) if (x[i].PropertyDefinition != y[i].PropertyDefinition || !SameValue(x[i].Value, y[i].Value)) return false;
++                return true;
++            }
++            if (a is System.Collections.IList l && b is System.Collections.IList m)
++            {
++                if (l.Count != m.Count) return false;
++                for (int i = 0; i < l.Count; i++) if (!SameValue(l[i], m[i])) return false;
++                return true;
++            }
++            return a == null ? b == null : a.Equals(b);
++        }
++
+         public static int? TryGetPropertiesListIndex(this List<List<XUProperty>> propertiesList, List<XUProperty> propertiesToFind)
+         {
+             int addedPropertiesIndex = 0;
+@@ -18,7 +35,7 @@
+                     bool allMatch = true;
+                     for (int i = 0; i < addedProperties.Count; i++)
+                     {
+-                        if (!addedProperties[i].Value.Equals(propertiesToFind[i].Value))
++                        if (!SameValue(addedProperties[i].Value, propertiesToFind[i].Value))
+                         {
+                             allMatch = false;
+                             break;
+diff -ruN -x bin -x obj --strip-trailing-cr xo/XUIHelper.Core/XUI/Versions/V12/XUI12ReadExtensions.cs xsrc/XUIHelper.Core/XUI/Versions/V12/XUI12ReadExtensions.cs
+--- xo/XUIHelper.Core/XUI/Versions/V12/XUI12ReadExtensions.cs	2026-12-22 13:46:20.136693200 +0100
++++ xsrc/XUIHelper.Core/XUI/Versions/V12/XUI12ReadExtensions.cs	2026-12-22 12:45:04.018193100 +0100
+@@ -1,4 +1,4 @@
+-﻿using Serilog;
++using Serilog;
+ using Serilog.Core;
+ using System;
+ using System.Collections;
+@@ -707,7 +707,7 @@
+ 
+                     if(interpolationType == XUKeyframeInterpolationTypes.Ease)
+                     {
+-                        string? easeInString = keyframeElement.Element("EaseIn")?.Value;
++                        string? easeInString = keyframeElement.Element("EaseIn")?.Value ?? "0";
+                         if (easeInString == null)
+                         {
+                             xui.Logger?.Here().Error("Failed to find ease in, returning null.");
+@@ -715,7 +715,7 @@
+                         }
+                         xui.Logger?.Here().Verbose("Got ease in of {0}.", easeInString);
+ 
+-                        string? easeOutString = keyframeElement.Element("EaseOut")?.Value;
++                        string? easeOutString = keyframeElement.Element("EaseOut")?.Value ?? "0";
+                         if (easeOutString == null)
+                         {
+                             xui.Logger?.Here().Error("Failed to find ease out, returning null.");
+@@ -723,7 +723,7 @@
+                         }
+                         xui.Logger?.Here().Verbose("Got ease out of {0}.", easeOutString);
+ 
+-                        string? easeScaleString = keyframeElement.Element("EaseScale")?.Value;
++                        string? easeScaleString = keyframeElement.Element("EaseScale")?.Value ?? "50";
+                         if (easeScaleString == null)
+                         {
+                             xui.Logger?.Here().Error("Failed to find ease scale, returning null.");
+diff -ruN -x bin -x obj --strip-trailing-cr xo/XUIHelper.Core/XUR/V8/Sections/KEYD8Section.cs xsrc/XUIHelper.Core/XUR/V8/Sections/KEYD8Section.cs
+--- xo/XUIHelper.Core/XUR/V8/Sections/KEYD8Section.cs	2026-12-22 13:46:20.029801600 +0100
++++ xsrc/XUIHelper.Core/XUR/V8/Sections/KEYD8Section.cs	2026-12-22 12:41:36.372959400 +0100
+@@ -265,7 +265,7 @@
+                         xur.Logger?.Here().Verbose("Keyframe index {0} has an interpolation type of none, setting flag to 0x1.", keyframesWritten);
+                         flag = 0x1;
+                     }
+-                    else if(keyframe.EaseIn != 0 || keyframe.EaseOut != 0 || keyframe.EaseScale != 0) 
++                    else if(keyframe.InterpolationType == XUKeyframeInterpolationTypes.Ease)
+                     {
+                         xur.Logger?.Here().Verbose("Keyframe index {0} has an ease value that is non-zero, setting flag to 0x2.", keyframesWritten);
+                         flag = 0x2;
+diff -ruN -x bin -x obj --strip-trailing-cr xo/XUIHelper.Core/XUR/V8/XUR8.cs xsrc/XUIHelper.Core/XUR/V8/XUR8.cs
+--- xo/XUIHelper.Core/XUR/V8/XUR8.cs	2026-12-22 13:46:20.029801600 +0100
++++ xsrc/XUIHelper.Core/XUR/V8/XUR8.cs	2026-12-22 13:02:35.665122600 +0100
+@@ -1,4 +1,4 @@
+-﻿using Serilog;
++using Serilog;
+ using System;
+ using System.Collections;
+ using System.Collections.Generic;
+@@ -62,31 +62,18 @@
+             }
+         }
+ 
+-        public int GetSharedCompoundPropertiesCount()
++        // what the loader makes room for: one entry per property, or per element of an indexed one
++        public static int CountEntries(List<List<XUProperty>> lists)
+         {
+-            int retCount = 0;
+-            foreach (List<XUProperty> properties in CompoundPropertyDatas)
+-            {
+-                retCount += properties.Count;
+-                foreach(XUProperty property in properties)
+-                {
+-                    if(property.PropertyDefinition.Type == XUPropertyDefinitionTypes.Object)
+-                    {
+-                        if(property.Value is IList list)
+-                        {
+-                            retCount += list.Count + 1;
+-                        }
+-                        else
+-                        {
+-                            retCount++;
+-                        }
+-                    }
+-                }
+-            }
+-
+-            return retCount;
++            int count = 0;
++            foreach (List<XUProperty> properties in lists)
++                foreach (XUProperty property in properties)
++                    count += property.PropertyDefinition.FlagsSet.Contains(XUPropertyDefinitionFlags.Indexed) && property.Value is IList list ? list.Count : 1;
++            return count;
+         }
+ 
++        public int GetSharedCompoundPropertiesCount() { return CountEntries(CompoundPropertyDatas); }
++
+         protected override IXURSection? TryCreateXURSectionForMagic(int Magic)
+         {
+             try
+diff -ruN -x bin -x obj --strip-trailing-cr xo/XUIHelper.Core/XUR/V8/XUR8CountHeader.cs xsrc/XUIHelper.Core/XUR/V8/XUR8CountHeader.cs
+--- xo/XUIHelper.Core/XUR/V8/XUR8CountHeader.cs	2026-12-22 13:46:20.029801600 +0100
++++ xsrc/XUIHelper.Core/XUR/V8/XUR8CountHeader.cs	2026-12-22 13:02:35.665122600 +0100
+@@ -1,4 +1,4 @@
+-﻿using Serilog;
++using Serilog;
+ using System;
+ using System.Collections.Generic;
+ using System.Linq;
+@@ -255,7 +255,7 @@
+                 xur.Logger?.Here().Verbose("Wrote total objects count of {0:X8}, {1} bytes.", objCount, objCountBytesWritten);
+                 bytesWritten += objCountBytesWritten;
+ 
+-                int totalUnsharedPropertiesCount = rootObject.GetTotalUnsharedPropertiesCount();
++                int totalUnsharedPropertiesCount = XUR8.CountEntries(xur8.ReadPropertiesLists);
+                 int totalUnsharedPropertiesCountBytesWritten = 0;
+                 writer.WritePackedUInt((uint)totalUnsharedPropertiesCount, out totalUnsharedPropertiesCountBytesWritten);
+                 xur.Logger?.Here().Verbose("Wrote total unshared properties count of {0:X8}, {1} bytes.", totalUnsharedPropertiesCount, totalUnsharedPropertiesCountBytesWritten);
+diff -ruN -x bin -x obj --strip-trailing-cr xo/XUIHelper.Core/XUR/V8/XUR8WriteExtensions.cs xsrc/XUIHelper.Core/XUR/V8/XUR8WriteExtensions.cs
+--- xo/XUIHelper.Core/XUR/V8/XUR8WriteExtensions.cs	2026-12-22 13:46:20.043815800 +0100
++++ xsrc/XUIHelper.Core/XUR/V8/XUR8WriteExtensions.cs	2026-12-22 12:40:43.663683900 +0100
+@@ -1,4 +1,4 @@
+-﻿using Serilog;
++using Serilog;
+ using Serilog.Core;
+ using System;
+ using System.Collections;
+@@ -324,7 +324,9 @@
+                 int childCompoundPropertiesCount = 0;
+                 foreach(XUProperty childObjectProperty in objectProperties)
+                 {
+-                    childCompoundPropertiesCount += childObjectProperty.GetCompoundPropertiesCount();
++                    // one that is there already is referred to, not written again
++                    if (childObjectProperty.Value is List<XUProperty> childList && xur.CompoundPropertyDatas.TryGetPropertiesListIndex(childList) == null)
++                        childCompoundPropertiesCount += childObjectProperty.GetCompoundPropertiesCount();
+                 }
+ 
+                 int bytesWritten = 0;
+@@ -333,9 +335,9 @@
+                 //So if we're writing XuiFigure, but also have XuiFigureFill and XuiFigureFillGradient set, we need to add 2
+                 //So that FillGradient is 1st in the list, then Fill, then Figure
+                 compoundPropertiesIndex = xur.CompoundPropertyDatas.Count + childCompoundPropertiesCount;
+-                writer.Write((byte)compoundPropertiesIndex);   //Write the count as our index for this value
++                writer.WritePackedUInt((uint)compoundPropertiesIndex, out int newIndexBytesWritten);
+                 xur.Logger?.Here().Verbose("Didn't find existing compound properties, creating new as index {0}.", compoundPropertiesIndex);
+-                bytesWritten++;
++                bytesWritten += newIndexBytesWritten;
+ 
+                 XUClass? compoundClass = null;
+                 switch (propertyDefinition.Name)
+@@ -609,6 +611,7 @@
+         {
+             try
+             {
++                if (namedFrames.Count == 0) return 0;   // no base index follows a count of 0
+                 INAMESection? nameSection = ((IXUR)xur).TryFindXURSectionByMagic<INAMESection>(INAMESection.ExpectedMagic);
+                 if (nameSection == null)
+                 {

@@ -5,6 +5,7 @@ int MusicType(const WCHAR* name);                           // by extension: 4 M
 int MusicInfo(const WCHAR* path, BYTE* song);               // fills xam's song record; path relative to HDD:\Music
 int MusicOpen(const WCHAR* path, int type, void** stream);
 void MusicScanLink();                                       // makes PrsmM: for the calling title
+void XamPut(DWORD at, DWORD value);                         // writes a word of code or data in a system module
 bool DashRunning();                                         // our 9199 dash is the title in memory
 
 bool LibraryInstall();
