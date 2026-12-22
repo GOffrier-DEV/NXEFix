@@ -312,8 +312,10 @@ static bool g_skin;
 static HANDLE g_panel;                      // the panel in 9199's frame (its picture asks too)
 static bool Below(HANDLE object)
 {
+    // A message box: xam makes it on its own time and puts it right into the frame (817CE9F0)
+    void* box = ((void* (*)(const WCHAR*))0x817B3770)(L"XuiMessageBox");
     for (int depth = 0; object && depth < 32; depth++) {
-        if (object == g_panel) return true;
+        if (object == g_panel || (box && ((BOOL (*)(HANDLE, void*))0x817AEF70)(object, box))) return true;
         for (int i = 0; i < SCENES; i++) if (g_scenes[i] == object) return true;
         HANDLE parent = NULL;
         if (((int (*)(HANDLE, HANDLE*))0x817BCC38)(object, &parent) < 0) break;
