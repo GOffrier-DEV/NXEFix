@@ -52,6 +52,12 @@ static __forceinline unsigned int Read(Bits& b, int n)
     unsigned int v = Peek(b, n); Drop(b, n); return v;
 }
 
+// The tables of a block, once in 32 KB or more: small. LzxChunk's own loop is what takes the time, that stays fast
+#ifdef _XBOX
+#pragma optimize("s", on)
+#endif
+static __declspec(noinline) unsigned int ReadBits(Bits& b, int n) { return Read(b, n); }
+
 static bool Build(LzxHuff* h, const unsigned char* lens, int n)
 {
     unsigned short cnt[17] = {0};
@@ -95,20 +101,21 @@ static __forceinline int Decode(Bits& b, const LzxHuff* h)
     return -1;
 }
 
+static __declspec(noinline) int DecodeLen(Bits& b, const LzxHuff* h) { return Decode(b, h); }
 static bool ReadLens(Bits& b, LzxCtx* c, unsigned char* lens, int first, int last)
 {
     unsigned char pl[20];
-    for (int i = 0; i < 20; i++) pl[i] = (unsigned char)Read(b, 4);
+    for (int i = 0; i < 20; i++) pl[i] = (unsigned char)ReadBits(b, 4);
     if (!Build(&c->preT, pl, 20)) return false;
     for (int x = first; x < last; ) {
-        int z = Decode(b, &c->preT);
+        int z = DecodeLen(b, &c->preT);
         if (z < 0) return false;
         int y;
-        if (z == 17) { y = Read(b, 4) + 4; z = 0; if (x + y > last) y = last - x; while (y--) lens[x++] = 0; }
-        else if (z == 18) { y = Read(b, 5) + 20; if (x + y > last) y = last - x; while (y--) lens[x++] = 0; }
+        if (z == 17) { y = ReadBits(b, 4) + 4; z = 0; if (x + y > last) y = last - x; while (y--) lens[x++] = 0; }
+        else if (z == 18) { y = ReadBits(b, 5) + 20; if (x + y > last) y = last - x; while (y--) lens[x++] = 0; }
         else if (z == 19) {
-            y = Read(b, 1) + 4;
-            z = Decode(b, &c->preT); if (z < 0) return false;
+            y = ReadBits(b, 1) + 4;
+            z = DecodeLen(b, &c->preT); if (z < 0) return false;
             if (z > 16) return false;
             z = lens[x] - z; if (z < 0) z += 17;
             if (x + y > last) y = last - x;
@@ -136,6 +143,9 @@ bool LzxInit(LzxCtx* c, unsigned char* window, unsigned int winSize)
     return true;
 }
 
+#ifdef _XBOX
+#pragma optimize("", on)
+#endif
 const unsigned char* LzxChunk(LzxCtx* c, const unsigned char* in, unsigned int inLen, unsigned int outLen)
 {
     Bits b; b.p = in; b.end = in + inLen; b.bb = 0; b.bl = 0; b.over = false;
@@ -146,20 +156,20 @@ const unsigned char* LzxChunk(LzxCtx* c, const unsigned char* in, unsigned int i
 
     if (!c->headerRead) {
         c->headerRead = true;
-        if (Read(b, 1)) { c->e8Size = Read(b, 16) << 16; c->e8Size |= Read(b, 16); }
+        if (ReadBits(b, 1)) { c->e8Size = ReadBits(b, 16) << 16; c->e8Size |= ReadBits(b, 16); }
     }
 
     while (todo > 0) {
         if (c->blockLeft == 0) {
             if (c->blockType == 3 && c->odd) b.p++;          // uncompressed block: skip the odd pad byte
-            int t = Read(b, 3);
-            unsigned int hi = Read(b, 16), lo = Read(b, 8);
+            int t = ReadBits(b, 3);
+            unsigned int hi = ReadBits(b, 16), lo = ReadBits(b, 8);
             c->blockLeft = (hi << 8) | lo; c->odd = (lo & 1) != 0;
             if (t < 1 || t > 3) return 0;
             c->blockType = t;
             if (t == 2) {
                 unsigned char al[8];
-                for (int i = 0; i < 8; i++) al[i] = (unsigned char)Read(b, 3);
+                for (int i = 0; i < 8; i++) al[i] = (unsigned char)ReadBits(b, 3);
                 if (!Build(&c->alnT, al, 8)) return 0;
             }
             if (t == 1 || t == 2) {

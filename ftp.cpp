@@ -6,7 +6,7 @@
 #define SESSIONS   4
 #define XFER       (1024 * 1024)
 #define PATHLEN    260
-#define IDLE_MS    300000
+#define IDLE_MS    300000       // a client, or its transfer, at rest: a paused download, a PC that sleeps
 #define IO_MS      30000
 #define GIVE_MS    5000         // a transfer at rest for so long gives its file to whoever asks for it
 #define PLACE_MS   60000        // a client that does nothing for so long gives its place to a new one
@@ -35,18 +35,38 @@ DWORD FtpBytes() { return g_bytes; }
 static volatile LONG g_clients;    // control connections open right now
 int FtpClients() { return g_clients; }
 static bool g_net;
-static FtpXfer g_xfer[FTP_RECENT];
-static volatile LONG g_xferN;
+static FtpXfer g_xfer[FTP_RECENT];         // as many as sessions: there is always one that no running transfer has
+static volatile LONG g_xferTaken[FTP_RECENT], g_xferN;
 int FtpRecent(FtpXfer* out)
 {
-    const LONG n = g_xferN;
-    const int count = n < FTP_RECENT ? n : FTP_RECENT;
-    for (int k = 0; k < count; ++k) out[k] = g_xfer[(n - 1 - k) % FTP_RECENT];
+    int count = 0;
+    for (int live = 1; live >= 0; --live)
+        for (LONG below = MAXLONG; count < FTP_RECENT; ) {
+            int best = -1;
+            for (int i = 0; i < FTP_RECENT; ++i) {
+                const FtpXfer& x = g_xfer[i];
+                if (x.number && x.number < below && (live ? x.live : x.done) && (best < 0 || x.number > g_xfer[best].number)) best = i;
+            }
+            if (best < 0) break;
+            out[count] = g_xfer[best];
+            below = out[count++].number;
+        }
     return count;
 }
+static __forceinline FtpXfer& NewXfer(int& slot)          // in place of the oldest that has ended
+{
+    for (;;) {
+        slot = -1;
+        for (int i = 0; i < FTP_RECENT; ++i)
+            if (!g_xferTaken[i] && (slot < 0 || g_xfer[i].number < g_xfer[slot].number)) slot = i;
+        if (slot >= 0 && !InterlockedCompareExchange(&g_xferTaken[slot], 1, 0)) break;
+    }
+    memset(&g_xfer[slot], 0, sizeof(FtpXfer));
+    return g_xfer[slot];
+}
 
-static struct { SOCKET socket; volatile DWORD idle; volatile bool leave, give; volatile DWORD file; } g_place[SESSIONS];
-    // idle: since when it waits for a command, 0 if not. file: hash of the path it transfers, give: another client wants it
+static struct { SOCKET socket; volatile DWORD idle; volatile bool leave; volatile DWORD file, give; } g_place[SESSIONS];
+    // idle: since when it, or its transfer, is at rest, 0 if not. file: hash of the path it transfers, give: of the one another client wants
 
 struct Session {
     int place;
@@ -164,7 +184,6 @@ static bool ReadLine(Session& s, char* out)
         // xam has no keep-alive for sockets: AcceptThread asks a client that may be gone to leave when it needs the place
         int r = -1;
         const DWORD start = GetTickCount();
-        g_place[s.place].leave = false;
         g_place[s.place].idle = start | 1;
         while (!g_stop && !g_place[s.place].leave && GetTickCount() - start < IDLE_MS) {
             r = recv(s.ctl, s.in + s.inLen, sizeof(s.in) - s.inLen, 0);
@@ -257,10 +276,19 @@ static bool CalledOff(Session& s)
     return false;
 }
 
-static bool GiveUp(Session& s, DWORD start)     // nothing has come or gone since start
+static bool GiveUp(Session& s, DWORD start, DWORD most)     // nothing has come or gone since start
 {
     const DWORD ms = GetTickCount() - start;
-    return ms >= IO_MS || (ms >= GIVE_MS && g_place[s.place].give) || CalledOff(s);
+    return ms >= most || (ms >= GIVE_MS && g_place[s.place].give == g_place[s.place].file && g_place[s.place].file) || CalledOff(s);
+}
+
+// The transfer rests since start, and send or recv has just failed. It goes on resting until somebody needs its file or its place.
+// called: before the call. An error at once is no time-out: xam says WSAETIMEDOUT for a connection it has given up as well, again and again
+static bool Ended(Session& s, DWORD start, DWORD called)
+{
+    if (WSAGetLastError() != WSAETIMEDOUT || GetTickCount() - called < 500) return true;
+    g_place[s.place].idle = start | 1;
+    return g_place[s.place].leave || GiveUp(s, start, IDLE_MS);
 }
 
 static bool WaitData(Session& s, SOCKET data, bool write)
@@ -269,7 +297,7 @@ static bool WaitData(Session& s, SOCKET data, bool write)
     for (;;) {
         const DWORD now = GetTickCount();
         if (Wait(data, write, 1000)) return true;
-        if (g_stop || GetTickCount() - now < 900 || GiveUp(s, start)) return false;     // under 900: an error, not the time
+        if (g_stop || GetTickCount() - now < 900 || GiveUp(s, start, IO_MS)) return false;     // under 900: an error, not the time
     }
 }
 
@@ -280,7 +308,10 @@ static bool OpenData(Session& s)
         s.data = NetSocket(true);
         if (s.data == INVALID_SOCKET) return false;
         if (connect(s.data, (sockaddr*)&s.port, sizeof(s.port)) != 0 && WSAGetLastError() != WSAEWOULDBLOCK) return false;
-        if (!WaitData(s, s.data, true)) return false;
+        sockaddr_in to;
+        int size = sizeof(to);
+        // for xam a refused connection can be written to as well. Only one that stands has a peer
+        if (!WaitData(s, s.data, true) || getpeername(s.data, (sockaddr*)&to, &size)) return false;
     } else {
         if (s.pasv == INVALID_SOCKET || !WaitData(s, s.pasv, false)) return false;
         sockaddr_in from;
@@ -306,15 +337,16 @@ static bool OpenData(Session& s)
     return true;
 }
 
-// send/recv on the blocking data socket, giving up after IO_MS without progress.
+// send/recv on the blocking data socket
 static bool SendData(Session& c, const char* p, int n)
 {
     const SOCKET s = c.data;
     DWORD start = GetTickCount();
     while (n > 0 && !g_stop) {
+        const DWORD called = GetTickCount();
         int r = send(s, p, n, 0);
-        if (r > 0) { p += r; n -= r; g_bytes += r; start = GetTickCount(); }
-        else if (r == 0 || WSAGetLastError() != WSAETIMEDOUT || GiveUp(c, start)) return false;
+        if (r > 0) { p += r; n -= r; g_bytes += r; start = GetTickCount(); g_place[c.place].idle = 0; }
+        else if (r == 0 || Ended(c, start, called)) return false;
     }
     return n == 0;
 }
@@ -324,9 +356,10 @@ static int RecvData(Session& c, char* p, int n)
     const SOCKET s = c.data;
     DWORD start = GetTickCount();
     while (!g_stop) {
+        const DWORD called = GetTickCount();
         int r = recv(s, p, n, 0);
-        if (r > 0) g_bytes += r;
-        if (r >= 0 || WSAGetLastError() != WSAETIMEDOUT || GiveUp(c, start)) return r;
+        if (r > 0) { g_bytes += r; g_place[c.place].idle = 0; }
+        if (r >= 0 || Ended(c, start, called)) return r;
     }
     return -1;
 }
@@ -359,7 +392,7 @@ static void Passive(Session& s, bool extended)
     Reply(s, text);
 }
 
-static void Port(Session& s, const char* p)
+static __forceinline void Port(Session& s, const char* p)
 {
     DWORD v[6];
     int i = 0;
@@ -496,6 +529,23 @@ static const char* Refused()                // why a name could not be opened or
         e == ERROR_SHARING_VIOLATION ? "450 The file is in use" : "550 Failed";
 }
 
+static DWORD Hash(const char* path)         // never 0 for one of ours
+{
+    DWORD hash = 1;
+    while (*path) hash = hash * 33 + (*path++ | 32);
+    return hash;
+}
+// Something with this file has failed since start. In use: often by the same client's transfer from before its network went away,
+// which waits for the rest of it. That one is asked to give it up. true: try again
+static bool Again(const char* path, DWORD start)
+{
+    if (GetLastError() != ERROR_SHARING_VIOLATION || g_stop || GetTickCount() - start > 2500) return false;
+    const DWORD hash = Hash(path);
+    for (int i = 0; i < SESSIONS; ++i) if (g_place[i].file == hash) g_place[i].give = hash;
+    Sleep(100);
+    return true;
+}
+
 static void Transfer(Session& s, const char* arg, bool store, bool append)
 {
     char path[PATHLEN];
@@ -504,20 +554,14 @@ static void Transfer(Session& s, const char* arg, bool store, bool append)
     HANDLE file = INVALID_HANDLE_VALUE;
     const DWORD how = !store || (s.rest && !append) ? OPEN_EXISTING : OPEN_ALWAYS;
     SetLastError(0);
-    DWORD hash = 1;
-    if (Target(s, arg, path)) {
-        for (const char* c = path; *c; ++c) hash = hash * 33 + (*c | 32);
-        // in use: often by the same client's transfer from before its network went away, which waits for the rest of it
-        for (const DWORD start = GetTickCount(); ; Sleep(100)) {
-            file = CreateFileA(path, store ? GENERIC_WRITE : GENERIC_READ, FILE_SHARE_READ, NULL, how, 0, NULL);
-            if (file != INVALID_HANDLE_VALUE || GetLastError() != ERROR_SHARING_VIOLATION || g_stop || GetTickCount() - start > 2500) break;
-            for (int i = 0; i < SESSIONS; ++i) if (g_place[i].file == hash) g_place[i].give = true;
-        }
-    }
+    const DWORD start = GetTickCount();
+    if (Target(s, arg, path))
+        do file = CreateFileA(path, store ? GENERIC_WRITE : GENERIC_READ, FILE_SHARE_READ, NULL, how, 0, NULL);
+        while (file == INVALID_HANDLE_VALUE && Again(path, start));
     const bool made = how == OPEN_ALWAYS && GetLastError() != ERROR_ALREADY_EXISTS;
     if (file == INVALID_HANDLE_VALUE) { Reply(s, Refused()); return; }
-    g_place[s.place].give = false;
-    g_place[s.place].file = hash;       // until Serve is done with this command
+    g_place[s.place].give = 0;
+    g_place[s.place].file = Hash(path); // until Serve is done with this command
     bool ok = true;
     DWORD high = 0;
     const DWORD low = GetFileSize(file, &high);
@@ -539,10 +583,8 @@ static void Transfer(Session& s, const char* arg, bool store, bool append)
         Reply(s, "425 Data connection failed");
         return;
     }
-    const LONG mine = InterlockedIncrement(&g_xferN);
-    FtpXfer& x = g_xfer[(mine - 1) % FTP_RECENT];
-    #define LISTED (g_xferN - mine < FTP_RECENT)    // later transfers take the place of a long one
-    memset(&x, 0, sizeof(x));
+    int slot;
+    FtpXfer& x = NewXfer(slot);
     {
         const char* base = path;
         for (const char* c = path; *c; ++c) if (*c == '\\' || *c == '/') base = c + 1;
@@ -551,6 +593,8 @@ static void Transfer(Session& s, const char* arg, bool store, bool append)
     x.store = store;
     x.size = store ? 0 : size;
     x.bytes = s.rest;
+    x.number = InterlockedIncrement(&g_xferN);
+    x.live = true;
     Pipe p;
     memset(&p, 0, sizeof(p));
     p.file = file;
@@ -578,7 +622,7 @@ static void Transfer(Session& s, const char* arg, bool store, bool append)
                 have += r;
             }
             total += have;
-            if (LISTED) x.bytes = s.rest + total;
+            x.bytes = s.rest + total;
             p.len[i] = have;
             ReleaseSemaphore(p.filled, 1, NULL);
             if (r <= 0 || p.failed || g_stop) {
@@ -600,7 +644,7 @@ static void Transfer(Session& s, const char* arg, bool store, bool append)
                 break;
             }
             total += n;
-            if (LISTED) x.bytes = s.rest + total;
+            x.bytes = s.rest + total;
             ReleaseSemaphore(p.empty, 1, NULL);
         }
     }
@@ -613,7 +657,9 @@ static void Transfer(Session& s, const char* arg, bool store, bool append)
     if (p.empty) CloseHandle(p.empty);
     CloseHandle(file);
     Close(s.data);
-    if (LISTED) x.done = ok;
+    x.done = ok;
+    x.live = false;
+    InterlockedExchange(&g_xferTaken[slot], 0);
     if (!ok) { Reply(s, !p.failed ? "426 Transfer aborted" : !store ? "451 Cannot read the file" :
         (p.failed & 0xFFFF) == ERROR_DISK_FULL ? "552 Cannot write: the disk is full, or the file would be over 4 GB" : "451 Cannot write: the disk was removed or has an error"); return; }
     char line[64];
@@ -674,7 +720,13 @@ static void Serve(Session& s)
                 Reply(s, text);
             } else Reply(s, "550 Not a file");
         }
-        else if (Is(c, "DELE")) Reply(s, Target(s, arg, path) && DeleteFileA(path) ? "250 Deleted" : "550 Failed");
+        else if (Is(c, "DELE")) {
+            const DWORD start = GetTickCount();
+            bool ok = false;
+            SetLastError(0);
+            if (Target(s, arg, path)) do ok = DeleteFileA(path) != 0; while (!ok && Again(path, start));
+            Reply(s, ok ? "250 Deleted" : Refused());
+        }
         else if (Is(c, "MKD")) { SetLastError(0); Reply(s, Target(s, arg, path) && CreateDirectoryA(path, NULL) ? "257 Created" : Refused()); }
         else if (Is(c, "RMD")) Reply(s, Target(s, arg, path) && RemoveDirectoryA(path) ? "250 Removed" : "550 Failed");
         else if (Is(c, "RNFR")) {
@@ -684,9 +736,12 @@ static void Serve(Session& s)
         else if (Is(c, "RNTO")) {
             // FATX moves a folder into itself without a word: it would be gone, with all it holds
             const int n = (int)strlen(s.from);
+            const DWORD start = GetTickCount();
+            bool ok = false;
             SetLastError(0);
-            Reply(s, n && Target(s, arg, path) && !((int)strlen(path) > n && path[n] == '\\' && Same(path, s.from, n)) &&
-                MoveFileA(s.from, path) ? "250 Renamed" : Refused());
+            if (n && Target(s, arg, path) && !((int)strlen(path) > n && path[n] == '\\' && Same(path, s.from, n)))
+                do ok = MoveFileA(s.from, path) != 0; while (!ok && Again(s.from, start));
+            Reply(s, ok ? "250 Renamed" : Refused());
             s.from[0] = 0;
         }
         else Reply(s, "502 Not implemented");
@@ -713,7 +768,7 @@ static DWORD WINAPI SessionThread(LPVOID param)
     return 0;
 }
 
-static bool Ended(int i, DWORD ms)          // this place is free
+static bool Free(int i, DWORD ms)           // this place is
 {
     if (g_thread[i] && WaitForSingleObject(g_thread[i], ms) == WAIT_OBJECT_0) {
         CloseHandle(g_thread[i]);
@@ -731,13 +786,13 @@ static DWORD WINAPI AcceptThread(LPVOID)
         int i = 0, oldest = -1;
         DWORD most = PLACE_MS;
         for (; i < SESSIONS; ++i) {
-            if (Ended(i, 0)) break;
+            if (Free(i, 0)) break;
             const DWORD idle = g_place[i].idle, ms = GetTickCount() - idle;
             if (idle && (int)ms >= (int)most) { most = ms; oldest = i; }
         }
         if (i == SESSIONS && oldest >= 0) {
             g_place[oldest].leave = true;
-            if (Ended(oldest, 1000)) i = oldest;
+            if (Free(oldest, 2500)) i = oldest;     // a transfer at rest looks once a second
         }
         if (i < SESSIONS && Prepare(s))
         {
@@ -773,6 +828,23 @@ static void Drives(bool mount)
     }
 }
 
+static DWORD Address(char* ip)              // "-" without one. Returns what xam says of it
+{
+    XNADDR address;
+    memset(&address, 0, sizeof(address));
+    const DWORD flags = XNetGetTitleXnAddr(&address);
+    const BYTE* b = (const BYTE*)&address.ina.s_addr;
+    strcpy(ip, "-");
+    if (flags != XNET_GET_XNADDR_PENDING && address.ina.s_addr) Fmt(ip, 16, "%u.%u.%u.%u", b[0], b[1], b[2], b[3]);
+    return flags;
+}
+bool FtpMoved(const char* ip)               // the network has come, or the console has another address now
+{
+    char now[16];
+    if (!g_net) return false;
+    Address(now);
+    return *now != '-' && strcmp(now, ip);
+}
 bool NetStart(char* ip)                     // ip is "-" without a network. false: nothing to end
 {
     strcpy(ip, "-");
@@ -783,16 +855,7 @@ bool NetStart(char* ip)                     // ip is "-" without a network. fals
     WSADATA wsa;
     if (XNetStartup(&params)) return false;
     if (WSAStartup(MAKEWORD(2, 2), &wsa)) { XNetCleanup(); return false; }
-    XNADDR address;
-    DWORD flags;
-    for (int i = 0; ; ++i) {
-        memset(&address, 0, sizeof(address));
-        flags = XNetGetTitleXnAddr(&address);
-        if (flags != XNET_GET_XNADDR_PENDING || i == 30) break;
-        Sleep(100);
-    }
-    const BYTE* b = (const BYTE*)&address.ina.s_addr;
-    if (address.ina.s_addr) Fmt(ip, 16, "%u.%u.%u.%u", b[0], b[1], b[2], b[3]);
+    for (int i = 0; Address(ip) == XNET_GET_XNADDR_PENDING && i < 30; ++i) Sleep(100);
     return true;
 }
 void NetEnd()
@@ -812,6 +875,8 @@ const char* FtpStart(char* ip)
     g_mounted = 0;
     g_stop = 0;
     g_xferN = 0;
+    memset(g_xfer, 0, sizeof(g_xfer));
+    memset((void*)g_xferTaken, 0, sizeof(g_xferTaken));
     g_clients = 0;
     if (!NetStart(ip)) return "NETWORK ERROR";
     g_net = true;

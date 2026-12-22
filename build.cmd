@@ -13,5 +13,5 @@ set "BIN=%XEDK%\bin\win32"
 
 rem The Rip CD pages, a module of the dash's memory
 "%BIN%\cl.exe" /nologo /c /W3 /O1 /Ob1 /Oi /D NDEBUG /D _XBOX /GF /Gy /GS- /GR- /Fobuild\ ripcd.cpp || exit /b 1
-"%BIN%\link.exe" /nologo /dll /MAP /PDBALTPATH:%%_PDB%% /XEX:NO /ENTRY:DllMain /NODEFAULTLIB /OPT:REF /OPT:ICF /IGNORE:4089 /EXPORT:RipCdPages,@1,NONAME /OUT:build\ripcd.exe /IMPLIB:build\ripcd.lib build\ripcd.obj xboxkrnl.lib xapilib.lib libcmt.lib || exit /b 1
+"%BIN%\link.exe" /nologo /dll /MAP /PDBALTPATH:%%_PDB%% /XEX:NO /ENTRY:DllMain /NODEFAULTLIB /OPT:REF /OPT:ICF /ALIGN:128,4096 /IGNORE:4089 /EXPORT:RipCdPages,@1,NONAME /OUT:build\ripcd.exe /IMPLIB:build\ripcd.lib build\ripcd.obj xboxkrnl.lib xapilib.lib libcmt.lib || exit /b 1
 "%BIN%\imagexex.exe" /nologo /config:ripcd.xml /out:build\ripcd.xex build\ripcd.exe || exit /b 1

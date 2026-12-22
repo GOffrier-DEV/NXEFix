@@ -112,7 +112,7 @@ static bool SkinFile(bool wanted)
             HANDLE module = NULL;
             LONG r = LoadOwn("skin", &module);
             if (r >= 0) { g_skinModule = module; g_skinLanguage = Language(); }
-            else LogNotify(0xE9000018, r, 1);
+            LogNotify(0xE9000018, r, 1);    // from E9000016 to here: the file; from here to E9000008: its visuals
         }
     }
     SkinUnlock();

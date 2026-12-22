@@ -1,5 +1,5 @@
 <?xml version="1.0"?>
-<!-- A module of the title: its memory is the dash's. -->
+<!-- A module of the title: its memory is the dash's. At 9xxxxxxx in pages of 4 KB, with /ALIGN in build.cmd: at 8xxxxxxx it took 192 KB. -->
 <xex>
   <format>
     <compressed/>
@@ -8,5 +8,5 @@
     <default/>
     <allpackages/>
   </mediatypes>
-  <baseaddr addr="0x8B000000"/>
+  <baseaddr addr="0x9DF00000"/>
 </xex>

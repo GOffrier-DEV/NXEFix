@@ -103,16 +103,18 @@ struct Job {
     WCHAR join[16];                         // " & "
     char buffer[2048];
     DWORD next;                             // song the next name is for
+    DWORD start, room;                      // the search may take room ms from start on
     Names names;                            // last: 99 songs
 };
 #define JOB (sizeof(Job) + 98 * sizeof(((Names*)0)->track[0]))
 
 static bool Gone(const Job& j) { return j.names.disc != DISC; }
+static bool Late(const Job& j) { return Gone(j) || GetTickCount() - j.start >= j.room; }       // for the net: a server may drip for ever
 
 static int Next(Job& j)                     // one byte of the answer, -1 at its end
 {
     if (j.at == j.got) {
-        if (j.over || Gone(j) || (j.got = recv(j.socket, j.buffer, sizeof(j.buffer), 0)) <= 0) { j.over = true; j.at = j.got = 0; return -1; }
+        if (j.over || Late(j) || (j.got = recv(j.socket, j.buffer, sizeof(j.buffer), 0)) <= 0) { j.over = true; j.at = j.got = 0; return -1; }
         j.at = 0;
     }
     return (BYTE)j.buffer[j.at++];
@@ -158,9 +160,21 @@ static void Append(WCHAR* to, int room, const WCHAR* w)
 }
 static void AppendText(const Job& j, WCHAR* to, int room = NAME)
 {
-    WCHAR w[257];
+    WCHAR w[sizeof(j.text)], *out = w;
     if (!to) return;
-    w[MultiByteToWideChar(CP_UTF8, 0, j.text, -1, w, 256)] = 0;     // it writes no end behind a sign that is cut off
+    for (const BYTE* p = (const BYTE*)j.text; *p; ) {       // UTF-8
+        DWORD c = *p++;
+        if (c >= 0x80) {
+            int more = c >= 0xF0 ? 3 : c >= 0xE0 ? 2 : c >= 0xC0 ? 1 : 0;
+            if (!more) continue;
+            c &= 0x3F >> more;
+            for (; more && (*p & 0xC0) == 0x80; more--) c = c << 6 | (*p++ & 63);
+            if (more) continue;             // cut off
+            if (c >= 0x10000) { *out++ = (WCHAR)(0xD7C0 + (c >> 10)); c = 0xDC00 | (c & 0x3FF); }
+        }
+        *out++ = (WCHAR)c;
+    }
+    *out = 0;
     Append(to, room, w);
 }
 static bool Is(const char* a, const char* b) { return !strcmp(a, b); }
@@ -262,7 +276,7 @@ static bool Connect(Job& j, const char* host)
 {
     XNDNS* dns = NULL;
     if (XNetDnsLookup(host, NULL, &dns) || !dns) return false;
-    for (int i = 0; dns->iStatus == WSAEINPROGRESS && i < 80 && !Gone(j); i++) Sleep(100);
+    for (int i = 0; dns->iStatus == WSAEINPROGRESS && i < 80 && !Late(j); i++) Sleep(100);
     sockaddr_in to;
     memset(&to, 0, sizeof(to));
     to.sin_family = AF_INET;
@@ -316,10 +330,13 @@ static Answer Search(Job& j)
     char ip[16];
     Answer answer = BUSY;
     if (!NetStart(ip)) return BUSY;
+    j.start = GetTickCount();
+    j.room = 30000;
     if (*ip != '-' && (answer = Ask(j, true)) != FOUND) {
         const Answer first = answer;
         DiscId(j);
-        for (int pause = 1000; (answer = Ask(j, false)) == BUSY && pause < 8000 && !Gone(j); pause *= 2) Sleep(pause);   // "currently busy"
+        j.room = 60000;                                 // for both together
+        for (int pause = 1000; (answer = Ask(j, false)) == BUSY && pause < 8000 && !Late(j); pause *= 2) Sleep(pause);   // "currently busy"
         if (answer == NONE) answer = first;             // the other one may know it
     }
     NetEnd();

@@ -127,11 +127,11 @@ static const void* g_paced;                 // the song it counts for
 static void PaceSong(const void* song, int bytesPerSecond)      // it starts on this thread; 0: ended
 {
     // xam lets go of the song before only when the next one is there already, if one that failed came between them
-    if (!bytesPerSecond && song != g_paced) return;
-    g_paced = bytesPerSecond ? song : NULL;
     void *now = bytesPerSecond ? CurrentThread() : NULL, *old;
     if (now) ObReferenceObject(now);
     PaceLock();
+    if (!now && song != g_paced) { PaceUnlock(); return; }
+    g_paced = now ? song : NULL;
     old = g_player;
     g_player = now;
     g_pace.high = false;

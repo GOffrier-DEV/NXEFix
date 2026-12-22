@@ -532,15 +532,17 @@ static int StorageHook(DWORD* list, const BYTE* item)       // 922016D0 in Memor
 static struct { volatile DWORD thread; BYTE* head; } g_seen;
 #define XamHead(a, b, c, d, e, f, g, h) \
     ((int (*)(DWORD, const DWORD*, DWORD, void*, DWORD, DWORD, DWORD, DWORD))0x816836D0)(a, b, c, d, e, f, g, h)
+// Not on a thread of another title: the dash can end in between, a thread of the next one can have the same number, and head is gone
+static bool Seeing() { return g_seen.thread == GetCurrentThreadId() && (KeGetCurrentProcessType() != 1 || DashRunning()); }
 static void Unsee() { free(g_seen.head); g_seen.head = NULL; }
 static int SeenHook(DWORD app, const DWORD* item, DWORD size, void* to, DWORD length, DWORD from, DWORD verify, DWORD h)
 {
-    if (g_seen.thread == GetCurrentThreadId() && g_seen.head && !verify && !h && from + length <= SEEN) { memcpy(to, g_seen.head + from, length); return 0; }
+    if (g_seen.head && Seeing() && !verify && !h && from + length <= SEEN) { memcpy(to, g_seen.head + from, length); return 0; }
     return XamHead(app, item, size, to, length, from, verify, h);
 }
 static int FirstLookHook(DWORD app, const DWORD* item, DWORD size, void* to, DWORD length, DWORD from, DWORD verify, DWORD h)     // 81684984
 {
-    if (g_seen.thread == GetCurrentThreadId()) {
+    if (Seeing()) {
         Unsee();
         BYTE* p = (BYTE*)malloc(SEEN);
         if (p && XamHead(app, item, size, p, SEEN, 0, 0, 0) >= 0) g_seen.head = p;
@@ -559,7 +561,7 @@ static DWORD FindHook(HANDLE h, DWORD flags, void* to, DWORD size, DWORD* got, v
 static int DetailsHook(DWORD a, DWORD b)    // 81685588, the last that reads the package
 {
     int r = ((int (*)(DWORD, DWORD))0x81685588)(a, b);
-    if (g_seen.thread == GetCurrentThreadId()) Seen();
+    if (Seeing()) Seen();
     return r;
 }
 #define XAM_STUBS 0x81A7F600                // behind guide.cpp's
@@ -578,14 +580,14 @@ static void PatchXamScan()                  // once per power-on
 }
 // The tray (xam 816AE338). The first look at it after power-on takes "open" for "the disc has just gone" and starts "the dash", which is
 // 17559's: with an open tray ours was ended a second after it began. Nothing to start when it runs; from a game it is ours that comes
-static LONG TrayHook(const char* path, const char* mount, const char* arguments, DWORD flags)
+static LONG TrayHook(const char* path, const char*, const char*, DWORD flags)      // always "", NULL, NULL, 2000
 {
     char full[340];
     const bool runs = DashRunning();
     LogNotify(0xE6000006, runs, flags);
     if (runs) return 0;
-    if (GuideDashFull(full)) path = full;
-    return ((LONG (*)(const char*, const char*, const char*, DWORD))0x816A0D70)(path, mount, arguments, flags);
+    if (GuideDashFull(full)) { path = full; flags |= 0x20000; }     // no launch data: without a path xam takes away what the game has left (8169D448)
+    return ((LONG (*)(const char*, const char*, const char*, DWORD))0x816A0D70)(path, NULL, NULL, flags);
 }
 static void PatchTray()                     // once per power-on, before that first look
 {

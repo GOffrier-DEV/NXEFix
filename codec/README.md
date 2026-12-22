@@ -6,7 +6,7 @@ later, see `licenses/`), built scalar with RXDK clang and converted to objects t
 - `mc.c`, `mc.h`: the file formats and 16 bit stereo output
 - `shim.c`: the parts of libavutil, libavcodec and libswresample the decoders call
 - `compat.cpp`: C library pieces on top of libcmt, memory from xam (built with the plugin)
-- `elf2coff.py`: RXDK ELF object to XDK COFF object
+- `elf2coff.py`: RXDK ELF object to XDK COFF object. Three functions of the Opus encoder are marked as replaceable; `compat.cpp` has empty ones
 
 Rebuilding, from WSL, in an empty directory with FFmpeg's source at that revision in `src/` and a copy of `build/`'s
 scripts next to it: `./configure.sh rx-o2`, then `objects.sh rx-o2`. RXDK-360 has to be in `C:\Program Files\RXDK-360`.

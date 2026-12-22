@@ -26,6 +26,7 @@ def conv(fn,out):
     secsym={}; idx={}
     def add(rec,aux=b''): i=sum(len(t)//18 for t in tab); tab.append(rec+aux); return i
     cnt=[0]
+    any_=lambda s: cs(so+cand[s][0]) in('ff_opus_rc_enc_cdf','ff_opus_rc_enc_log','ff_opus_rc_enc_uint')     # compat.cpp has empty ones
     # section symbols first with their COMDAT leader
     for s in keep:
         cn,fl=cname(s); secsym[s]=cnt[0]
@@ -75,7 +76,7 @@ def conv(fn,out):
     for t in tab:
         if t[0]=='sym': T+=name(t[1])+struct.pack('<IhHBB',t[2],t[3],t[4],t[5],0)
         else:
-            s=t[0]; T+=name(t[1])+struct.pack('<IhHBB',0,num[s],0,3,1)+struct.pack('<IHHIHB3x',H[s][5],len(rel[s]),0,0,0,1 if s in cand else 0)
+            s=t[0]; T+=name(t[1])+struct.pack('<IhHBB',0,num[s],0,3,1)+struct.pack('<IHHIHB3x',H[s][5],len(rel[s]),0,0,0,(2 if any_(s) else 1) if s in cand else 0)
     struct.pack_into('<I',strs,0,len(strs))
     open(out,'wb').write(struct.pack('<HHIIIHH',0x1F2,len(keep),0,off+len(body),len(T)//18,0,0x180)+hd+body+T+strs)
 os.makedirs(sys.argv[1],exist_ok=True)

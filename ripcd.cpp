@@ -17,6 +17,7 @@ extern "C" {
     LONG XexLoadImage(const char* name, DWORD flags, DWORD version, HANDLE* module);
     LONG XexGetProcedureAddress(HANDLE module, DWORD ordinal, void** address);
     LONG XexUnloadImage(HANDLE module);
+    int _fltused = 1;                       // the C library's own, as its _strnicmp, brings its number formats, locales and heap along
 }
 static const RipHost* g_host;
 #define malloc(n) g_host->Alloc(n)
@@ -40,6 +41,8 @@ static const RipHost* g_host;
 #define DashText      ((const WCHAR* (*)(void*, int))0x9222F078)     // Strings.xus of music
 #define MusicTexts    (*(void**)0x927F0D40)                          // a pointer: the table is at 92813E50
 #define CommonText    ((const WCHAR* (*)(int))0x921F60E0)            // the dash's own strings: dashcomm\\dashStrings.xus
+#define MemoryText(i) ((const WCHAR* (*)(void*, int))0x922AD8F0)(*(void**)0x927F2474, i)    // Strings.xus of memory and of gamer: each is
+#define GamerText(i)  ((const WCHAR* (*)(void*, int))0x922E49D0)((void*)0x9284BDEC, i)      // read when it is first asked for (921F56E0)
 #define DashAlloc     ((void* (*)(DWORD))0x92144098)
 #define MusicBusy     ((int (*)())0x92238108)
 #define LockPlayer    ((int (*)(DWORD))0x921E8C30)                   // xam 7004C: stops the music, it can't start until 7004D (the page's end)
@@ -48,7 +51,6 @@ static const RipHost* g_host;
 #define StockList     ((int (*)(DWORD*, DWORD*))0x92235850)
 #define DeleteItems   ((int (*)(DWORD, int, int))0x9224C010)
 #define SetCurSel     ((int (*)(DWORD, int))0x92217D30)
-#define ItemCount     ((int (*)(DWORD))0x92299BD8)
 #define IsChecked     ((int (*)(DWORD, int))0x92196960)
 #define CreateObject  ((int (*)(const WCHAR*, DWORD*))0x92184AA8)
 #define DestroyObject ((int (*)(DWORD))0x92184B18)
@@ -98,7 +100,6 @@ struct Edition { CdRipEdition text; Picture cover; bool asked; };
 static struct {
     volatile LONG stage, want;                      // want: 1 while it loads: there are pages for it; 0: they have gone; 2: it is theirs
     volatile bool broken;                           // cdrip.xex isn't there or doesn't work
-    bool again;                                     // it can be told another edition
     DWORD began;
     HANDLE module;
     const CdRipApi* api;
@@ -108,7 +109,7 @@ static struct {
     DWORD page;                                     // DISC when 1020 read its songs
     bool begin;                                     // a page wants a session
     bool applied;                                   // 1020 shows the names
-    bool sent;                                      // cdrip has had its answer: it can't be asked again
+    bool sent;                                      // cdrip has been told the edition
     bool wrote;                                     // songs were added
     DWORD* select;                                  // the page 1020
     bool pressed;
@@ -131,7 +132,7 @@ static struct {
     DWORD editionCount;
     DWORD* worker;                                  // the ripping object of 1021, ours
     BYTE* disc;
-    bool started, told, finished;
+    bool started, finished;
     bool reading;                                   // the first song has begun: until then cdrip waits for cover and people, 30 s at most
     HRESULT refused;                                // what Start said, when it was no
     bool whole;                                     // cdrip rips all songs, also those behind the 64 it can be told
@@ -144,7 +145,6 @@ static MESSAGEBOX_RESULT g_result;
 static volatile LONG g_format = CDRIP_FLAC;         // of the last rip
 #define COVER_ROOM 0x40000
 #define SLOW 10000                                  // ms: Rip CD doesn't wait longer for cdrip.xex, and is stock then
-
 
 static bool CopyName(WCHAR* to, const WCHAR* from)      // true: it was another one
 {
@@ -248,6 +248,11 @@ static void TellXam()                       // the chosen album
 // - No hook, table or message function of the dash's or xam's is given an address in it; the hooks lead here or to the plugin. Texts,
 //   covers and names are copied, the texts of a message box are this module's.
 // - End() forgets module, table and object before it unloads.
+static bool Begins(const char* text, const char* word)      // in any case
+{
+    while (*word) if ((*text++ | 32) != (*word++ | 32)) return false;
+    return true;
+}
 static void ReadFormat()
 {
     char text[64];
@@ -257,8 +262,8 @@ static void ReadFormat()
     ReadFile(f, text, sizeof(text) - 1, &got, NULL);
     CloseHandle(f);
     text[got] = 0;
-    if (_strnicmp(text, "Format=", 7)) return;
-    g_format = !_strnicmp(text + 7, "WAV", 3) ? CDRIP_WAV : !_strnicmp(text + 7, "Opus", 4) ? CDRIP_OPUS : CDRIP_FLAC;
+    if (!Begins(text, "Format=")) return;
+    g_format = Begins(text + 7, "WAV") ? CDRIP_WAV : Begins(text + 7, "Opus") ? CDRIP_OPUS : CDRIP_FLAC;
 }
 static void WriteFormat()
 {
@@ -307,9 +312,8 @@ static DWORD WINAPI SessionThread(LPVOID)     // loads it and opens the disc: ne
     bool ok = XexLoadImage(MODULE, 9, 0, &g.module) >= 0;       // 9: a DLL of the title, see cdrip.cpp
     if (!ok) g.module = NULL;
     ok = ok && XexGetProcedureAddress(g.module, 1, (void**)&get) >= 0 && get && (g.api = get(CDRIP_VERSION)) != NULL &&
-        g.api->version == CDRIP_VERSION && g.api->size >= offsetof(CdRipApi, StartMore) && g.api->Open(&g.rip) >= 0 && g.rip;
+        g.api->version == CDRIP_VERSION && g.api->size >= offsetof(CdRipApi, StartMore) && (g.api->flags & CDRIP_AGAIN) && g.api->Open(&g.rip) >= 0 && g.rip;
     if (ok) {
-        g.again = (g.api->flags & CDRIP_AGAIN) != 0;
         if (InterlockedCompareExchange(&g.want, 2, 1) == 1) { InterlockedExchange(&g.stage, OPEN); return 0; }
         InterlockedExchange(&g.stage, CLOSING);     // nobody waits any more: the UI thread never sees it OPEN
     } else {
@@ -324,7 +328,7 @@ static DWORD WINAPI SessionThread(LPVOID)     // loads it and opens the disc: ne
 static void Begin()                         // stage is NONE
 {
     g.want = 1;
-    g.broken = g.applied = g.sent = g.wrote = g.again = false;
+    g.broken = g.applied = g.sent = g.wrote = false;
     memset(&g.state, 0, sizeof(g.state));
     g.began = GetTickCount();
     g.stage = LOADING;
@@ -348,33 +352,37 @@ static bool Open() { if (g.stage != OPEN) return false; __lwsync(); return true;
 static bool Poll() { return Open() && g.api->GetState(g.rip, &g.state) >= 0; }
 
 // ---- errors ----
-static const WCHAR kNetwork[] = L"Your network connection was disconnected or has timed out. Check your connection and try again.";
 static HRESULT Why() { return g.number != DISC ? HRESULT_FROM_WIN32(ERROR_MEDIA_CHANGED) : g.state.error; }     // reading fails before xam says so
-static const WCHAR* Common(int i, const WCHAR* english)     // 9199's words, in the language of the console
-{
-    const WCHAR* text = CommonText(i);
-    return text && *text ? text : english;
-}
+static const WCHAR kClock[] = L"The date and time of the console are wrong. Set them in System Settings.";     // the servers' certificates aren't valid then
+static const WCHAR* There(const WCHAR* text) { return text ? text : L""; }     // 9199's words, in the language of the console
 static bool ShowError(HRESULT error)        // false: not now, the Guide is open
 {
-    static const WCHAR* ok;                 // read while the box is there
-    ok = Common(84, L"OK");
+    static const WCHAR* ok;                 // these are read while the box is there
+    static WCHAR ejected[64];
+    if (!XHasOverlappedIoCompleted(&g_overlapped)) return false;
+    ok = There(CommonText(84));
     const WCHAR* text;
+    int i = 0;
     switch (HRESULT_CODE(error)) {
         case ERROR_DISK_FULL: case ERROR_HANDLE_DISK_FULL:
-            text = L"There is not enough space on the hard drive. Clear space and try again."; break;
+            text = MemoryText(112); break;                      // The destination device does not have enough space.
         case ERROR_NOT_READY: case ERROR_NO_MEDIA_IN_DRIVE: case ERROR_MEDIA_CHANGED: case ERROR_DEVICE_NOT_CONNECTED:
-            text = L"The disc was removed. Insert the disc and try again."; break;
+            text = There(CommonText(138));                      // The CD was ejected. (To continue playing this content, insert the CD.)
+            while (i < 62 && text[i] && text[i] != '.' && text[i] != 0x3002) { ejected[i] = text[i]; i++; }
+            if ((ejected[i] = text[i]) != 0) ejected[i + 1] = 0;
+            text = ejected;
+            break;
         case ERROR_CRC: case ERROR_READ_FAULT: case ERROR_SECTOR_NOT_FOUND: case ERROR_IO_DEVICE: case ERROR_DISK_CORRUPT:
-            text = Common(33, L"Can't read this disc. It may be scratched or dirty. Clean the disc with a soft cloth and try again."); break;
+            text = CommonText(33); break;                       // Can't read this disc. It may be scratched or dirty. ..
         case ERROR_HOST_UNREACHABLE:
-            text = Common(156, kNetwork); break;
+            text = CommonText(156); break;                      // Your network connection was disconnected or has timed out. ..
+        case ERROR_TIME_SKEW:
+            text = kClock; break;
         default:
-            text = L"Can't rip this CD. Please try again.";
+            text = MemoryText(108);                             // There was a problem performing that action.
     }
-    if (!XHasOverlappedIoCompleted(&g_overlapped)) return false;
     memset(&g_overlapped, 0, sizeof(g_overlapped));
-    if (XShowMessageBoxUI(XUSER_INDEX_ANY, DashText(MusicTexts, 58), text, 1, &ok, 0, XMB_ERRORICON, &g_result, &g_overlapped) != ERROR_IO_PENDING) return false;
+    if (XShowMessageBoxUI(XUSER_INDEX_ANY, DashText(MusicTexts, 58), There(text), 1, &ok, 0, XMB_ERRORICON, &g_result, &g_overlapped) != ERROR_IO_PENDING) return false;
     g_host->Log(0xEA000001, error, g.state.done);
     return true;
 }
@@ -409,7 +417,7 @@ static bool ShowNames(DWORD* s, bool shown = false)     // over the "Track 01" t
     free(track);
     return known;
 }
-static void NumberNames(DWORD* s)           // "None of these": the names cdrip gives, "Track 01", in place of those xam may have from Now Playing
+static void NumberNames(DWORD* s)           // "None": the names cdrip gives, "Track 01", in place of those xam may have from Now Playing
 {
     BYTE* d = (BYTE*)s[9];
     typedef const WCHAR* (*Text)(DWORD, int);           // xam's words for a CD without names: 0 "Track %02d", 1 "Unknown Album %04d/..", 4 artist
@@ -472,10 +480,10 @@ static void SelectTick(DWORD* s)
     Serve();
     if (Poll()) {
         if (g.number != DISC) Finish();     // taken out
-        else if (g.state.status == CDRIP_CHOOSE_EDITION && g.again) g.api->ChooseEdition(g.rip, 0);     // for the list; the popup asks
+        else if (g.state.status == CDRIP_CHOOSE_EDITION) g.api->ChooseEdition(g.rip, 0);     // for the list; the popup asks
         else if (g.state.status == CDRIP_READY && !g.applied) { g.applied = true; if (!OtherDisc()) ShowNames(s); }
     }
-    const bool looking = Open() ? g.state.status < CDRIP_CHOOSE_EDITION || (g.again && !g.applied && g.state.status == CDRIP_CHOOSE_EDITION) :
+    const bool looking = Open() ? g.state.status < CDRIP_CHOOSE_EDITION || (!g.applied && g.state.status == CDRIP_CHOOSE_EDITION) :
         (g.begin || g.stage == LOADING) && !g.broken && !Slow();
     if (g.wait) SetShow(g.wait, looking);
     if (!g.pressed) return;
@@ -630,7 +638,7 @@ static bool GetEditions()                   // the first ones, or those that a s
     for (; g.editionCount < n; g.editionCount++) g.api->GetEdition(g.rip, g.editionCount, &g.editions[g.editionCount].text);
     return true;
 }
-static void Grow(DWORD* s)                  // they go in before "None of these"; the focus stays on what it is on
+static void Grow(DWORD* s)                  // they go in before "None"; the focus stays on what it is on
 {
     const int none = g.rows - 1, more = (int)g.editionCount - none;
     if (more <= 0) return;
@@ -647,7 +655,7 @@ static int PhaseNow()
     if (!Poll()) return WAITING;
     if (g.state.status == CDRIP_FAILED || g.number != DISC) { g.lost = Why(); return LOST; }
     // Page 1020 has asked for the details of the first edition already, which can take long: the list is there meanwhile
-    const bool known = g.state.status >= CDRIP_CHOOSE_EDITION || (g.again && g.state.status == CDRIP_LOOKING_UP && g.state.editions);
+    const bool known = g.state.status >= CDRIP_CHOOSE_EDITION || (g.state.status == CDRIP_LOOKING_UP && g.state.editions);
     if (known && OtherDisc()) { g.lost = HRESULT_FROM_WIN32(ERROR_MEDIA_CHANGED); return LOST; }
     if (g.go || !known) return WAITING;
     return GetEditions() ? LIST : EMPTY;
@@ -679,7 +687,8 @@ static void Lay(DWORD* s, int phase)
     if (phase == LIST) ShowTitle(s);
     else if (phase == EMPTY) {
         WCHAR text[256], *p = Add(text, text + 255, DashText(MusicTexts, 37));      // No albums found
-        if (g.state.lookup == CDRIP_OFFLINE) Add(Add(p, text + 255, L"\n"), text + 255, Common(156, kNetwork));
+        if (g.state.lookup == CDRIP_OFFLINE) Add(Add(p, text + 255, L"\n"), text + 255,
+            g.state.error == HRESULT_FROM_WIN32(ERROR_TIME_SKEW) ? kClock : There(CommonText(156)));
         SetText_(s[4], text);
     }
     if (g.shown && !g.go && (inList || (phase != WAITING && !g.touched))) SetFocus_(s[6], 255);        // the result is what A is for now
@@ -715,9 +724,7 @@ static int Leave(DWORD* s)
 static void Proceed(DWORD* s)               // A was pressed
 {
     if (!g.sent) {
-        // S_FALSE without CDRIP_AGAIN: until there is something to choose, or there was only one
-        HRESULT r = g.api->ChooseEdition(g.rip, g.choice);
-        if (r != S_OK && g.state.status != CDRIP_READY) return;
+        if (g.api->ChooseEdition(g.rip, g.choice) != S_OK && g.state.status != CDRIP_READY) return;
         g.sent = true;
         if (!Poll()) return;
     }
@@ -725,7 +732,8 @@ static void Proceed(DWORD* s)               // A was pressed
     const bool came = g.choice < 0 || g.state.lookup == CDRIP_FOUND;        // no: the album there is may be the disc's own, CD-TEXT
     if (!came || !ShowNames(g.select)) {
         if (g.choice >= 0) {                // MusicBrainz is busy or gone. Not an album without names instead of the chosen one
-            if (g.retried && !ShowError(HRESULT_FROM_WIN32(ERROR_HOST_UNREACHABLE))) return;
+            const HRESULT why = g.state.error < 0 ? g.state.error : HRESULT_FROM_WIN32(ERROR_HOST_UNREACHABLE);
+            if (g.retried && !ShowError(why)) return;
             g.api->ChooseEdition(g.rip, -1);                    // it only asks again for another one than it has
             g.sent = false;
             if (g.retried) g.go = g.touched = false;            // back to the list
@@ -842,7 +850,6 @@ static int PopupProc(DWORD* s, DWORD* m)
             g.go = false;
             free(g.large.data);             // it has faded out
             g.large.data = NULL;
-            if (g.sent && !g.again && !g.worker) { g.begin = false; Finish(); }        // the next popup begins another one
             g.sent = false;
             Drop();
             return 0;
@@ -869,7 +876,7 @@ static int ListProc(DWORD* list, DWORD* m)  // the list of 1021 asks for what it
             break;
         case XM_GET_TEXT:                   // item, which text, -, the text
             p[3] = e ? (p[1] == 0 ? (DWORD)e->text.title : p[1] == 1 ? (DWORD)e->text.line : 0) :
-                i + 1 == (DWORD)g.rows && !p[1] ? (DWORD)(editions ? L"None of these" : DashText(MusicTexts, 58)) : 0;
+                i + 1 == (DWORD)g.rows && !p[1] ? (DWORD)(editions ? GamerText(22) : DashText(MusicTexts, 58)) : 0;
             break;
         case XM_GET_IMAGE:                  // item, which picture, -, -, its path
             p[4] = e && !p[1] && e->cover.data ? (DWORD)e->cover.url : 0;
@@ -890,11 +897,12 @@ static DWORD WINAPI StartThread(LPVOID turn)
     LockPlayer(0);
     const bool gone = g.turn != (LONG)turn;
     if (gone) UnlockPlayer(0);
+    else {
+        g_host->Link();
+        WriteFormat();                      // a disk that has to spin up takes seconds: a later rip must not have written its turn before this
+        g.locked = (LONG)turn;
+    }
     LeaveCriticalSection(&g_player);
-    if (gone) return 0;
-    g_host->Link();
-    WriteFormat();
-    g.locked = (LONG)turn;
     return 0;
 }
 static int WorkerHook(DWORD* w, BYTE* disc)
@@ -912,7 +920,7 @@ static int WorkerHook(DWORD* w, BYTE* disc)
     g.worker = w;
     g.disc = disc;
     g.percent = ~0u;
-    g.started = g.told = g.finished = g.reading = false;
+    g.started = g.finished = g.reading = false;
     g.refused = S_OK;
     const LPVOID turn = (LPVOID)InterlockedIncrement(&g.turn);
     if (!Thread(StartThread, turn)) StartThread(turn);
@@ -935,8 +943,7 @@ static HRESULT StartChosen()                // Start: 64 songs at most, or all w
 }
 static int ProgressHook(DWORD* s)           // the page's timer, every 300 ms
 {
-    if (!g.worker || (DWORD*)s[10] != g.worker) return StockTick(s);
-    if (g.finished) return StockTick(s);
+    if (!g.worker || (DWORD*)s[10] != g.worker || g.finished) return StockTick(s);
     if (!Poll()) return 0;
     if (!g.started) {
         if (g.locked != g.turn) return 0;
@@ -959,16 +966,21 @@ static int ProgressHook(DWORD* s)           // the page's timer, every 300 ms
         }
     }
     const bool over = g.state.status > CDRIP_RIPPING;
-    if (g.state.done || g.state.status == CDRIP_DONE) g.wrote = true;
-    if (g.state.status == CDRIP_FAILED && !g.told) {
-        if (!ShowError(Why())) return 0;                // the Guide is open: when it is closed
-        g.told = true;
-    }
+    if (g.state.done) g.wrote = true;
+    if (g.state.status == CDRIP_FAILED && !ShowError(Why())) return 0;      // the Guide is open: when it is closed
     DWORD* song = (DWORD*)g.worker[11];
     for (DWORD k = 0; k < g.worker[12]; k++, song += 4) {   // cdrip goes through them in the same order
+        const DWORD index = (CHOSEN(g.disc)[k] - SONG(g.disc, 0)) / 984;
         song[1] = 100;
         song[2] = 0;
-        const DWORD at = g.whole ? (CHOSEN(g.disc)[k] - SONG(g.disc, 0)) / 984 : k;
+        if (g.api->flags & CDRIP_GOES_ON) {
+            CdRipSong now = { CDRIP_SONG_WAITING, 0 };
+            g.api->GetSong(g.rip, index, &now);
+            song[0] = over && now.status < CDRIP_SONG_DONE ? CDRIP_SONG_FAILED : now.status;
+            if (song[0] == CDRIP_SONG_WORKING) song[2] = now.percent < 100 ? now.percent : 99;
+            continue;
+        }
+        const DWORD at = g.whole ? index : k;               // without it: all before the one at work are done
         const bool never = !g.whole && k >= g.wanted;
         song[0] = never ? 3 : at < g.state.done || g.state.status == CDRIP_DONE ? 2 : over ? 3 : 0;
         if (!over && g.reading && at == g.state.done && !never) { song[0] = 1; song[2] = g.state.trackPercent < 100 ? g.state.trackPercent : 99; }
@@ -982,7 +994,7 @@ static int ProgressHook(DWORD* s)           // the page's timer, every 300 ms
     }
     g.finished = over;
     if (over) Finish();                     // the last page only shows what has been done
-    return StockTick(s);
+    return over ? StockTick(s) : 0;         // it looks whether all songs are done or failed: they may be since Poll()
 }
 static int DropHook(DWORD* w)               // Done, B and Yes, or the page goes
 {

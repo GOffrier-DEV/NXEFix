@@ -83,4 +83,12 @@ wchar_t* __stdcall lstrcpynW(wchar_t* to, const wchar_t* from, int room)
 }
 int __fpclassifyf(float f) { unsigned u = *(unsigned*)&f & 0x7fffffff; return u > 0x7f800000 ? 0 : u == 0x7f800000 ? 1 : u == 0 ? 2 : u < 0x800000 ? 3 : 4; }
 }
+// The bit allocation is shared by FFmpeg's Opus encoder and decoder. These are the encoder's part of it, 1.7 KB, called only when it encodes: the
+// linker takes the first of each name, and elf2coff.py marks FFmpeg's as replaceable
+extern "C" {
+__declspec(noinline) inline void ff_opus_rc_enc_cdf() {}
+__declspec(noinline) inline void ff_opus_rc_enc_log() {}
+__declspec(noinline) inline void ff_opus_rc_enc_uint() {}
+void NoEncoder() { ff_opus_rc_enc_cdf(); ff_opus_rc_enc_log(); ff_opus_rc_enc_uint(); }     // or the compiler leaves them out. Not linked
+}
 #pragma comment(linker, "/ALTERNATENAME:cosf=cosf_ /ALTERNATENAME:sinf=sinf_")

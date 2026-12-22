@@ -3,14 +3,15 @@
 
 const char* FtpStart(char* ip);   // ip holds 16 chars; returns an error text or NULL
 void FtpStop();
-struct FtpXfer { char name[44]; bool store, done; ULONGLONG bytes, size; };    // size is 0 while unknown (uploads)
+bool FtpMoved(const char* ip);      // the console has got another address than this one: start again
+struct FtpXfer { char name[43]; bool store; volatile bool live, done; LONG number; ULONGLONG bytes, size; };    // size is 0 while unknown (uploads)
 #define FTP_RECENT 4
-int FtpRecent(FtpXfer* out);        // the latest transfers, newest first
+int FtpRecent(FtpXfer* out);        // the transfers that run, then the latest that are done, newest first
 int FtpClients();                   // clients connected right now
 DWORD FtpBytes();                   // data moved so far (wraps)
 void DashStartPatcher();
 void NotifyLogStart();
-void PackagesBegin();                   // starts making the game packages; PackagesStart also waits: for the index of the games, or without one for them
+void PackagesBegin();                   // starts music and Guide; PackagesStart also waits for the index of the games, 3 s at most
 void PackagesStart();
 void PackagesReset();
 void GuideStart();                      // the 9199 Guide (guide.cpp)

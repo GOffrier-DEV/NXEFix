@@ -60,13 +60,15 @@ struct Group {
     int genre;
 };
 struct Song {
-    Text folder, name;                      // UTF-8: "Artist\\Album\\" relative to Music; "file.mp3", 0, the title, 0
+    Text folder, name;                      // UTF-8: "Artist\\Album\\" relative to Music; "file.mp3", 0, the title, 0. A title that is in the
+                                            // file's name is INNAME, where in it, how long
     Text performer;
     DWORD stamp, ms;
     U16 track, format;                      // track: TrackOf
     U16 in[KINDS];                          // groups, NOGROUP none
 };
 #define NOGROUP 0xFFFF
+#define INNAME ((char)0xFF)                 // never in UTF-8
 // Discs of one album go one after the other: the disc's number less one is in the upper 6 bits of Song::track
 static U16 TrackOf(DWORD track, DWORD disc)
 {
@@ -226,6 +228,13 @@ static bool KeepPath(Index* x, Song& s, const char* path, const U16* title)
         }
     }
     *to++ = 0;
+    const char* in = strstr(name, text);
+    if (in && to - text > 4 && in - name < 256) {
+        text[2] = (char)(to - text - 1);
+        text[1] = (char)(in - name);
+        text[0] = INNAME;
+        to = text + 3;
+    }
     if ((s.folder = Share(x, folder, n + 1)) == 0) return false;
     char* at = Keep(x, length + (DWORD)(to - text), 1, &s.name);
     if (!at) return false;
@@ -287,8 +296,14 @@ static char* PathOf(const Index* x, const Song& s, char* to)    // 300 character
 }
 static const U16* TitleOf(const Index* x, const Song& s, U16* to)       // 40 characters
 {
-    const char* name = Utf8(x, s.name);
-    ToWide(name + strlen(name) + 1, (WCHAR*)to, 40);
+    const char *name = Utf8(x, s.name), *title = name + strlen(name) + 1;
+    char part[40 * 3];
+    if (*title == INNAME) {
+        memcpy(part, name + (BYTE)title[1], title[2]);
+        part[title[2]] = 0;
+        title = part;
+    }
+    ToWide(title, (WCHAR*)to, 40);
     return to;
 }
 static DWORD PathHash(const char* s)
@@ -900,8 +915,13 @@ static DWORD GroupCheck(const Index* x, int kind, int i)
 }
 static int GroupOf(const Index* x, int kind, const DWORD* d)        // d: an item's type, id and check. -1: not there any more
 {
-    for (int i = 0; i < x->groupCount[kind]; i++) if (GroupId(x, kind, i) == d[1] && (!d[2] || GroupCheck(x, kind, i) == d[2])) return i;
-    return -1;
+    int with = -1;                          // the id alone will do: whoever makes an item knows only of type and id
+    for (int i = x->groupCount[kind] - 1; i >= 0; i--)
+        if (GroupId(x, kind, i) == d[1]) {
+            with = i;
+            if (GroupCheck(x, kind, i) == d[2]) break;
+        }
+    return with;
 }
 #ifdef DELETE_FILES
 static DWORD SongsOf(const Index* x, int album)     // other when a song comes, goes or changes

@@ -112,8 +112,8 @@ static int AvatarHook()
 // again, and 17559's xam takes its own. What the dash's tray tile does with a music CD instead: Now Playing, without a new start
 static int DiscHook(DWORD a, DWORD b, DWORD c, DWORD flags, DWORD e)
 {
-    DWORD media = 0, title = 0;
-    if (flags == 0x12) ((void (*)(DWORD*, DWORD*))0x8169CF20)(&media, &title);          // XamLoaderGetMediaInfo
+    DWORD media = 0;
+    if (flags == 0x12) ((void (*)(DWORD*, DWORD*))0x8169CF20)(&media, NULL);            // XamLoaderGetMediaInfo
     if (media != 7) return ((int (*)(DWORD, DWORD, DWORD, DWORD, DWORD))0x921F66D8)(a, b, c, flags, e);
     // While a video plays full screen, another thread looks after the disc (92141980). It can't open pages; the UI thread hears of the
     // disc too, after the video

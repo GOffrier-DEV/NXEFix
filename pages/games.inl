@@ -92,23 +92,39 @@ static LONG LaunchTitle(const char* path, const char* mount, const char* argumen
     return ((LONG (*)(const char*, const char*, const char*, DWORD))0x816A0D70)(path, mount, arguments, flags);
 }
 
-// A music CD (xam 816C8E88): the dash asks for it to be played, and xam starts "the dash" again for that (flags 10, from a game 12), as
-// 9199's did. Without a path that is the one of 17559. Flag 2 would take the path away again
 bool GuideDashFull(char* to)                 // its \Device path, without a drive: a title's threads have other links than the Guide's. 340 characters
 {
     if (!g_dash[0]) return false;
     strcat(strcpy(to, g_dashFolder), g_dash + 6);                   // behind "PrsmD:"
     return true;
 }
-static LONG LaunchForCd(const char* path, const char* mount, const char* arguments, DWORD flags)
+// xam 816C8E88, event 7 of the kernel's video part (800F01F4, VdpEDIDDiscovery): another screen was plugged in. A dash starts again (flags 10),
+// from a game what is in the drive (12): a game or a film, or else the dash, for a music CD with the order to play it (8169F680, 9199's 818FB26C:
+// command 6 with a 1). With a path xam neither gives that order nor takes the launch data of the game away, so both are done here. A CD that is
+// put in during a game starts nothing, in 9199 neither. The event comes when the screen's EDID is another one than the last, in the first three
+// minutes only (800F00E8, 800F0184): the same screen off and on is none, so it can't go round in circles
+static LONG LaunchForCd(const char*, const char*, const char*, DWORD flags)        // always NULL, NULL, NULL
 {
-    char full[340];
-    if (!path && (flags & 0x10) && GuideDashFull(full)) {
+    char full[1020];                        // of launch data, then the path
+    const char* path = NULL;
+    DWORD media = 0;
+    const bool game = (flags & 2) != 0;
+    if (game && ((int (*)())0x816E3510)()) ((void (*)(DWORD*, DWORD*))0x8169CF20)(&media, NULL);     // discs start by themselves; XamLoaderGetMediaInfo
+    if ((flags & 0x10) && media != 1 && media != 2 && media != 5 && g_dash[0]) {
+        flags = game ? 0x20010 : 0x10;      // 20000: no launch data
+        if (media == 7) {
+            memset(full, 0, sizeof(full));
+            ((DWORD*)full)[1] = 6;
+            ((DWORD*)full)[2] = 255;
+            full[12] = 1;
+            ((int (*)(const void*, DWORD))0x8169F4A8)(full, sizeof(full));      // XamLoaderSetLaunchData
+            flags = 0x10;
+        }
+        GuideDashFull(full);
         path = full;
-        flags = 0x10;
-        LogNotify(0xE9000055, 0, 0);
+        LogNotify(0xE9000055, media, flags);
     }
-    return ((LONG (*)(const char*, const char*, const char*, DWORD))0x816A0D70)(path, mount, arguments, flags);
+    return ((LONG (*)(const char*, const char*, const char*, DWORD))0x816A0D70)(path, NULL, NULL, flags);
 }
 
 // 660, Friends: joins a session in another game that is installed (9010BB68, flags 8000). As LaunchContent() for the game folders

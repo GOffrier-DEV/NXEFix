@@ -9,6 +9,7 @@ enum CdRipStatus { CDRIP_READING_DISC, CDRIP_LOOKING_UP, CDRIP_CHOOSE_EDITION, C
 enum CdRipLookup { CDRIP_NONE, CDRIP_FOUND, CDRIP_NO_MATCH, CDRIP_OFFLINE };
 #define CDRIP_AGAIN 1      // ChooseEdition works in every state before Start: -1 ends a lookup that still runs, another can be chosen after one
 #define CDRIP_MORE 2       // StartMore is there
+#define CDRIP_GOES_ON 4    // GetSong is there, and a song that can't be read doesn't end the rip: as in 9199 it has failed and the next one comes
 struct CdRipEdition { WCHAR title[128], artist[128]; WCHAR line[128]; };     // line: year, country, label, catalogue number, format; what tells editions apart
 struct CdRipTrack { WCHAR title[128], artist[128]; DWORD seconds; };
 struct CdRipState {
@@ -17,6 +18,8 @@ struct CdRipState {
     DWORD track, trackPercent, discPercent, done, total;    // while ripping: track is the number on the disc
     DWORD verified;                                         // tracks AccurateRip agrees with
 };
+enum CdRipSongStatus { CDRIP_SONG_WAITING, CDRIP_SONG_WORKING, CDRIP_SONG_DONE, CDRIP_SONG_FAILED };       // the numbers of 9199's page
+struct CdRipSong { CdRipSongStatus status; DWORD percent; };
 struct CdRip;
 struct CdRipApi {
     DWORD version, size;
@@ -36,4 +39,7 @@ struct CdRipApi {
                                                                                // edition asked for last is fetched; another index gives up the one before
     // with CDRIP_MORE
     HRESULT (*StartMore)(CdRip*, const char* root, CdRipFormat, ULONGLONG trackMask, ULONGLONG behind);     // behind: the songs 65 to 128
+    // with CDRIP_GOES_ON
+    HRESULT (*GetSong)(CdRip*, DWORD index, CdRipSong*);                       // in the order of the disc, since the last Start. CDRIP_DONE comes
+                                                                               // also when songs have failed; done counts the others
 };

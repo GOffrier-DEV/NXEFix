@@ -1,9 +1,9 @@
 // Fake NXE entries for the games in HDD:\Games (or the folder of Games= in nxefix.ini), in the style of Shortcut 360.
 // Each game folder gets a header-only STFS package (type 0x7000) named PRISM_<hash of the folder name> under
 // Content\0000000000000000\<title id>\00007000. The dash lists it as a game (see dashftp.cpp) with the game's own
-// icon, and the launch hook starts the real default.xex. A package is written once; packages whose game is gone
-// are deleted at the next boot or when the index has changed. The dash itself shows all games from the index in gameindex.inl; the packages, for the first
-// MAX_GAMES, are what xam can list: the Guide's Quick Launch, also while a game runs.
+// icon, and the launch hook starts the real default.xex. The dash itself shows all games from the index in gameindex.inl; the packages are what
+// xam can list: the Guide's Quick Launch, also while a game runs. They are made from the index, once the home page is up and when it has changed:
+// for the MAX_GAMES first-level folders with the latest dates, as "recent" there goes by the date. A package is written once; others are deleted.
 #include "plugin.h"
 #include "lzx.h"
 #include <string.h>
@@ -14,6 +14,8 @@ extern "C" {
     void RtlInitAnsiString(KSTR*, const char*);
     LONG ObCreateSymbolicLink(KSTR*, KSTR*);
     LONG KeDelayExecutionThread(int, int, LARGE_INTEGER*);
+    void KeEnterCriticalRegion();
+    void KeLeaveCriticalRegion();
     DWORD ExCreateThread(HANDLE*, DWORD, DWORD*, void*, LPTHREAD_START_ROUTINE, void*, DWORD);
     VOID XeCryptAesKey(void* state, const BYTE* key);
     VOID XeCryptAesEcb(const void* state, const BYTE* in, BYTE* out, BOOL encrypt);
@@ -356,8 +358,6 @@ static void PutName(BYTE* at, const char* s)        // UTF-16BE, 0x80 bytes
 #define MARK    0x9712
 #define MARK_IS 0x50525332
 #define NEW_THUMB (THUMB_MAX - 8)
-static DWORD Stamp(const char* path);
-static void GamesSettings(char* root);
 static DWORD Marked(const char* name, DWORD v)      // names with other letters looked wrong in packages of before
 {
     while (*name && (BYTE)*name < 0x80) name++;
@@ -404,13 +404,23 @@ static void BuildPackage(BYTE* t, const char* name, DWORD titleId, DWORD mediaId
 }
 
 static bool Exists(const char* path) { return GetFileAttributesA(path) != INVALID_FILE_ATTRIBUTES; }
+static void Link()                                  // ROOT; goes away with the title that made it
+{
+    KSTR link, device;
+    RtlInitAnsiString(&link, "\\??\\PrsmP:");
+    RtlInitAnsiString(&device, "\\Device\\Harddisk0\\Partition1");
+    ObCreateSymbolicLink(&link, &device);
+    RtlInitAnsiString(&link, "\\System??\\PrsmP:");       // the Guide's thread is a system one: it looks here
+    ObCreateSymbolicLink(&link, &device);
+}
+static DWORD WINAPI MakePackages(LPVOID);
+static volatile LONG g_making;
+static volatile bool g_packsOld = true;             // the index has changed since. Outlives the dash, as the saved index does
 
-struct Game { DWORD hash, stamp; FILETIME created; bool have; char name[71]; };
-static Game* g_games;                               // the dash's memory, while MakePackages runs
-static int g_count;
-static int g_made;
-static char g_packRoot[80];                         // the games folder g_games was read from
-static void PackPath(char* path, const char* name) { Cat(Cat(Cat(Cat(path, g_packRoot), "\\"), name), "\\default.xex"); }
+#include "gameindex.inl"
+
+// The games that have a package. The index is the dash's memory, and so is all of this
+struct Packs { GameIndex* x; int count; GameRec* game[MAX_GAMES]; bool have[MAX_GAMES]; };
 
 static void Dirs(char* path, DWORD titleId)         // ROOT Content\0000000000000000\<tid>\00007000\ ; returns the end
 {
@@ -426,58 +436,50 @@ static void Dirs(char* path, DWORD titleId)         // ROOT Content\000000000000
 }
 
 // A package's date is the folder's, as in the dash: the Guide's "recent" are those of the last 28 days, the latest first (913F7FB8, 913F7418)
-static void PutDate(const char* path, const Game& g)
+// Only to change attributes: xam can have the package open, or want to, whatever either of them shares (8008DD10)
+static void PutDate(const char* path, const GameRec* g)
 {
-    HANDLE f = CreateFileA(path, GENERIC_WRITE, 0, NULL, OPEN_EXISTING, 0, NULL);
+    const FILETIME created = { (DWORD)g->created, (DWORD)(g->created >> 32) };
+    HANDLE f = CreateFileA(path, FILE_WRITE_ATTRIBUTES, FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_EXISTING, 0, NULL);
     if (f == INVALID_HANDLE_VALUE) return;
-    SetFileTime(f, &g.created, NULL, NULL);
+    SetFileTime(f, &created, NULL, NULL);
     CloseHandle(f);
 }
-static void Create(Game& g)
+static bool Create(GameIndex* x, GameRec* g)
 {
-    char path[300];
-    Xex x;
-    BYTE* pkg = NULL;
-    BYTE* icon = NULL;
-    char* p;
-    PackPath(path, g.name);
-    if (!OpenXex(path, x)) goto done;
-    pkg = (BYTE*)malloc(PKG_SIZE);
-    icon = (BYTE*)malloc(THUMB_MAX);
-    if (!pkg || !icon) goto done;
-    {
-        DWORD len = TitleIcon(x, icon);
-        if (x.failed) goto done;                    // without its picture for ever
-        BuildPackage(pkg, g.name, x.titleId, x.mediaId, icon, len, Marked(g.name, g.stamp));
-        p = path;
-        Dirs(path, x.titleId);
-        p = path + strlen(path);
-        p = Cat(p, PREFIX);
-        Hex8(p, g.hash);
+    char path[300], dev[320];
+    DWORD length, wrote;
+    bool ok = false;
+    BYTE* pkg = malloc(PKG_SIZE + THUMB_MAX);
+    if (!pkg) return false;
+    if (GetIcon(x, g, pkg + PKG_SIZE, &length)) {   // else it would be without its picture for ever
+        const char* name = x->text + g->path;
+        BuildPackage(pkg, name, g->title, g->media, pkg + PKG_SIZE, length, Marked(name, g->stamp));
+        Dirs(path, g->title);
+        Hex8(Cat(path + strlen(path), PREFIX), g->id);
         HANDLE f = CreateFileA(path, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, 0, NULL);
         if (f != INVALID_HANDLE_VALUE) {
-            DWORD wrote;
-            if (!WriteFile(f, pkg, PKG_SIZE, &wrote, NULL) || wrote != PKG_SIZE) { CloseHandle(f); DeleteFileA(path); }
+            ok = WriteFile(f, pkg, PKG_SIZE, &wrote, NULL) && wrote == PKG_SIZE;
+            CloseHandle(f);
+            if (!ok) DeleteFileA(path);
             else {
-                CloseHandle(f);
                 PutDate(path, g);
                 // tell the dash's content manager (xam's change notification, event 0 = created)
-                char dev[320];
-                char* q = Cat(dev, "\\Device\\Harddisk0\\Partition1\\");
-                Cat(q, path + 7);
+                Cat(Cat(dev, "\\Device\\Harddisk0\\Partition1\\"), path + 7);
+                // It reads the package while it holds a lock of xam's (81A8130C). Ended in there by a game that starts, this thread would never
+                // give it back, and xam takes it at every title's end (816819BC), behind the end of the title's threads: nothing would start any more
+                KeEnterCriticalRegion();
                 ((void (*)(int, const char*))0x81684E90)(0, dev);
-                g_made++;
+                KeLeaveCriticalRegion();
             }
         }
     }
-done:
-    CloseXex(x);
     free(pkg);
-    free(icon);
+    return ok;
 }
 
-// remember the packages that are already there; when the whole games folder was read, delete those whose game is gone
-static void Sweep(bool all)
+// remember the packages that are already there, delete the others of ours
+static void Sweep(Packs& p)
 {
     char pattern[300], path[300];
     WIN32_FIND_DATAA tid, file;
@@ -485,11 +487,8 @@ static void Sweep(bool all)
     if (ht == INVALID_HANDLE_VALUE) return;
     do {
         if (!(tid.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) || tid.cFileName[0] == '.') continue;
-        char* p = Cat(pattern, ROOT "Content\\0000000000000000\\");
-        p = Cat(p, tid.cFileName);
-        p = Cat(p, "\\00007000\\");
-        char* dir = p;
-        Cat(p, "*");
+        char* dir = Cat(Cat(Cat(pattern, ROOT "Content\\0000000000000000\\"), tid.cFileName), "\\00007000\\");
+        Cat(dir, "*");
         HANDLE hf = FindFirstFileA(pattern, &file);
         if (hf == INVALID_HANDLE_VALUE) continue;
         do {
@@ -501,21 +500,22 @@ static void Sweep(bool all)
             Hex8(hex, hash);
             if (strcmp(hex, file.cFileName + 6)) continue;
             int i = 0;
-            while (i < g_count && g_games[i].hash != hash) i++;
+            while (i < p.count && p.game[i]->id != hash) i++;
             // a short one was cut off while it was written: Create writes it again
             memcpy(path, pattern, dir - pattern);
             Cat(path + (dir - pattern), file.cFileName);
-            if (i < g_count) {
+            if (i < p.count) {
+                const GameRec* g = p.game[i];
                 BYTE mark[8];
                 HANDLE f = CreateFileA(path, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, 0, NULL);
-                bool good = f != INVALID_HANDLE_VALUE && file.nFileSizeLow == PKG_SIZE && ReadAt(f, MARK, mark, 8) && B32(mark) == MARK_IS && B32(mark + 4) == Marked(g_games[i].name, g_games[i].stamp);
+                bool good = f != INVALID_HANDLE_VALUE && file.nFileSizeLow == PKG_SIZE && ReadAt(f, MARK, mark, 8) && B32(mark) == MARK_IS && B32(mark + 4) == Marked(p.x->text + g->path, g->stamp);
                 if (f != INVALID_HANDLE_VALUE) CloseHandle(f);
                 if (good) {
-                    g_games[i].have = true;
-                    if (memcmp(&file.ftCreationTime, &g_games[i].created, 8)) PutDate(path, g_games[i]);
+                    p.have[i] = true;
+                    if (g->created != ((ULONGLONG)file.ftCreationTime.dwHighDateTime << 32 | file.ftCreationTime.dwLowDateTime)) PutDate(path, g);
                     continue;
                 }
-            } else if (!all) continue;
+            }
             DeleteFileA(path);
         } while (FindNextFileA(hf, &file));
         FindClose(hf);
@@ -523,133 +523,67 @@ static void Sweep(bool all)
     FindClose(ht);
 }
 
-static void Link()                                  // ROOT; goes away with the title that made it
-{
-    KSTR link, device;
-    RtlInitAnsiString(&link, "\\??\\PrsmP:");
-    RtlInitAnsiString(&device, "\\Device\\Harddisk0\\Partition1");
-    ObCreateSymbolicLink(&link, &device);
-    RtlInitAnsiString(&link, "\\System??\\PrsmP:");       // the Guide's thread is a system one: it looks here
-    ObCreateSymbolicLink(&link, &device);
-}
-
-static bool Hidden(DWORD id);
-static volatile LONG g_making;                      // after a slow disk the first run and one for a changed index can meet
-static volatile bool g_packsOld;                    // the index has changed since. Outlives the dash, as the saved index does
 static DWORD WINAPI MakePackages(LPVOID)
 {
     if (InterlockedCompareExchange(&g_making, 1, 0)) return 0;
     SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_LOWEST);     // a CD's reader and the pictures on screen go first
     g_packsOld = false;
-    int count = 0;
-    bool all = true;
-    WIN32_FIND_DATAA fd;
-    DWORD error;
-    char path[300];
-    g_made = g_count = 0;
-    if ((g_games = (Game*)malloc(MAX_GAMES * sizeof(Game))) != NULL) {
-        GamesSettings(path);                        // a launch can be reading g_packRoot
-        if (strcmp(path, g_packRoot)) Cat(g_packRoot, path);
-        Cat(Cat(path, g_packRoot), "\\*");
-        HANDLE h = FindFirstFileA(path, &fd);
-        if (h != INVALID_HANDLE_VALUE) {
-            do {
-                if (!(fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) || fd.cFileName[0] == '.' || strlen(fd.cFileName) > 70) continue;
-                if (count == MAX_GAMES) continue;
-                PackPath(path, fd.cFileName);
-                DWORD stamp = Stamp(path);
-                if (!stamp && (error = GetLastError()) != ERROR_FILE_NOT_FOUND && error != ERROR_PATH_NOT_FOUND) all = false;
-                if (stamp) {
-                    g_games[count].hash = Fnv(fd.cFileName);
-                    g_games[count].stamp = stamp;
-                    g_games[count].created = fd.ftCreationTime;
-                    g_games[count].have = false;
-                    Cat(g_games[count].name, fd.cFileName);
-                    count++;
-                }
-            } while (FindNextFileA(h, &fd));
-            error = GetLastError();
-            FindClose(h);
-        } else error = GetLastError();
-        g_count = count;
-        // after a read error the list isn't complete: no reason to delete anything
-        Sweep(all && (error == ERROR_NO_MORE_FILES || error == ERROR_FILE_NOT_FOUND || error == ERROR_PATH_NOT_FOUND));
-        for (int i = 0; i < g_count; i++)
-            if (!g_games[i].have && !Hidden(g_games[i].hash)) Create(g_games[i]);
-        free(g_games);
-        g_games = NULL;
+    Packs p;
+    int i, k, made = 0;
+    memset(&p, 0, sizeof(p));
+    p.x = GamesGrab();
+    for (i = 0; p.x && i < p.x->count; i++) {
+        GameRec* g = &p.x->games[i];
+        const char* name = p.x->text + g->path;
+        if (g->hidden || g->id != Fnv(name) || strchr(name, '\\')) continue;     // in a game PackageLaunch looks for the name in the first level
+        int at = p.count;
+        if (at < MAX_GAMES) p.count++;
+        else {
+            for (at = 0, k = 1; k < MAX_GAMES; k++) if (p.game[k]->created < p.game[at]->created) at = k;
+            if (g->created <= p.game[at]->created) continue;
+        }
+        p.game[at] = g;
     }
-    LogNotify(0xE1000001, g_count, g_made);         // games, packages written
+    if (p.x) Sweep(p);
+    for (i = 0; i < p.count; i++) if (!p.have[i] && !p.game[i]->hidden) made += Create(p.x, p.game[i]);
+    GamesPut(p.x);
+    LogNotify(0xE1000001, p.count, made);           // games, packages written
     InterlockedExchange(&g_making, 0);
     return 0;
 }
 
-static volatile bool g_finished;                    // Generate got to its end
-// 0 not run, 1 running, 2 done. Whoever comes first starts it; without an index the lists wait until the packages are there.
-static volatile LONG g_state;
-static void Generate()
+static volatile LONG g_state;                       // music and Guide: 0 not started, 1 on the way, 2 done
+static DWORD WINAPI Worker(LPVOID)                  // the dash's own thread can't do the file work
 {
     LARGE_INTEGER delay;
+    SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_NORMAL);
     Link();
     delay.QuadPart = -10000000;                     // 1 s
-    for (int i = 0; !Exists(ROOT "Content"); i++) {     // a slow disk: music and Guide start when it comes
-        if (i == 15) g_state = 2;                   // but nobody waits for it any more
-        KeDelayExecutionThread(0, FALSE, &delay);
-    }
-    MusicStart();                                   // they don't need the packages, which can take minutes
+    while (!Exists(ROOT "Content")) KeDelayExecutionThread(0, FALSE, &delay);      // a slow disk: music and Guide start when it comes
+    MusicStart();
     GuideStart();
-    MakePackages(NULL);
-}
-
-static void PackagesAgain();
-
-#include "gameindex.inl"
-
-static volatile DWORD g_worker;
-static DWORD WINAPI Worker(LPVOID)
-{
-    Generate();
-    g_finished = true;
-    g_worker = 0;
     g_state = 2;
     return 0;
-}
-static void PackagesAgain()                          // the index has changed: Quick Launch shows the packages
-{
-    if (g_state == 2 && !g_making) RunThread(MakePackages, 5);
 }
 void PackagesBegin()
 {
     GamesStart();
     if (g_state || InterlockedCompareExchange(&g_state, 1, 0)) return;
     LogNotify(0xE1000000, 0, 0);
-    // a worker does the file work: the dash's own thread can't
-    DWORD id;
-    HANDLE t = CreateThread(NULL, 0x10000, Worker, NULL, CREATE_SUSPENDED, &id);
-    if (!t) { g_state = 2; return; }
-    g_worker = id;
-    XSetThreadProcessor(t, 5);                      // else where its maker runs, which can be the thread that draws
-    ResumeThread(t);
-    CloseHandle(t);
+    if (!RunThread(Worker, 5)) g_state = 0;
 }
 void PackagesStart()
 {
-    if (GetCurrentThreadId() == g_worker) return;
     PackagesBegin();
     GamesReady(3000);
-    GameIndex* x = GamesGrab();
-    GamesPut(x);
-    if (x) return;                                  // the games come from the index
-    for (int i = 0; i < 2000 && g_state == 1 && !g_index; i++) Sleep(10);
-    if (g_state == 1 && !g_index) g_state = 2;                  // it goes on, but nobody waits for it any more
 }
 
-// a new dash is starting: a run its predecessor didn't live to finish starts over, also one PackagesStart gave up waiting for
+// a new dash is starting: what its predecessor didn't live to finish starts over
 void PackagesReset()
 {
     if (g_making) g_packsOld = true;                // it ended in the middle
     g_making = 0;
-    if (g_state) { g_worker = 0; g_state = g_finished ? 2 : 0; }    // 1 with the work done: it ended before it could say so
+    if (g_state == 1) g_state = 0;
 }
 
 // A launch ends the title that is running, also when there is nothing to start. xam looks first (816EFED0) and gives an error. The Guide shows it;
@@ -690,8 +624,9 @@ bool PackageLaunch(const char* name, DWORD flags)       // flags: XamLoaderLaunc
     char path[300], game[71];
     WIN32_FIND_DATAA fd;
     Link();
-    if (!g_packRoot[0]) { GamesSettings(path); Cat(g_packRoot, path); }     // a game was first after power-on
-    Cat(Cat(path, g_packRoot), "\\*");
+    if (!g_gamesRoot[0]) GamesSettings();           // a game was first after power-on
+    char* end = Cat(Cat(path, g_gamesRoot), "\\");
+    Cat(end, "*");
     HANDLE h = FindFirstFileA(path, &fd);
     if (h == INVALID_HANDLE_VALUE) return NotStarted();
     game[0] = 0;
@@ -702,7 +637,7 @@ bool PackageLaunch(const char* name, DWORD flags)       // flags: XamLoaderLaunc
     // not a \Device path: XLaunchNewImage makes xam drop any path starting with a backslash and boot the
     // default dash instead (0x816A0E5C)
     if (game[0]) {
-        PackPath(path, game);
+        Cat(Cat(end, game), "\\default.xex");
         return StartGame(path, flags);
     }
     return NotStarted();

@@ -15,7 +15,7 @@
 struct GamesHead { DWORD magic, count, textSize, iconEnd, root, sum; };
 struct IconHead { DWORD magic, id, length, sum; };       // sum: begins with the stamp of the default.xex it is from
 
-static char g_gamesRoot[80];                // PrsmP:\Games
+static char g_gamesRoot[80];                // PrsmP:\Games. Outlives the dash: a launch in a game needs it
 static GameIndex* volatile g_index;
 static volatile LONG g_indexLock;
 static volatile bool g_loaded, g_home;
@@ -71,14 +71,6 @@ void GamesHide(DWORD id)
     GameRec* g = GamesFind(g_index, id);
     if (g) { g->hidden = 1; g_anyHidden = true; }
     IndexUnlock();
-}
-static bool Hidden(DWORD id)                // deleted in this run of the dash
-{
-    GameIndex* x = GamesGrab();
-    const GameRec* g = GamesFind(x, id);
-    bool hidden = g && g->hidden;
-    GamesPut(x);
-    return hidden;
 }
 static DWORD Sum(DWORD h, const void* p, DWORD size)
 {
@@ -280,6 +272,13 @@ static bool ReadIcon(GameRec* g, BYTE* to)
     LeaveCriticalSection(&g_iconFile);
     return ok;
 }
+// false: another time. to: THUMB_MAX bytes, length 0: it has none
+static bool GetIcon(GameIndex* x, GameRec* g, BYTE* to, DWORD* length)
+{
+    *length = 0;
+    if (g->icon > 1 && ReadIcon(g, to)) { *length = g->iconLength; return true; }
+    return g->icon == 1 || AddIcon(x, g, to, length);
+}
 static int __cdecl ByPlace(const void* a, const void* b)
 {
     DWORD x = (*(GameRec* const*)a)->icon, y = (*(GameRec* const*)b)->icon;
@@ -399,7 +398,7 @@ static void WatchGames()                                // every 2 s; memory onl
     if (sum != g_ftp.sum) { if (sum) g_ftp.wait = true; g_ftp.sum = sum; g_ftp.since = now; }     // 0: downloads took the places of the uploads
     if (g_ftp.wait && now - g_ftp.since > 5000) { g_ftp.wait = false; g_rescan = true; }
     // the packages once for many uploads, and after home. If the title ends before that, the next dash does it
-    if (g_packsOld && g_home && !g_scanning && !g_rescan && !g_ftp.wait && now - g_ftp.since > 15000) PackagesAgain();
+    if (g_packsOld && g_index && g_home && !g_making && !g_scanning && !g_rescan && !g_ftp.wait && now - g_ftp.since > 15000) RunThread(MakePackages, 5);
     if (!g_rescan || !g_loaded || InterlockedCompareExchange(&g_scans, 1, 0)) return;       // when that one is done; TendGames makes way
     g_rescan = false;
     if (!RunThread(RescanThread, 5)) g_scans = 0;
@@ -420,8 +419,7 @@ static DWORD WINAPI IconThread(LPVOID)
                 s.from = g_version;
                 GameIndex* x = GamesGrab();
                 GameRec* g = GamesFind(x, id);
-                if (g && g->icon > 1 && ReadIcon(g, data)) length = g->iconLength;
-                else if (g && !g->icon) AddIcon(x, g, data, &length);
+                if (g) GetIcon(x, g, data, &length);
                 s.again = !g || g->icon != 1;           // not in the index yet, or its file is in use
                 s.stamp = g ? g->stamp : 0;
                 s.tried = GetTickCount();
@@ -534,6 +532,7 @@ static void Checkpoint(GameScan& s, bool end)
     SaveGames(x);
     LogNotify(0xE1000003, x->count, end);
     PublishGames(x);
+    g_packsOld = true;                      // again: a run may just have begun with the old one
     GamesChanged();
     GamesIconLate();                        // the same games may have other pictures
 }
@@ -651,7 +650,7 @@ static bool ScanGames()                     // true: something changed
         char* end = Cat(Cat(full, g_gamesRoot), "\\");
         ScanFolder(s, full, end, end, true);
         if (s.failed) s.broken = true;
-        changed = s.count || (!s.broken && s.old && s.kept != s.old->count);
+        changed = s.count || (!s.broken && (!s.old || s.kept != s.old->count));     // also that there are none: the packages of before go
         if (changed) Checkpoint(s, true);
         LogNotify(0xE1000002, s.kept + s.count, GetTickCount() - start);        // games, ms
     }
@@ -664,8 +663,9 @@ static bool ScanGames()                     // true: something changed
     g_scanning = false;
     return changed;
 }
-// What a look at the folders can't show: a default.xex that was replaced or is gone. Little by little, from anywhere in the list, as a game
-// can end this any time. And the pictures nobody asked for yet
+// What a look at the folders can't show: a default.xex that was replaced or is gone. 500 at a time, from anywhere in the list after power-on, as a
+// game can end this any time, then on from where the last look got to. And the pictures nobody asked for yet
+static DWORD g_tended;
 static void TendGames()
 {
     GameIndex* x = GamesGrab();
@@ -679,9 +679,12 @@ static void TendGames()
         if (f != INVALID_HANDLE_VALUE) { CutIcons(f); CloseHandle(f); }
         LeaveCriticalSection(&g_iconFile);
     }
-    for (int k = 0, from = GetTickCount() & 0x7FFFFFFF; x && icon && k < x->count && !g_rescan && !g_ftp.wait; k++) {      // after an upload all of this comes again
+    if (!g_tended) g_tended = GetTickCount();
+    DWORD from = g_tended;
+    for (int k = 0; x && icon && k < x->count && !g_rescan && !g_ftp.wait; k++) {      // after an upload all of this comes again
         GameRec* g = &x->games[(from % x->count + k) % x->count];
-        if (k >= 500 && g->icon) continue;  // opening a path is a search through the whole folder
+        if (k < 500) g_tended++;
+        else if (g->icon) continue;         // opening a path is a search through the whole folder
         GamePath(path, x, g);
         DWORD stamp = Stamp(path);
         if (stamp != g->stamp) {
@@ -696,15 +699,16 @@ static void TendGames()
     GamesPut(x);
     if (changed) ScanGames();
 }
-static void GamesSettings(char* root)       // 80 characters: Games=HDD:\folder in HDD:\NXEfix\nxefix.ini
+static void GamesSettings()                 // Games=HDD:\folder in HDD:\NXEfix\nxefix.ini
 {
-    char text[1024];
+    char text[1024], root[80];
     DWORD got = 0;
     Cat(root, GAMES_ROOT);
     HANDLE f = CreateFileA(GAMES_FILES "nxefix.ini", GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, 0, NULL);
-    if (f == INVALID_HANDLE_VALUE) return;
-    ReadFile(f, text, sizeof(text) - 1, &got, NULL);
-    CloseHandle(f);
+    if (f != INVALID_HANDLE_VALUE) {
+        ReadFile(f, text, sizeof(text) - 1, &got, NULL);
+        CloseHandle(f);
+    }
     text[got] = 0;
     for (char* line = text; line; ) {
         if (!_strnicmp(line, "Games=HDD:\\", 11)) {
@@ -717,6 +721,7 @@ static void GamesSettings(char* root)       // 80 characters: Games=HDD:\folder 
         line = strchr(line, '\n');
         if (line) line++;
     }
+    if (strcmp(root, g_gamesRoot)) Cat(g_gamesRoot, root);     // a launch can be reading it
 }
 static DWORD WINAPI GamesThread(LPVOID)
 {
@@ -727,7 +732,7 @@ static DWORD WINAPI GamesThread(LPVOID)
         if (i == 30) g_loaded = late = true;    // nobody waits any more
         Sleep(100);
     }
-    GamesSettings(g_gamesRoot);
+    GamesSettings();
     g_iconEnd = 0;
     GameIndex* x = LoadGames();
     if (x) CheckIcons(x);

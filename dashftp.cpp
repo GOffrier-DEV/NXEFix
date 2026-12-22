@@ -13,6 +13,7 @@ extern "C" {
     LONG KeDelayExecutionThread(int, int, LARGE_INTEGER*);
     void XamResetInactivity();
     BOOL XamIsUIActive();
+    int KeGetCurrentProcessType();
     DWORD ExCreateThread(HANDLE*, DWORD, DWORD*, void*, LPTHREAD_START_ROUTINE, void*, DWORD);
 }
 
@@ -74,22 +75,22 @@ static void MoveTo(void* dc, float x, float y)
 }
 
 // The dash lays text out from y = 0 and only clips against the rectangle, so position it with the transform.
-static void Line(void* dc, float x, float y, const wchar_t* text)
+static void Line(void* dc, float x, float y, const wchar_t* text, float width)
 {
-    float rect[4] = { 0.0f, 0.0f, 1280.0f - x, 140.0f };
+    float rect[4] = { 0.0f, 0.0f, width, 140.0f };
     MoveTo(dc, x, y);
-    XuiText(dc, text, -1, 0, 0, rect, 0.0f);
+    XuiText(dc, text, -1, 0x4030, 0, rect, 0.0f);       // one line, "..." where it is too long
 }
 
 static DWORD Fade(DWORD argb, float a) { return ((DWORD)((argb >> 24) * a) << 24) | (argb & 0xFFFFFF); }
 
 // Text with the dash's soft drop shadow: a dark copy one pixel and a half down and right, then the real thing.
-static void Shadowed(void* dc, float x, float y, const wchar_t* text, DWORD argb, float a)
+static void Shadowed(void* dc, float x, float y, const wchar_t* text, DWORD argb, float a, float width = 640.0f)
 {
     XuiColor(dc, Fade(0xA0000000, a));
-    Line(dc, x + 1.5f, y + 1.5f, text);
+    Line(dc, x + 1.5f, y + 1.5f, text, width);
     XuiColor(dc, argb);
-    Line(dc, x, y, text);
+    Line(dc, x, y, text, width);
 }
 
 // A picture from one of the dash's archives. The brush matrix at +0x18 maps screen positions to UVs.
@@ -128,7 +129,6 @@ static void Box(void* dc, BYTE* brush, DWORD argb, float x, float y, float w, fl
     XuiFill(dc, rect);
 }
 
-
 static float Tri(DWORD t, DWORD period)     // 0 -> 1 -> 0 over one period
 {
     const float p = (float)(t % period) / (float)period;
@@ -151,12 +151,12 @@ typedef int (*RenderSceneFn)(void*, void*);
 #define DashRenderSetup ((SetupFn)0x92315CE0)
 #define DashRenderScene ((RenderSceneFn)0x9217FD40)     // sends the render message down the whole tree
 
-typedef BYTE* (*ObjFn)(void*, void*);
+static BYTE* Object(void* h) { return ((BYTE* (*)(void*, void*))0x921D9F40)(h, *(void**)0x92807010); }     // an element's, NULL when it is gone
 static bool NameIs(const WCHAR* w, const char* n) { if (!w) return false; while (*n) if (*w++ != (WCHAR)*n++) return false; return !*w; }
 static void* FindByName(void* h, const char* name, int depth)
 {
     if (!h || depth > 6) return 0;
-    BYTE* o = ((ObjFn)0x921D9F40)(h, *(void**)0x92807010);
+    BYTE* o = Object(h);
     if (!o) return 0;
     if (NameIs(*(const WCHAR**)(o + 4), name)) return h;
     for (DWORD* n = *(DWORD**)(o + 28); n; n = (DWORD*)n[9])
@@ -164,14 +164,13 @@ static void* FindByName(void* h, const char* name, int depth)
     return 0;
 }
 
-
 typedef int (*SetPosFn)(void*, float*);
 static void* g_hid[64]; static int g_nhid;
 static void* SceneRoot() { BYTE* m = (BYTE*)DashModule; void* r = *(void**)(m + 76); return r ? r : *(void**)(m + 8); }
 // Park the dash's foreground layers off screen so only the backdrop shows; Unhide puts them back.
 static void Park(void* h)
 {
-    BYTE* o = ((ObjFn)0x921D9F40)(h, *(void**)0x92807010);
+    BYTE* o = Object(h);
     if (!o || *(float*)(o + 44) >= 4000.0f) return;     // gone, or already parked
     int i = 0;
     while (i < g_nhid && g_hid[i] != h) i++;
@@ -187,10 +186,10 @@ static void Hide()                          // again and again: a page of Live's
     for (int i = 0; i < 4; i++) if (void* h = FindByName(SceneRoot(), names[i], 0)) Park(h);
     if (void* hp = FindByName(SceneRoot(), "HomePageScene1", 0))
     {
-        BYTE* o = ((ObjFn)0x921D9F40)(hp, *(void**)0x92807010);
+        BYTE* o = Object(hp);
         if (o) for (DWORD* n = *(DWORD**)(o + 28); n; n = (DWORD*)n[9])
         {
-            BYTE* c = ((ObjFn)0x921D9F40)((void*)*n, *(void**)0x92807010);
+            BYTE* c = Object((void*)*n);
             if (c && NameIs(*(const WCHAR**)(c + 4), "__PanelScene__")) Park((void*)*n);
         }
     }
@@ -200,14 +199,13 @@ static void Unhide()
 {
     // Only x is shifted back, so a y/z the dash animated meanwhile is kept.
     for (int i = 0; i < g_nhid; i++) {
-        BYTE* o = ((ObjFn)0x921D9F40)(g_hid[i], *(void**)0x92807010);
+        BYTE* o = Object(g_hid[i]);
         if (!o || *(float*)(o + 44) < 4000.0f) continue;        // gone, or the dash has placed it itself
         float p[3] = { *(float*)(o + 44) - 5000.0f, *(float*)(o + 48), *(float*)(o + 52) };
         ((SetPosFn)0x92189cb8)(g_hid[i], p);
     }
     g_nhid = 0;
 }
-
 
 
 static BYTE* bLegend;
@@ -265,9 +263,9 @@ static void Frame(void* title, void* body, const char* ip, const char* error, fl
         const float PX = 420.0f, PW = 740.0f, PY = 140.0f, TX = 110.0f - dx * 0.6f, TY = 200.0f;
         FtpXfer recent[FTP_RECENT];
         int count = error ? 0 : FtpRecent(recent);
-        // an unfinished transfer that is not the one moving data is dropped: the screen goes back to its waiting state
+        // while nothing moves the unfinished ones are left out: the screen goes back to its waiting state
         for (int i = 0, k = 0, n = count; i < n; i++)
-            if (recent[i].done || (!i && rate)) recent[k++] = recent[i]; else count--;
+            if (recent[i].done || rate) recent[k++] = recent[i]; else count--;
         const float X = PX + 28.0f + dx * 0.4f, BW = PW - 56.0f, BY = PY + 200.0f, BH = 20.0f;
         if (solid)
         {
@@ -283,7 +281,6 @@ static void Frame(void* title, void* body, const char* ip, const char* error, fl
             if (count)
             {
                 const FtpXfer& c = recent[0];
-                const bool idle = !c.done && !rate;
                 Box(dc, solid, Fade(0xA0000000, a), X, BY, BW, BH);
                 Box(dc, solid, Fade(0x40FFFFFF, a), X, BY - 1.0f, BW, 1.0f);
                 Box(dc, solid, Fade(0x40FFFFFF, a), X, BY + BH, BW, 1.0f);
@@ -291,12 +288,12 @@ static void Frame(void* title, void* body, const char* ip, const char* error, fl
                 if (!c.done && c.size) {
                     float f = (float)((double)c.bytes / (double)c.size);
                     fw = BW * (f > 1.0f ? 1.0f : f);
-                } else if (!c.done && !idle) {
+                } else if (!c.done) {
                     fw = BW * 0.25f;
                     fx = Tri(t, 1400) * (BW - fw);
                 }
                 if (fw < 4.0f) fw = 4.0f;
-                const DWORD top = c.done || idle ? 0xFF7FA85C : 0xFF9BE04F, bot = c.done || idle ? 0xFF4F7A33 : 0xFF4C9A1E;
+                const DWORD top = c.done ? 0xFF7FA85C : 0xFF9BE04F, bot = c.done ? 0xFF4F7A33 : 0xFF4C9A1E;
                 Box(dc, solid, Fade(top, a), X + fx, BY + 2.0f, fw, 8.0f);
                 Box(dc, solid, Fade(bot, a), X + fx, BY + 10.0f, fw, 8.0f);
             }
@@ -322,7 +319,6 @@ static void Frame(void* title, void* body, const char* ip, const char* error, fl
             }
             else
             {
-                const bool live = rate != 0;
                 // the figure
                 WCHAR fig[24];
                 WCHAR* q = fig;
@@ -330,7 +326,7 @@ static void Frame(void* title, void* body, const char* ip, const char* error, fl
                 *q++ = L'.';
                 *q++ = (WCHAR)(L'0' + rate % 10);
                 *q = 0;
-                if (live)
+                if (rate)
                 {
                     if (bigFont) XuiFontSelect(dc, bigFont);
                     Shadowed(dc, X, PY + 18.0f, fig, Fade(0xFFFFFFFF, a), a);
@@ -347,12 +343,13 @@ static void Frame(void* title, void* body, const char* ip, const char* error, fl
                     WCHAR* p = line;
                     Cat(p, c.done ? (c.store ? L"Downloaded  " : L"Uploaded  ") : c.store ? L"Downloading  " : L"Uploading  ");
                     FileName(p, c.name);
-                    Shadowed(dc, X, PY + 158.0f, line, Fade(0xFFFFFFFF, a), a);
                     WCHAR sz[32];
                     WCHAR* s2 = sz;
                     SizeText(s2, c.bytes);
                     if (c.size) { Cat(s2, L" / "); SizeText(s2, c.size); }
-                    Shadowed(dc, X + BW - (float)(s2 - sz) * 14.5f, PY + 158.0f, sz, Fade(0xFF909090, a), a);
+                    const float left = BW - (float)(s2 - sz) * 14.5f;
+                    Shadowed(dc, X, PY + 158.0f, line, Fade(0xFFFFFFFF, a), a, left - 16.0f);
+                    Shadowed(dc, X + left, PY + 158.0f, sz, Fade(0xFF909090, a), a);
                 }
                 // earlier files
                 for (int i = 1; i < count && i < 3; i++)
@@ -363,11 +360,12 @@ static void Frame(void* title, void* body, const char* ip, const char* error, fl
                     WCHAR* p = line;
                     Cat(p, f.store ? L"Down  " : L"Up    ");
                     FileName(p, f.name);
-                    Shadowed(dc, X, y, line, Fade(0xFFD8D8D8, a), a);
                     WCHAR sz[32];
                     WCHAR* s2 = sz;
                     SizeText(s2, f.bytes);
-                    Shadowed(dc, X + BW - (float)(s2 - sz) * 14.5f, y, sz, Fade(0xFF909090, a), a);
+                    const float left = BW - (float)(s2 - sz) * 14.5f;
+                    Shadowed(dc, X, y, line, Fade(0xFFD8D8D8, a), a, left - 16.0f);
+                    Shadowed(dc, X + left, y, sz, Fade(0xFF909090, a), a);
                 }
                 // the login: four small columns, a grey label over a white value
                 Widen(wide, ip, 96);
@@ -445,6 +443,7 @@ static void FtpScreen()
             lastBytes = bytes;
             sample = now;
             Hide();
+            if (FtpMoved(ip)) { FtpStop(); error = FtpStart(ip); }
         }
         float a = t >= 350 ? 1.0f : (float)t / 350.0f;
         a = 1.0f - (1.0f - a) * (1.0f - a);                 // ease out
@@ -556,7 +555,7 @@ static int LaunchHook(BYTE* item, const char* file)
     return ((int (*)(BYTE*, const char*, int, int))0x921F6808)(item, file, 0, 0);
 }
 // The dash builds its Games list through the content enumerators: the index of our games is read before any of them starts,
-// or without one the packages are made (PackagesStart).
+// without one they come once the folders have been read.
 typedef int (*Enum8)(DWORD, DWORD, DWORD, DWORD, DWORD, DWORD, DWORD, DWORD);
 #define ENUM_HOOK(name, target) \
     static int name(DWORD a, DWORD b, DWORD c, DWORD d, DWORD e, DWORD f, DWORD g, DWORD h) \
