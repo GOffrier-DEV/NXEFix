@@ -35,6 +35,8 @@ for l17 in T17.findall('Timeline'):
             if p=='Show': v.text='false'
             if p=='Opacity': v.text='0.000000'
         n.append(k); [n.append(q) for q in late]; continue
+    if i=='AppHostElementId':   # the page itself: 17559 has the new one in here when the animation starts, 9199 shows it for 20 frames first
+        T9.insert(list(T9).index(l9),copy.deepcopy(l17)); T9.remove(l9); continue
     p9=props(l9)
     if p9!=p17:
         assert p17[:len(p9)]==p9 and p17[len(p9):]==['TextColor'],(i,p9,p17); x=E.Element('TimelineProp'); x.text='TextColor'; l9.insert(1+len(p9),x)

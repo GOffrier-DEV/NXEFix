@@ -72,9 +72,12 @@ static bool Ours(const WCHAR* name)
     return false;
 }
 static bool g_makeFrame;
+static bool ToastScene(const WCHAR* base, const WCHAR* file, void* init, HANDLE* scene, int* result);      // pages/xamdrawn.inl
 #include "pages/card.inl"
 static int SceneCreate(const WCHAR* base, const WCHAR* file, void* init, HANDLE* scene)     // for all of xam
 {
+    int toast;
+    if (ToastScene(base, file, init, scene, &toast)) return toast;
     WCHAR frame[64];
     if (g_makeFrame && file && wcsstr(file, L"hudbkgnd.xur")) {
         ((int (*)(HANDLE, const WCHAR*, const WCHAR*, WCHAR*, DWORD))0x816C8A48)(g_module, L"skin", L"hudbkgnd.xur", frame, 64);
@@ -138,7 +141,6 @@ static int StartRequest(DWORD app, DWORD message, DWORD* overlapped, void* data,
 static int InProcessCall(DWORD app, DWORD message, DWORD* data, DWORD size)
 {
     int r = MessengerCall(app, message, data, (void*)size);
-    if (MsgOurs(app, message) && r < 0) LogNotify(0xE9000016, r, message);
     // how the logon to Xbox LIVE went: 17559's programs take any success but "disconnected" for connected, 9199's this one alone
     return app == 0xFC && message == 0x58003 && r >= 0 && r != 0x001510F1 ? 0x001510F0 : r;
 }
@@ -387,6 +389,8 @@ static const Page* Find(const BYTE* app, const DWORD* p)
 }
 static void Failed_(const Page* page) { BYTE& f = g_failed[page - kPages]; if (f < 2) f++; }
 
+#include "pages/xamdrawn.inl"
+
 static bool Look(bool ours)                 // on the Guide's thread only, while no page is in the frame
 {
     if (ours) {
@@ -440,6 +444,7 @@ static int GuideProc(DWORD message, DWORD* a, DWORD b)
             DWORD open[4] = { a[0], fresh ? (DWORD)g_now->open((const DWORD*)a[1], room) : a[1], (DWORD)g_module, a[3] };
             int r = Call(g_nxe, message, open, b);
             LogNotify(0xE9000002, r, a[0]);
+            if (r >= 0) MessageBoxResult();
             if (r >= 0 || !fresh) return r;
             Failed_(g_now);
             g_now = NULL;                   // its look goes at ShowingHook
@@ -604,6 +609,8 @@ static const struct { DWORD at, original; void* to; DWORD call; } kHooks[] = {
     { 0x817E1CF0, 0x7D8802A6, (void*)PrefixHook, 0 }, { 0x817C4A58, 0x7CC83378, (void*)SceneCreate, 0 },
     { 0x816CE4A0, 0x4BFC5969, (void*)OpeningHook, 1 }, { 0x816CE3B4, 0x4BFFB705, (void*)ClosedHook, 1 },
     { 0x816CE5E8, 0x4BFD45A9, (void*)ShowingHook, 1 },
+    { 0x816AA664, 0x4803658D, (void*)ToastText, 1 }, { 0x816AA6A4, 0x4803654D, (void*)ToastText, 1 },
+    { 0x816AA784, 0x4803646D, (void*)ToastText, 1 }, { 0x816923FC, 0x48036835, (void*)IconLocator, 1 },
     { 0x816BCD70, 0x48138AA9, (void*)SizeHook, 1 }, { 0x816BCDC8, 0x483B54ED, (void*)LoadHook, 1 },
     { 0x816BCED8, 0x4BFE5CB9, (void*)OpenHook, 1 },
     { 0x816BCF14, 0x483B5381, (void*)UnloadHook, 1 }, { 0x816BD010, 0x483B5285, (void*)UnloadHook, 1 },

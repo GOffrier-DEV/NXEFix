@@ -3,6 +3,7 @@
 // room (ROOM words, zero), or No if 9199's page can't do it: then 17559's opens. It is asked twice, so it may not change p.
 // The numbers are from xam 17559 816C77C8 (one case per page) and xam 9199 81919420.
 
+#include "pages/vk.inl"
 #include "pages/keys.inl"
 #include "pages/friends.inl"
 #include "pages/gamerprofile.inl"
@@ -12,12 +13,17 @@
 static const DWORD* Same(const DWORD* p, DWORD*) { return p; }
 static const DWORD* Next(const DWORD* p, DWORD*) { return p ? p + 1 : p; }      // 17559 has a word more in front
 
-// hud.xex: {?, user, page, ..}. The pages kept their numbers: 0 Guide, 1 message box, 2 .., all with the word in front
-#define HUD_PAGES (1 << 0)
+// hud.xex: {?, user, page, ..}: 0 the Guide, 1 message box, 2 Live upsell, 3 voice, 4 family timer, 5 Quick Launch are the same in
+// both. 17559's 6 (Preferences) and 8 (SmartGlass) are others in 9199, nothing asks for 7
 static const DWORD* OpenHud(const DWORD* p, DWORD*)
 {
     if (!p) return p;                       // the Guide button
-    return p[2] < 32 && (HUD_PAGES >> p[2] & 1) ? p + 1 : No;
+    if (p[2] > 5) return No;
+    if (p[2] == 1) {                        // {?, user, 1, title, text, buttons, .., +470 flags, +474 result, +478 overlapped}
+        DWORD flags = p[0x470 / 4], kind = flags & 0xF0000;
+        if ((flags & 0x2000) || kind == 0x60000 || kind == 0x70000) return No;      // Kinect's boxes: visuals 9199 has not
+    }
+    return p + 1;
 }
 static const DWORD* OpenFeedback(const DWORD* p, DWORD*) { return p && p[4] > 2 ? No : p; }     // its table has three scenes
 // 627 starts everything that isn't a disc: the three Quick Launch lists (913F8224) and the Games tab (913F9D40).
@@ -27,16 +33,33 @@ static int LaunchContent(BYTE* item, const char* file)
     if (!memcmp(item + 264, "PRISM_", 6)) return PackageLaunch((const char*)item + 264) ? 0 : 2;       // 2: its own error message
     return ((int (*)(BYTE*, const char*))0x816F00C8)(item, file);
 }
-static const Shim kHud[] = { { 627, (void*)LaunchContent } };
-
-static const DWORD* OpenKeyboard(const DWORD* p, DWORD* r)
+// ---- diagnosis of "A does nothing after Back" (item 7), to be removed ----
+static int ProcessInput(XINPUT_KEYSTROKE* key)
 {
-    // {user, r9, flags, default text, title, description, result, room.., overlapped}; 9199 has a branding pointer behind the flags
-    if (!p || (p[2] & 0x08000000)) return No;               // XamShowBrandedKeyboardUI: a handle there, a pointer here
-    r[0] = p[0]; r[1] = p[1]; r[2] = p[2]; r[3] = 0;
-    memcpy(r + 4, p + 3, 5 * 4);
+    bool a = key->VirtualKey == VK_PAD_A && (key->Flags & XINPUT_KEYSTROKE_KEYDOWN);
+    if (a) {
+        HANDLE focus = ((HANDLE (*)(DWORD))0x817BC610)(key->UserIndex);
+        LogNotify(0xE9000040, (DWORD)focus, key->Flags << 16 | key->UserIndex);
+        if (focus) {
+            const WCHAR* id = NULL;
+            ((int (*)(HANDLE, const WCHAR**))0x817BD6A8)(focus, &id);
+            LogNotify(0xE9000041, id ? *(const DWORD*)id : 0, id && id[0] && id[1] ? *(const DWORD*)(id + 2) : 0);
+            // pressed (XuiControl flag 8), controls in this user's pressed list
+            LogNotify(0xE9000042, ((int (*)(HANDLE))0x817C88C0)(focus), ((int (*)(DWORD))0x817BF790)(key->UserIndex));
+        }
+    }
+    int r = ((int (*)(XINPUT_KEYSTROKE*))0x817BFD58)(key);
+    if (a) LogNotify(0xE9000043, r, 0);
     return r;
 }
+static int NavigateForward(HANDLE from, BOOL stay, HANDLE to, BYTE user)
+{
+    int r = ((int (*)(HANDLE, BOOL, HANDLE, BYTE))0x817C54D0)(from, stay, to, user);
+    LogNotify(0xE9000044, r, (DWORD)to);
+    return r;
+}
+static const Shim kHud[] = { { 627, (void*)LaunchContent }, { 841, (void*)ProcessInput }, { 858, (void*)NavigateForward } };
+
 static const DWORD* OpenDevices(const DWORD* p, DWORD* r)
 {
     // {?, user, content type, flags, bytes (8), result, overlapped, ?} -> {user, content type, flags, 0, bytes (8), result, overlapped}
@@ -66,7 +89,7 @@ static const Page kPages[] = {
     { "signin.xex", "signin", Next, NONE },                             // {?, user, panes, flags, overlapped}
     { "createprofile.xex", "createprofile", OpenCreate, NONE },
     { "deviceselector.xex", "deviceselector", OpenDevices, NONE },
-    { "vk.xex", "vk", OpenKeyboard, NONE },
+    { "vk.xex", "vk", OpenKeyboard, SHIMS(kVk) },
     { "minimediaplayer.xex", "minimediaplayer", Same, NONE },           // no parameters
     { "Guide.AvatarMiniCreator.xex", "avatarminicreator", Same, NONE }, // 8 bytes in both
 };
