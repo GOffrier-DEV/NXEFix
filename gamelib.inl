@@ -59,7 +59,7 @@ static void MakeItem(BYTE* item, DWORD device, const GameIndex* x, const GameRec
 // ---- 1. the list of content ----
 static volatile int g_gamesShown;
 static volatile DWORD g_gamesDevice;        // the hard disk. A package moved to a USB stick is a thing of its own
-static int GamesThatFit(int count)          // the library needs up to 12.5 KB for each while it is open
+static __forceinline int GamesThatFit(int count)          // the library needs up to 12.5 KB for each while it is open
 {
     DWORD s[26] = { sizeof(s) };
     if (MmQueryStatistics(s) < 0) return 0;
@@ -161,7 +161,7 @@ static int AppendHook(DWORD* list, const DWORD* title, DWORD value)     // 9226F
     return 1;
 }
 struct Pair { DWORD title, value; };
-static void SortTitles(DWORD* list)
+static __forceinline void SortTitles(DWORD* list)
 {
     int n = list[2], i;
     Pair *v = (Pair*)list[4], t;

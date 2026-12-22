@@ -99,6 +99,7 @@ struct Job {
     char tag[24], text[256];                // the parser's: name of the tag ("/x" at an end), text before it or an attribute's value
     int length;
     bool medium, match, track, named;       // where MusicBrainz' answer is
+    bool guess;                             // CUETools': another disc that is only like this one
     WCHAR* credit;                          // the artists being read go here
     WCHAR join[16];                         // " & "
     char buffer[2048];
@@ -186,14 +187,16 @@ static WCHAR* Song(Job& j, bool artist)     // where a name of the current song 
 static void Clear(Job& j)                   // for the next release
 {
     j.next = 0;
-    j.medium = j.match = j.track = false;
+    j.medium = j.match = j.track = j.guess = false;
     j.credit = NULL;
     memset(j.names.album, 0, Size(j.songs) - offsetof(Names, album));
 }
 static void Attribute(Job& j, const char* name)
 {
-    // CUETools: <metadata album= artist=> <track name= artist=/>
-    if (Is(j.tag, "metadata")) AppendText(j, Is(name, "album") ? Empty(j.names.album) : Is(name, "artist") ? Empty(j.names.artist) : NULL);
+    // CUETools: <metadata album= artist=> <track name= artist=/>. Without this very disc it sends similar ones with a relevance of 0 to 99.
+    // For 12 songs that is another pressing (74: each song a second off), but up to 4 songs always find a stranger's (99 for a single)
+    if (Is(name, "relevance")) j.guess = j.songs < 5 || j.length < 2 || (j.length == 2 && j.text[0] < '5');
+    else if (Is(j.tag, "metadata")) AppendText(j, Is(name, "album") ? Empty(j.names.album) : Is(name, "artist") ? Empty(j.names.artist) : NULL);
     else if (Is(j.tag, "track")) AppendText(j, Is(name, "name") ? Song(j, false) : Is(name, "artist") ? Song(j, true) : NULL);
     // MusicBrainz: <disc id=> <name-credit joinphrase=>
     else if (Is(j.tag, "disc")) { if (j.medium && Is(name, "id") && Is(j.text, j.id)) j.match = true; }
@@ -229,7 +232,7 @@ static bool Parse(Job& j, bool cuetools)
         if (j.tag[0] == '/') {
             if (!cuetools) End(j);
             j.whole = Is(j.tag, cuetools ? "/ctdb" : "/metadata");
-            if (j.next == j.songs && j.names.album[0] && Is(j.tag, cuetools ? "/metadata" : "/medium")) return true;
+            if (j.next == j.songs && j.names.album[0] && !j.guess && Is(j.tag, cuetools ? "/metadata" : "/medium")) return true;
         } else if (!cuetools) Start(j);
         else if (Is(j.tag, "metadata")) Clear(j);
         while (c >= 0 && c != '>') {        // the attributes
@@ -346,7 +349,7 @@ static Answer Search(Job& j)
 // ---- the last discs ----
 static DWORD Sum(const Key& k, const Names& n)
 {
-    DWORD sum = k.a ^ k.b;
+    DWORD sum = k.a ^ ~k.b;                 // ~: not the entries from when strangers' names were taken
     for (const WCHAR *p = n.album, *end = (const WCHAR*)((const BYTE*)&n + Size(n.tracks)); p < end; p++) sum = (sum ^ *p) * 16777619;
     return sum;
 }
@@ -445,10 +448,10 @@ static int* NowPlayingHook(DWORD* s)        // the page's timer
     if (s[50082] != 1 || g_running || *CD != CD_VT || CD[44] != 5 || CD[55]) return r;       // it plays no CD, or has its names
     if (g_disc != DISC + 1) { g_disc = DISC + 1; g_tries = 5; g_next = GetTickCount(); }
     if (!g_tries || (int)(GetTickCount() - g_next) < 0) return r;
-    g_tries--;
     DWORD id;
     HANDLE t = CreateThread(NULL, 0x10000, InfoThread, NULL, CREATE_SUSPENDED, &id);
-    if (!t) return r;
+    if (!t) return r;                       // no memory just now: that was no try
+    g_tries--;
     g_running = true;
     XSetThreadProcessor(t, 3);              // not where the dash draws
     ResumeThread(t);

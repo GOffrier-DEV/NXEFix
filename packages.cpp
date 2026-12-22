@@ -139,7 +139,7 @@ static bool LzxLoadCs(Xex& x)
     return true;
 }
 
-static bool LzxRewind(Xex& x)
+static __forceinline bool LzxRewind(Xex& x)
 {
     x.started = true; x.have = false; x.imgNext = 0;
     if (!LzxInit(x.lz, x.lzWin, x.winSize)) return false;
@@ -363,7 +363,7 @@ static DWORD Marked(const char* name, DWORD v)      // names with other letters 
     while (*name && (BYTE)*name < 0x80) name++;
     return *name ? v ^ 0x55544638 : v;
 }
-static void BuildPackage(BYTE* t, const char* name, DWORD titleId, DWORD mediaId, const BYTE* icon, DWORD iconLen, DWORD stamp)
+static __forceinline void BuildPackage(BYTE* t, const char* name, DWORD titleId, DWORD mediaId, const BYTE* icon, DWORD iconLen, DWORD stamp)
 {
     memset(t, 0, PKG_SIZE);
     memcpy(t, "LIVE", 4);
@@ -422,7 +422,7 @@ static volatile bool g_packsOld = true;             // the index has changed sin
 // The games that have a package. The index is the dash's memory, and so is all of this
 struct Packs { GameIndex* x; int count; GameRec* game[MAX_GAMES]; bool have[MAX_GAMES]; };
 
-static void Dirs(char* path, DWORD titleId)         // ROOT Content\0000000000000000\<tid>\00007000\ ; returns the end
+static __forceinline void Dirs(char* path, DWORD titleId)         // ROOT Content\0000000000000000\<tid>\00007000\ ; returns the end
 {
     char* p = Cat(path, ROOT "Content\\0000000000000000\\");
     Hex8(p, titleId);
@@ -479,7 +479,7 @@ static bool Create(GameIndex* x, GameRec* g)
 }
 
 // remember the packages that are already there, delete the others of ours
-static void Sweep(Packs& p)
+static __forceinline void Sweep(Packs& p)
 {
     char pattern[300], path[300];
     WIN32_FIND_DATAA tid, file;
@@ -545,7 +545,7 @@ static DWORD WINAPI MakePackages(LPVOID)
         p.game[at] = g;
     }
     if (p.x) Sweep(p);
-    for (i = 0; i < p.count; i++) if (!p.have[i] && !p.game[i]->hidden) made += Create(p.x, p.game[i]);
+    for (i = 0; i < p.count; i++) if (!p.have[i] && !p.game[i]->hidden) { if (Create(p.x, p.game[i])) made++; else g_packsLater = true; }
     GamesPut(p.x);
     LogNotify(0xE1000001, p.count, made);           // games, packages written
     InterlockedExchange(&g_making, 0);
@@ -591,7 +591,7 @@ void PackagesReset()
 static bool NotStarted() { return KeGetCurrentProcessType() != 2; }
 static bool StartGame(const char* path, DWORD flags)
 {
-    Link();                                         // Generate ran once, maybe in an earlier run of the dash
+    Link();                                         // Worker ran once, maybe in an earlier run of the dash
     if (!Exists(path)) {
         DWORD error = GetLastError();
         if ((error == ERROR_FILE_NOT_FOUND || error == ERROR_PATH_NOT_FOUND) && Exists(ROOT "Content")) {       // the disk is there, the game isn't

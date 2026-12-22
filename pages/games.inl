@@ -109,7 +109,7 @@ static LONG LaunchForCd(const char*, const char*, const char*, DWORD flags)     
     const char* path = NULL;
     DWORD media = 0;
     const bool game = (flags & 2) != 0;
-    if (game && ((int (*)())0x816E3510)()) ((void (*)(DWORD*, DWORD*))0x8169CF20)(&media, NULL);     // discs start by themselves; XamLoaderGetMediaInfo
+    if (game && ((int (*)())0x816E3510)()) ((void (*)(DWORD*, DWORD*))0x8169CF20)(&media, NULL);     // the console has been set up: until then xam starts the dash only (8169D448); XamLoaderGetMediaInfo
     if ((flags & 0x10) && media != 1 && media != 2 && media != 5 && g_dash[0]) {
         flags = game ? 0x20010 : 0x10;      // 20000: no launch data
         if (media == 7) {

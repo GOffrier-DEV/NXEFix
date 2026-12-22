@@ -278,10 +278,10 @@ def pe(I):
     for n,v,z,f,d in sec:
         d+=bytes(-len(d)%0x200); struct.pack_into('<8sIIIIIIHHI',h,q,n.encode(),z,v,len(d),len(out),0,0,0,0,f); out+=d; q+=40
     assert q<=0x400; out[:0x400]=h; return bytes(out),end-getattr(I,"dropped",0)      # imagexex takes .edata out again
-def link(exe,base,secs,out,imageend):
+def link(exe,base,secs,out,imageend):          # skin.xex isn't compressed: 0.17 s to load instead of 0.22, and the Guide waits for it
     w=Z+'\\t'; shutil.rmtree(w,ignore_errors=True); os.makedirs(w); os.makedirs(os.path.dirname(out),exist_ok=True); open(w+'\\i.exe','wb').write(exe); x=''
     for i,(n,b) in enumerate(reversed(secs)): open(w+'\\s%d'%i,'wb').write(b); x+='  <section name="%s" file="s%d"/>\n'%(n,i)       # imagexex puts the last one first
-    open(w+'\\x.xml','w').write('<?xml version="1.0"?>\n<xex>\n  <format><compressed/></format>\n  <mediatypes><allpackages/></mediatypes>\n  <sysdll/>\n  <baseaddr addr="0x%08X"/>\n%s</xex>\n'%(base,x))
+    open(w+'\\x.xml','w').write('<?xml version="1.0"?>\n<xex>\n  %s\n  <mediatypes><allpackages/></mediatypes>\n  <sysdll/>\n  <baseaddr addr="0x%08X"/>\n%s</xex>\n'%('' if out.endswith('skin.xex') else '<format><compressed/></format>',base,x))
     if os.path.exists(out): os.remove(out)
     r=subprocess.run([SDK,'/nologo','/config:x.xml','/out:'+out,'i.exe'],cwd=w,capture_output=True,text=True); assert os.path.exists(out),r.stdout+r.stderr
     import secs as S

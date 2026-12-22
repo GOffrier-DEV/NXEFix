@@ -66,7 +66,7 @@ static __forceinline FtpXfer& NewXfer(int& slot)          // in place of the old
 }
 
 static struct { SOCKET socket; volatile DWORD idle; volatile bool leave; volatile DWORD file, give; } g_place[SESSIONS];
-    // idle: since when it, or its transfer, is at rest, 0 if not. file: hash of the path it transfers, give: of the one another client wants
+    // idle: since when it, or its transfer, is at rest, 0 if not. file: hash of the path it transfers, give: when another client last wanted that file
 
 struct Session {
     int place;
@@ -127,7 +127,7 @@ static bool SendAll(SOCKET s, const char* p, int n)
 }
 
 // The CRT's printf drags stdio and a heap into the image (~20 KB). This handles
-// only what is used here: %s %.*s %c %d %u %I64u, with width and zero padding.
+// only what is used here: %s %c %d %u %I64u, with width and zero padding.
 static int Fmt(char* out, int cap, const char* f, ...)
 {
     va_list a;
@@ -139,12 +139,11 @@ static int Fmt(char* out, int cap, const char* f, ...)
     {
         if (*f != '%') { PUT(*f); continue; }
         char pad = ' ';
-        int width = 0, prec = -1;
+        int width = 0;
         ++f;
         if (*f == '0') pad = '0';
         while (*f >= '0' && *f <= '9') width = width * 10 + *f++ - '0';
-        if (*f == '.') { prec = va_arg(a, int); f += 2; }
-        if (*f == 's') { const char* s = va_arg(a, const char*); while (*s && prec--) PUT(*s++); continue; }
+        if (*f == 's') { const char* s = va_arg(a, const char*); while (*s) PUT(*s++); continue; }
         if (*f == 'c') { PUT(va_arg(a, int)); continue; }
         ULONGLONG v;
         if (*f == 'I') { f += 3; v = va_arg(a, ULONGLONG); }
@@ -279,7 +278,7 @@ static bool CalledOff(Session& s)
 static bool GiveUp(Session& s, DWORD start, DWORD most)     // nothing has come or gone since start
 {
     const DWORD ms = GetTickCount() - start;
-    return ms >= most || (ms >= GIVE_MS && g_place[s.place].give == g_place[s.place].file && g_place[s.place].file) || CalledOff(s);
+    return ms >= most || (ms >= GIVE_MS && g_place[s.place].give && (int)(GetTickCount() - g_place[s.place].give) < 2000) || CalledOff(s);
 }
 
 // The transfer rests since start, and send or recv has just failed. It goes on resting until somebody needs its file or its place.
@@ -541,7 +540,7 @@ static bool Again(const char* path, DWORD start)
 {
     if (GetLastError() != ERROR_SHARING_VIOLATION || g_stop || GetTickCount() - start > 2500) return false;
     const DWORD hash = Hash(path);
-    for (int i = 0; i < SESSIONS; ++i) if (g_place[i].file == hash) g_place[i].give = hash;
+    for (int i = 0; i < SESSIONS; ++i) if (g_place[i].file == hash) g_place[i].give = GetTickCount() | 1;
     Sleep(100);
     return true;
 }
@@ -793,6 +792,7 @@ static DWORD WINAPI AcceptThread(LPVOID)
         if (i == SESSIONS && oldest >= 0) {
             g_place[oldest].leave = true;
             if (Free(oldest, 2500)) i = oldest;     // a transfer at rest looks once a second
+            else g_place[oldest].leave = false;     // it goes on: not to be thrown out when it is done
         }
         if (i < SESSIONS && Prepare(s))
         {

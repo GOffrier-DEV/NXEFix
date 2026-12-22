@@ -130,7 +130,30 @@ static int DiscHook(DWORD a, DWORD b, DWORD c, DWORD flags, DWORD e)
     return 0;
 }
 
+// Console switched on with a music CD in the tray, "start the disc" set: xam starts the dash with the order to play it, launch data with command 6 and
+// a 1 (8169F680; 9199's 818FB26C). Whether that comes along when another program starts our dash in place of xam's isn't known. If it hasn't, it is
+// given here, where the dash looks at it for the first time that matters to command 6: its first page opens (921433E8). Without a CD nothing changes,
+// nor when a game or another program was there first: then nobody has just switched the console on
+static int FirstPageHook(DWORD a, DWORD b, DWORD c)
+{
+    static bool before;                                     // the plugin outlives the dash: once per power-on
+    DWORD* order = (DWORD*)0x92800F80;                      // the launch data
+    if (!before && GetTickCount() < 120000) {
+        DWORD flags = 0;
+        DWORD media = (*(const DWORD**)0x81A9F850)[168];    // the title before this one, 0 for the first since power-on: xam's own test (816AECF0). Or a dash: seen on the console
+        WORD size;
+        // As 8169D448: 2000 the disc, 800 and 20000 IPTV and Media Center instead; 36: switched on with the remote's Media Center button
+        if (!order[1] && (!media || media == 0xFFFE07D1) && ExGetXConfigSetting(3, 12, &flags, 4, &size) >= 0 && (flags & 0x22840) == 0x2040 && *(BYTE*)0x81AA0B09 != 36)
+            ((void (*)(DWORD*, DWORD*))0x8169CF20)(&media, NULL);
+        LogNotify(0xE6000009, order[1], media);             // the order that came along; what is in the drive, or the title before
+        if (media == 7) { order[1] = 6; order[2] = 255; ((BYTE*)order)[12] = 1; }
+    }
+    before = true;
+    return ((int (*)(DWORD, DWORD, DWORD))0x921433E8)(a, b, c);
+}
+
 #define DASH_CALLS \
+    { 0x921436A8, 0x4BFFFD41, (void*)FirstPageHook }, \
     { 0x921FEB28, 0x4854281D, (void*)OldLocale }, \
     { 0x921F691C, 0x4BFFFDBD, (void*)DiscHook }, \
     { 0x921421A4, 0x480024FD, (void*)LivePackHook }, \

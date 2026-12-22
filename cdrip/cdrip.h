@@ -34,7 +34,7 @@ struct CdRipApi {
     void (*Cancel)(CdRip*);                                                    // finished tracks stay, the one being written goes
     void (*Close)(CdRip*);
     // version 2
-    DWORD flags;                                                               // CDRIP_AGAIN, CDRIP_MORE
+    DWORD flags;                                                               // CDRIP_AGAIN, CDRIP_MORE, CDRIP_GOES_ON
     HRESULT (*GetLargeCover)(CdRip*, DWORD index, void* data, DWORD room, DWORD* size);     // as GetCover, 500 pixels wide at most. Only the
                                                                                // edition asked for last is fetched; another index gives up the one before
     // with CDRIP_MORE

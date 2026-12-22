@@ -43,6 +43,8 @@ struct CdRip {
     disc360_cd_extract* job;
     disc360_cd_extract_track_report report[DISC360_MAX_TRACKS];
     DWORD reports, checked;                         // finished tracks; those AccurateRip was asked about
+    uint8_t song[DISC360_MAX_TRACKS];               // CdRipSongStatus, in the order of the disc
+    DWORD percent;                                  // of the reading of state.track
 };
 
 static volatile LONG g_open;                        // lib360disc does one disc at a time
@@ -458,6 +460,7 @@ static HRESULT Folder(const char* path, bool* made)
 #endif
 struct Plan {
     disc360_cd_extract_track tracks[DISC360_MAX_TRACKS];
+    uint8_t index[DISC360_MAX_TRACKS];              // of these, on the disc
     char names[DISC360_MAX_TRACKS][NAME_MAX_ + 1], partial[MAX_PATH], artist[MAX_PATH], album[MAX_PATH];
     disc360_cd_extract_plan plan;
 };
@@ -475,6 +478,7 @@ static HRESULT Rip(CdRip* r, Plan& p)
     for (DWORD i = 0; i < r->audio.count; i++) {
         if (!Wanted(r->mask, r->behind, i)) continue;
         FileName(p.names[count], album, i, r->audio.tracks[i].number, kExtension[r->format]);
+        p.index[count] = (uint8_t)i;
         p.tracks[count].number = r->audio.tracks[i].number;
         p.tracks[count].filename = p.names[count];
         sectors += r->audio.tracks[i].end_lba - r->audio.tracks[i].start_lba;
@@ -523,23 +527,31 @@ static HRESULT Rip(CdRip* r, Plan& p)
         p.plan.encode_processor = ENCODE_THREAD;      // never the reader's: the drive would wait for it
         p.plan.opus_processors = OPUS_THREADS;
         p.plan.partial_path = p.partial;
+        p.plan.skip_unreadable = 1;                   // as in 9199: its state is 3 then, and the next one comes
         Lock lock(r);
         hr = r->cancel ? S_FALSE : disc360_cd_extract_open_plan(&r->toc, &p.plan, &r->job);
     }
     if (hr == S_OK) {
         disc360_cd_extract_state s;
+        DWORD through = 0;                          // the songs before this one are done or have failed
         do {
             WaitForSingleObject(r->wake, 100);
             {
                 Lock lock(r);
                 disc360_cd_extract_get_state(r->job, &s);
                 r->state.track = s.track;
+                for (DWORD k = through; k < count; k++) {
+                    uint32_t now = DISC360_EXTRACT_WAITING;
+                    disc360_cd_extract_get_track_status(r->job, k, &now);
+                    r->song[p.index[k]] = (uint8_t)now;
+                }
+                for (; through < count && r->song[p.index[through]] >= CDRIP_SONG_DONE; through++)
+                    if (disc360_cd_extract_get_track_report(r->job, through, &r->report[r->reports]) == S_OK) r->reports++;
+                r->state.done = r->reports;
                 // the drive is at the next song already while this one is finished
-                r->state.trackPercent = s.track && s.completed_tracks < count && s.track != p.tracks[s.completed_tracks].number ? 99 : s.track_percent;
+                r->state.trackPercent = s.track && through < count && s.track != p.tracks[through].number ? 99 : s.track_percent;
                 r->state.discPercent = s.disc_percent;
-                while (r->reports < s.completed_tracks &&
-                    disc360_cd_extract_get_track_report(r->job, r->reports, &r->report[r->reports]) == S_OK) r->reports++;
-                r->state.done = s.completed_tracks;
+                r->percent = s.track_percent;
             }
             Verify(r);
         } while (!s.finished);
@@ -549,6 +561,7 @@ static HRESULT Rip(CdRip* r, Plan& p)
             Lock lock(r);
             job = r->job;
             r->job = NULL;
+            for (uint8_t& song : r->song) if (song == CDRIP_SONG_WORKING) song = CDRIP_SONG_FAILED;      // it ended with this one
         }
         disc360_cd_extract_close(job);
     }
@@ -597,7 +610,12 @@ static DWORD WINAPI Work(void* context)
         }
         Verify(r);
         // Rip() and LookUp() may have taken the signal that came with one of these
-        if (!r->quit && !r->start && !r->again) WaitForSingleObject(r->wake, r->checked < r->reports ? 250 : INFINITE);
+        DWORD wait;
+        {
+            Lock lock(r);
+            wait = r->quit || r->start || r->again ? 0 : r->checked < r->reports ? 250 : INFINITE;
+        }
+        if (wait) WaitForSingleObject(r->wake, wait);
     }
     CloseLookup(r);
     return 0;
@@ -729,7 +747,8 @@ static HRESULT StartMore(CdRip* r, const char* root, CdRipFormat format, ULONGLO
     r->format = format;
     r->mask = mask;
     r->behind = behind;
-    r->reports = r->checked = 0;
+    r->reports = r->checked = r->percent = 0;
+    memset(r->song, 0, sizeof(r->song));
     r->state.status = CDRIP_RIPPING;
     r->state.error = S_OK;
     r->state.track = r->state.trackPercent = r->state.discPercent = r->state.done = r->state.verified = 0;
@@ -744,6 +763,18 @@ static HRESULT StartMore(CdRip* r, const char* root, CdRipFormat format, ULONGLO
 static HRESULT Start(CdRip* r, const char* root, CdRipFormat format, ULONGLONG mask)      // ~0: also those behind the 64
 {
     return StartMore(r, root, format, mask, mask == ~0ull ? mask : 0);
+}
+static HRESULT GetSong(CdRip* r, DWORD index, CdRipSong* song)
+{
+    if (!r || !song) return E_INVALIDARG;
+    Lock lock(r);
+    if (index >= r->state.tracks) return E_INVALIDARG;
+    song->status = (CdRipSongStatus)r->song[index];
+    song->percent = song->status == CDRIP_SONG_DONE ? 100 : 0;
+    if (song->status != CDRIP_SONG_WORKING) return S_OK;
+    const DWORD number = r->audio.tracks[index].number;         // two are at work while the one before is finished
+    if (number <= r->state.track) song->percent = number < r->state.track || r->percent > 99 ? 99 : r->percent;
+    return S_OK;
 }
 static void Cancel(CdRip* r)
 {
@@ -788,6 +819,6 @@ extern "C" BOOL CdRipOpen() { return g_open; }
 extern "C" const CdRipApi* CdRipGetApi(DWORD version)
 {
     static const CdRipApi api = { CDRIP_VERSION, sizeof(CdRipApi), Open, GetState, GetEdition, GetCover, ChooseEdition, GetAlbum, GetTrack,
-        Start, Cancel, Close, CDRIP_AGAIN | CDRIP_MORE, GetLargeCover, StartMore };
+        Start, Cancel, Close, CDRIP_AGAIN | CDRIP_MORE | CDRIP_GOES_ON, GetLargeCover, StartMore, GetSong };
     return version == CDRIP_VERSION ? &api : NULL;
 }

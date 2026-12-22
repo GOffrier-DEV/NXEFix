@@ -58,7 +58,6 @@ static void Alone()                         // a broadcast may still be in a mod
     }
 }
 
-// ---- calls that changed or are gone ----
 // ---- skin.xex: 9199's visuals, frame, sounds and shared texts, in memory only while something of 9199's is open ----
 static HANDLE g_skinModule;
 static volatile LONG g_skinLock;
@@ -170,6 +169,7 @@ static int SceneCreate(const WCHAR* base, const WCHAR* file, void* init, HANDLE*
     else if (file) LogNotify(0xE900000A, r, *(const DWORD*)file);       // and the first two letters of its name
     return r;
 }
+// ---- calls that changed or are gone ----
 static int RegisterClass_(const DWORD* old, void** out)     // XUIClass got two more members
 {
     DWORD c[10];

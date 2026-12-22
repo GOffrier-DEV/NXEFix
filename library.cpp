@@ -9,7 +9,6 @@
 #include <string.h>
 
 extern "C" {
-    BOOL MmIsAddressValid(void*);
     int KeGetCurrentProcessType();
     void* __cdecl malloc(size_t);           // codec/compat.cpp: xam's allocator. On a thread of the title it is the title's memory
     void __cdecl free(void*);

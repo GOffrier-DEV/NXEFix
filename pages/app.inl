@@ -24,7 +24,7 @@ static int FrameName(HANDLE scene, const WCHAR* name, int* frame)       // asked
 static bool HasPage(const char* file)
 {
     if (!g_ready || !Allowed()) return false;
-    for (int i = 0; i < PAGES; i++) if (!strcmp(kPages[i].file, file)) return g_there[i] && g_failed[i] < 2;
+    for (int i = 0; i < PAGES; i++) if (!strcmp(kPages[i].file, file)) return g_there[i] && g_failed[i] < 2 && Enough(&kPages[i]);     // as Find() asks next
     return false;
 }
 #define NO_PANEL 16

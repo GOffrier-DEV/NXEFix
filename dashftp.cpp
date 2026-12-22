@@ -75,11 +75,12 @@ static void MoveTo(void* dc, float x, float y)
 }
 
 // The dash lays text out from y = 0 and only clips against the rectangle, so position it with the transform.
+// width < 0: it ends there, flush right.
 static void Line(void* dc, float x, float y, const wchar_t* text, float width)
 {
-    float rect[4] = { 0.0f, 0.0f, width, 140.0f };
+    float rect[4] = { 0.0f, 0.0f, __fabs(width), 140.0f };
     MoveTo(dc, x, y);
-    XuiText(dc, text, -1, 0x4030, 0, rect, 0.0f);       // one line, "..." where it is too long
+    XuiText(dc, text, -1, width < 0.0f ? 0x4230 : 0x4030, 0, rect, 0.0f);       // one line, "..." where it is too long
 }
 
 static DWORD Fade(DWORD argb, float a) { return ((DWORD)((argb >> 24) * a) << 24) | (argb & 0xFFFFFF); }
@@ -93,9 +94,7 @@ static void Shadowed(void* dc, float x, float y, const wchar_t* text, DWORD argb
     Line(dc, x, y, text, width);
 }
 
-// A picture from one of the dash's archives. The brush matrix at +0x18 maps screen positions to UVs.
-// The DC keeps a bare pointer to the selected brush: the caller destroys it after the frame.
-static BYTE* Load(const wchar_t* archive, const wchar_t* name)     // a texture brush, made once and kept
+static BYTE* Load(const wchar_t* archive, const wchar_t* name)     // a picture from one of the dash's archives, as a brush
 {
     WCHAR locator[64];
     BYTE* brush = 0;
@@ -104,6 +103,7 @@ static BYTE* Load(const wchar_t* archive, const wchar_t* name)     // a texture 
     return brush;
 }
 
+// The brush matrix at +0x18 maps screen positions to UVs. The DC keeps a bare pointer to the selected brush.
 static void Place(void* dc, BYTE* brush, float x, float y, float w, float h, DWORD tint)
 {
     if (!brush)
@@ -206,7 +206,6 @@ static void Unhide()
     }
     g_nhid = 0;
 }
-
 
 static BYTE* bLegend;
 static BYTE* iconBrush;
@@ -347,9 +346,9 @@ static void Frame(void* title, void* body, const char* ip, const char* error, fl
                     WCHAR* s2 = sz;
                     SizeText(s2, c.bytes);
                     if (c.size) { Cat(s2, L" / "); SizeText(s2, c.size); }
-                    const float left = BW - (float)(s2 - sz) * 14.5f;
+                    const float left = BW - (float)(s2 - sz) * 16.0f;       // room for the size, wide enough for M and B
                     Shadowed(dc, X, PY + 158.0f, line, Fade(0xFFFFFFFF, a), a, left - 16.0f);
-                    Shadowed(dc, X + left, PY + 158.0f, sz, Fade(0xFF909090, a), a);
+                    Shadowed(dc, X, PY + 158.0f, sz, Fade(0xFF909090, a), a, -BW);
                 }
                 // earlier files
                 for (int i = 1; i < count && i < 3; i++)
@@ -363,9 +362,9 @@ static void Frame(void* title, void* body, const char* ip, const char* error, fl
                     WCHAR sz[32];
                     WCHAR* s2 = sz;
                     SizeText(s2, f.bytes);
-                    const float left = BW - (float)(s2 - sz) * 14.5f;
+                    const float left = BW - (float)(s2 - sz) * 16.0f;       // room for the size, wide enough for M and B
                     Shadowed(dc, X, y, line, Fade(0xFFD8D8D8, a), a, left - 16.0f);
-                    Shadowed(dc, X + left, y, sz, Fade(0xFF909090, a), a);
+                    Shadowed(dc, X, y, sz, Fade(0xFF909090, a), a, -BW);
                 }
                 // the login: four small columns, a grey label over a white value
                 Widen(wide, ip, 96);

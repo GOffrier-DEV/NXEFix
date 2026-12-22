@@ -8,7 +8,6 @@
 // Everything of the dash's runs on its UI thread, which also makes all calls to cdrip after opening and before closing.
 #include <xtl.h>
 #include "barrier.h"
-#include <stddef.h>
 #include <string.h>
 #include "ripcd.h"
 #include "cdrip.h"
@@ -18,6 +17,16 @@ extern "C" {
     LONG XexGetProcedureAddress(HANDLE module, DWORD ordinal, void** address);
     LONG XexUnloadImage(HANDLE module);
     int _fltused = 1;                       // the C library's own, as its _strnicmp, brings its number formats, locales and heap along
+    void* __cdecl memcpy(void*, const void*, size_t);
+}
+#pragma function(memcpy)
+void* __cdecl memcpy(void* to, const void* from, size_t n)      // the C library's is 1.3 KB for speed: a page more. The longest here is a cover, 256 KB
+{
+    BYTE* t = (BYTE*)to;
+    const BYTE* f = (const BYTE*)from;
+    if (!(((DWORD)t | (DWORD)f) & 3)) for (; n >= 4; n -= 4, t += 4, f += 4) *(DWORD*)t = *(const DWORD*)f;
+    while (n--) *t++ = *f++;
+    return to;
 }
 static const RipHost* g_host;
 #define malloc(n) g_host->Alloc(n)
@@ -135,15 +144,15 @@ static struct {
     bool started, finished;
     bool reading;                                   // the first song has begun: until then cdrip waits for cover and people, 30 s at most
     HRESULT refused;                                // what Start said, when it was no
-    bool whole;                                     // cdrip rips all songs, also those behind the 64 it can be told
     volatile LONG turn, locked;                     // which rip this is, or that it has gone; the one the player has stopped for
-    DWORD percent, wanted;                          // songs cdrip was asked for
+    DWORD percent;                                  // of the disc, as the page shows it
 } g;
 static CRITICAL_SECTION g_player;                   // one StartThread at a time
 static XOVERLAPPED g_overlapped;                    // of the message box
 static MESSAGEBOX_RESULT g_result;
 static volatile LONG g_format = CDRIP_FLAC;         // of the last rip
 #define COVER_ROOM 0x40000
+#define NEEDED (CDRIP_AGAIN | CDRIP_MORE | CDRIP_GOES_ON)      // of cdrip.xex. Without one of them Rip CD is stock
 #define SLOW 10000                                  // ms: Rip CD doesn't wait longer for cdrip.xex, and is stock then
 
 static bool CopyName(WCHAR* to, const WCHAR* from)      // true: it was another one
@@ -312,7 +321,7 @@ static DWORD WINAPI SessionThread(LPVOID)     // loads it and opens the disc: ne
     bool ok = XexLoadImage(MODULE, 9, 0, &g.module) >= 0;       // 9: a DLL of the title, see cdrip.cpp
     if (!ok) g.module = NULL;
     ok = ok && XexGetProcedureAddress(g.module, 1, (void**)&get) >= 0 && get && (g.api = get(CDRIP_VERSION)) != NULL &&
-        g.api->version == CDRIP_VERSION && g.api->size >= offsetof(CdRipApi, StartMore) && (g.api->flags & CDRIP_AGAIN) && g.api->Open(&g.rip) >= 0 && g.rip;
+        g.api->version == CDRIP_VERSION && g.api->size >= sizeof(CdRipApi) && (g.api->flags & NEEDED) == NEEDED && g.api->Open(&g.rip) >= 0 && g.rip;
     if (ok) {
         if (InterlockedCompareExchange(&g.want, 2, 1) == 1) { InterlockedExchange(&g.stage, OPEN); return 0; }
         InterlockedExchange(&g.stage, CLOSING);     // nobody waits any more: the UI thread never sees it OPEN
@@ -472,6 +481,12 @@ static bool OtherDisc()                     // the lookup is over
     if (!other) g.page = g.number;
     return other;
 }
+// Neither database has this disc, only others like it. cdrip marks them in the line: none of those without being chosen
+static bool Similar(DWORD edition)
+{
+    CdRipEdition e;
+    return g.api->GetEdition(g.rip, edition, &e) >= 0 && wcsstr(e.line, L"similar disc");
+}
 static bool Slow() { return (g.stage == LOADING || g.stage == CLOSING) && GetTickCount() - g.began > SLOW; }
 static void SelectTick(DWORD* s)
 {
@@ -480,7 +495,7 @@ static void SelectTick(DWORD* s)
     Serve();
     if (Poll()) {
         if (g.number != DISC) Finish();     // taken out
-        else if (g.state.status == CDRIP_CHOOSE_EDITION) g.api->ChooseEdition(g.rip, 0);     // for the list; the popup asks
+        else if (g.state.status == CDRIP_CHOOSE_EDITION) g.api->ChooseEdition(g.rip, Similar(0) ? -1 : 0);     // for the list; the popup asks
         else if (g.state.status == CDRIP_READY && !g.applied) { g.applied = true; if (!OtherDisc()) ShowNames(s); }
     }
     const bool looking = Open() ? g.state.status < CDRIP_CHOOSE_EDITION || (!g.applied && g.state.status == CDRIP_CHOOSE_EDITION) :
@@ -678,7 +693,7 @@ static void Lay(DWORD* s, int phase)
     }
     g.rows = phase == LIST ? g.editionCount + 1 : 1;
     InsertItems(s[6], 0, g.rows);
-    SetCurSel(s[6], 0);
+    SetCurSel(s[6], phase == LIST && Similar(0) ? g.rows - 1 : 0);
     SetShow(s[6], !g.go);
     SetShow(g.format, !g.go);
     SetShow(s[5], phase == WAITING);
@@ -926,20 +941,14 @@ static int WorkerHook(DWORD* w, BYTE* disc)
     if (!Thread(StartThread, turn)) StartThread(turn);
     return 0;
 }
-static HRESULT StartChosen()                // Start: 64 songs at most, or all with ~0: only some of those behind show as failed
+static HRESULT StartChosen()
 {
     ULONGLONG mask = 0, behind = 0;
-    const bool more = (g.api->flags & CDRIP_MORE) != 0;
-    g.wanted = 0;
     for (DWORD k = 0; k < CHOSEN_COUNT(g.disc); k++) {
-        DWORD i = (CHOSEN(g.disc)[k] - SONG(g.disc, 0)) / 984;
-        if (i < 64) mask |= 1ull << i;
-        else if (more) behind |= 1ull << (i - 64);
-        else continue;
-        g.wanted++;
+        const DWORD i = (CHOSEN(g.disc)[k] - SONG(g.disc, 0)) / 984;
+        (i < 64 ? mask : behind) |= 1ull << (i & 63);
     }
-    g.whole = !more && mask == ~0ull;
-    return more ? g.api->StartMore(g.rip, ROOT, (CdRipFormat)g_format, mask, behind) : g.api->Start(g.rip, ROOT, (CdRipFormat)g_format, mask);
+    return g.api->StartMore(g.rip, ROOT, (CdRipFormat)g_format, mask, behind);
 }
 static int ProgressHook(DWORD* s)           // the page's timer, every 300 ms
 {
@@ -969,21 +978,12 @@ static int ProgressHook(DWORD* s)           // the page's timer, every 300 ms
     if (g.state.done) g.wrote = true;
     if (g.state.status == CDRIP_FAILED && !ShowError(Why())) return 0;      // the Guide is open: when it is closed
     DWORD* song = (DWORD*)g.worker[11];
-    for (DWORD k = 0; k < g.worker[12]; k++, song += 4) {   // cdrip goes through them in the same order
-        const DWORD index = (CHOSEN(g.disc)[k] - SONG(g.disc, 0)) / 984;
+    for (DWORD k = 0; k < g.worker[12]; k++, song += 4) {   // one that can't be read has failed, the next ones come, no message: as in 9199
+        CdRipSong now = { CDRIP_SONG_WAITING, 0 };
+        g.api->GetSong(g.rip, (CHOSEN(g.disc)[k] - SONG(g.disc, 0)) / 984, &now);
+        song[0] = over && now.status < CDRIP_SONG_DONE ? CDRIP_SONG_FAILED : now.status;
         song[1] = 100;
-        song[2] = 0;
-        if (g.api->flags & CDRIP_GOES_ON) {
-            CdRipSong now = { CDRIP_SONG_WAITING, 0 };
-            g.api->GetSong(g.rip, index, &now);
-            song[0] = over && now.status < CDRIP_SONG_DONE ? CDRIP_SONG_FAILED : now.status;
-            if (song[0] == CDRIP_SONG_WORKING) song[2] = now.percent < 100 ? now.percent : 99;
-            continue;
-        }
-        const DWORD at = g.whole ? index : k;               // without it: all before the one at work are done
-        const bool never = !g.whole && k >= g.wanted;
-        song[0] = never ? 3 : at < g.state.done || g.state.status == CDRIP_DONE ? 2 : over ? 3 : 0;
-        if (!over && g.reading && at == g.state.done && !never) { song[0] = 1; song[2] = g.state.trackPercent < 100 ? g.state.trackPercent : 99; }
+        song[2] = song[0] == CDRIP_SONG_WORKING ? now.percent < 100 ? now.percent : 99 : 0;
     }
     if (!over && g.reading && g.percent != g.state.discPercent) {       // "Ripping CD: 45%". Before that the page's own "Ripping CD"
         WCHAR number[8], text[64];

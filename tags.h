@@ -14,4 +14,4 @@ struct Wav {
     bool isFloat;
     unsigned dataPos, dataSize, left;       // dataSize 0xFFFFFFFF: to the end of the file
 };
-bool ParseWav(const McIo* io, Wav& w, Tags* t);     // leaves the file at the first sample; t: LIST chunks before it
+bool ParseWav(const McIo* io, Wav& w, Tags* t);     // leaves the file at the first sample; t: LIST and ID3 chunks before it

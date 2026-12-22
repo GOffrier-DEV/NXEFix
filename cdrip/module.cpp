@@ -12,11 +12,17 @@
 #include "text.h"
 
 static HANDLE g_heap;
+static void* volatile g_reserve;       // for the small strings of C++, which can't say that there is no memory
+enum { RESERVE = 64 * 1024 };
 extern "C" BOOL CdRipOpen();
 
 extern "C" BOOL WINAPI CdRipMain(HANDLE, DWORD reason, void*)
 {
-    if (reason == DLL_PROCESS_ATTACH) return (g_heap = HeapCreate(0, 0, 0)) != NULL;
+    if (reason == DLL_PROCESS_ATTACH) {
+        g_heap = HeapCreate(0, 0, 0);
+        if (g_heap) g_reserve = HeapAlloc(g_heap, 0, RESERVE);
+        return g_heap != NULL;
+    }
     // Still ripping: the dash itself is ending, its threads were stopped anywhere and its memory goes as a whole
     if (reason == DLL_PROCESS_DETACH && g_heap && !CdRipOpen()) {
         HeapDestroy(g_heap);
@@ -36,7 +42,23 @@ int posix_memalign(void** p, size_t, size_t n) { return (*p = malloc(n)) ? 0 : 1
 int __cxa_atexit(void (*)(void*), void*, void*) { return 0; }
 void __cxa_pure_virtual() { abort(); }
 }
-void* operator new(size_t n) { void* p = malloc(n); if (!p) abort(); return p; }
+void* operator new(size_t n)            // what can be large asks malloc itself and gives up without it
+{
+    void* p = malloc(n);
+    if (p) {
+        if (!g_reserve) {                                       // used up: there may be memory for the next time again
+            void* again = malloc(RESERVE);
+            if (InterlockedCompareExchangePointer(&g_reserve, again, NULL)) free(again);
+        }
+        return p;
+    }
+    for (int i = 0; i < 500; i++) {                             // another thread may be about to give memory back, or the reserve
+        free(InterlockedExchangePointer(&g_reserve, NULL));
+        if ((p = malloc(n)) != NULL) return p;
+        Sleep(10);
+    }
+    abort();
+}
 void* operator new[](size_t n) { return operator new(n); }
 void operator delete(void* p) noexcept { free(p); }
 void operator delete[](void* p) noexcept { free(p); }

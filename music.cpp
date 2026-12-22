@@ -269,7 +269,7 @@ static int Decode(void* codec, DWORD room, DWORD* out)
     DWORD left = room / (ch * 2), done = 0, slice = 0;
     ULONGLONG start = __mftb(), from = start;
     PaceLock();
-    PaceEnter(g_pace, Ms());
+    PaceEnter(g_pace, Ms(), ((volatile int*)sink)[17] + ((volatile int*)sink)[32]);     // made, and given to the sound: the sink is part of xam's renderer (81708E18, 819D0888)
     PaceUnlock();
     short buf[1024];                        // whole groups of div frames
     while (left) {
@@ -316,11 +316,11 @@ static int Decode(void* codec, DWORD room, DWORD* out)
     s.frames += done;
     PaceLock();
     if (slice) PaceMade(g_pace, Ms(), (int)((ULONGLONG)slice * 1000000 / rate));
-    g_pace.left = Ms();
     const bool change = Decide(), high = g_pace.high;
     PaceUnlock();
     if (change) Raise(CurrentThread(), high);
-    if (!done) return 0;                                    // end of the song
+    // The end of the song. With nothing in it at all an error: xam would play it again and again without a rest when it repeats, and one that fails only once
+    if (!done) return s.frames ? 0 : FAIL;
     *out = done * ch * 2;
     return ((int (*)(void*, DWORD))VT(sink, 72))(sink, *out);
 }
@@ -364,7 +364,7 @@ static int CodecHook(DWORD* cache, int type, void** out, DWORD* isAac)
     *isAac = 0;
     *out = (void*)cache[0];
     if (!cache[0] || cache[1] != OUR_TYPE) {
-        *out = NewCodec();                  // its one reference goes to the caller
+        *out = NewCodec();                  // its one reference is the cache's, the caller gets another
         if (!*out) return FAIL;
         if (cache[0]) Release((void*)cache[0]);
         cache[0] = (DWORD)*out;

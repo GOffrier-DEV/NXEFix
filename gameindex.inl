@@ -23,7 +23,7 @@ static CRITICAL_SECTION g_iconFile;         // games.icn and g_iconEnd
 static DWORD g_iconEnd;
 static HANDLE g_iconWanted;                 // event
 static volatile LONG g_gamesRun;            // GamesStart was here for this dash
-static volatile bool g_anyHidden;           // the next dash shows them again, and they need their packages again
+static volatile bool g_packsLater;          // for the next dash: hidden games it shows again need their packages, and so do those that couldn't be written
 
 static void IndexLock()   { while (InterlockedCompareExchange(&g_indexLock, 1, 0)) Sleep(1); }
 static void IndexUnlock() { InterlockedExchange(&g_indexLock, 0); }
@@ -69,7 +69,7 @@ void GamesHide(DWORD id)
 {
     IndexLock();                            // a scan may be putting a new index in its place
     GameRec* g = GamesFind(g_index, id);
-    if (g) { g->hidden = 1; g_anyHidden = true; }
+    if (g) { g->hidden = 1; g_packsLater = true; }
     IndexUnlock();
 }
 static DWORD Sum(DWORD h, const void* p, DWORD size)
@@ -145,7 +145,7 @@ static GameIndex* LoadFrom(const char* name)
     CloseHandle(f);
     return x;
 }
-static GameIndex* LoadGames()
+static __forceinline GameIndex* LoadGames()
 {
     GameIndex* x = LoadFrom("games.idx");
     if (x || (x = LoadFrom("games.new")) == NULL) return x;
@@ -194,7 +194,7 @@ static void CutIcons(HANDLE f)              // nothing behind g_iconEnd is of an
     if (GetFileSize(f, NULL) > g_iconEnd && SetFilePointer(f, g_iconEnd, NULL, FILE_BEGIN) != INVALID_SET_FILE_POINTER) SetEndOfFile(f);
 }
 // The pictures written after the index was saved; and nothing may point behind the file's end
-static void CheckIcons(GameIndex* x)
+static __forceinline void CheckIcons(GameIndex* x)
 {
     HANDLE f = OpenIcons(false);
     DWORD size = f == INVALID_HANDLE_VALUE ? 0 : GetFileSize(f, NULL);
@@ -301,7 +301,7 @@ static void MoveIcon(HANDLE f, GameRec* g, DWORD& to, BYTE* room)       // to it
 }
 // The pictures of games that are gone leave gaps: the others move up and the file gets shorter. A game may end this at any point. The saved
 // index has the old places then, and a picture that isn't where it says is made again (ReadIcon looks at the id and the sum)
-static bool PackIcons(GameIndex* x, BYTE* room)         // room: THUMB_MAX
+static __forceinline bool PackIcons(GameIndex* x, BYTE* room)         // room: THUMB_MAX
 {
     DWORD used = 0, end = g_iconEnd, to = 0;
     int i, n = 0;
@@ -551,7 +551,7 @@ static bool Taken(GameScan& s, DWORD id)    // also takes it
     s.ids[at] = id;
     return false;
 }
-static int FindGame(const GameScan& s, const char* path, DWORD hash)
+static __forceinline int FindGame(const GameScan& s, const char* path, DWORD hash)
 {
     for (DWORD at = hash & s.mask; s.table[at]; at = (at + 1) & s.mask)
         if (!strcmp(s.old->text + s.old->games[s.table[at] - 1].path, path)) return s.table[at] - 1;
@@ -795,7 +795,7 @@ void GamesReset()                           // the last dash's memory and thread
     g_indexLock = 0;
     g_loaded = g_home = g_rescan = g_scanning = false;
     g_iconWanted = NULL;
-    if (g_anyHidden) g_packsOld = true;
-    g_anyHidden = false;
+    if (g_packsLater) g_packsOld = true;
+    g_packsLater = false;
     g_gamesRun = 0;
 }
