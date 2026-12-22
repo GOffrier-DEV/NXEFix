@@ -134,33 +134,6 @@ static float Tri(DWORD t, DWORD period)     // 0 -> 1 -> 0 over one period
     return p < 0.5f ? p * 2.0f : 2.0f - p * 2.0f;
 }
 
-static float Root(float v)
-{
-    if (v <= 0.0f) return 0.0f;
-    float g = v > 1.0f ? v * 0.5f : 1.0f;
-    for (int i = 0; i < 6; i++) g = 0.5f * (g + v / g);
-    return g;
-}
-
-// A circle outline built from one-pixel rows.
-static void Ring(void* dc, BYTE* brush, float cx, float cy, float r, float thick, DWORD argb)
-{
-    const float ri = r > thick ? r - thick : 0.0f;
-    for (int i = -(int)r; i < (int)r; i += 2)
-    {
-        const float yy = i + 1.0f;
-        const float wo = Root(r * r - yy * yy);
-        const float wi = yy * yy < ri * ri ? Root(ri * ri - yy * yy) : 0.0f;
-        if (wi > 0.0f)
-        {
-            Box(dc, brush, argb, cx - wo, cy + i, wo - wi, 2.0f);
-            Box(dc, brush, argb, cx + wi, cy + i, wo - wi, 2.0f);
-        }
-        else
-            Box(dc, brush, argb, cx - wo, cy + i, wo * 2.0f, 2.0f);
-    }
-}
-
 static void IntText(WCHAR*& p, DWORD v)
 {
     WCHAR d[10];
@@ -423,6 +396,7 @@ static void FtpScreen()
     Hide();
     void* title = 0;
     void* body = 0;
+    bigFont = 0;                    // still set: from a dash that ended with this screen open
     XuiFont(L"ConvectionUI", 30.0f, 0, 0, &title);
     XuiFont(L"ConvectionUI", 22.0f, 0, 0, &body);
     XuiFont(L"ConvectionUI", 64.0f, 0, 0, &bigFont);
@@ -565,7 +539,6 @@ __declspec(naked) static void InvalidateLine(void*)
     }
 }
 
-static int XmlParseHook(void* ctx, char* buf, int size);
 // dash_29ad, the launch of an installed item's default.xex: our packages start their game folder instead
 static int LaunchHook(BYTE* item, const char* file)
 {
@@ -669,10 +642,7 @@ static const Word kWords[] = {
 #include "pages/dashcalls.inl"
 struct Patch { DWORD at, original; void* hook; };
 
-static const Patch kPatches[] = {
-    { 0x922DACF8, 0x4824CA09, (void*)XmlParseHook },
-    { 0x922DAE44, 0x4824C8BD, (void*)XmlParseHook },
-    { 0x922DC5F0, 0x4824B111, (void*)XmlParseHook },
+static const Patch kPatches[] = {        // all or none, with kWords
     { 0x922D2F08, 0x4BFFFAE9, (void*)ScenePathHook },
     { 0x922E1310, 0x48001159, (void*)SlotImagesHook },
     { 0x922D4A54, 0x4BFFECE5, (void*)CommandHook },
@@ -685,9 +655,10 @@ static const Patch kPatches[] = {
     { 0x922C04A4, 0x48481461, (void*)EnumIntHook },
     { 0x922D81D0, 0x4BFF64C1, (void*)ChannelTickHook },
     { 0x92141E2C, 0x48187C7D, (void*)SignInEventHook },
-    DASH_CALLS
 };
 #define PATCHES (sizeof(kPatches) / sizeof(kPatches[0]))
+static const Patch kCalls[] = { DASH_CALLS };       // each on its own: one that isn't as expected is left as it is
+#define CALLS (sizeof(kCalls) / sizeof(kCalls[0]))
 
 static void Poke(DWORD at, DWORD value)
 {
@@ -713,38 +684,39 @@ static bool DashIsStock()
         !memcmp(CHANNEL + CHANNEL_SIZE - 15, "</channeldef>\r\n", 15);
 }
 
-// The plugin outlives titles, so watch for 9199's dash being launched (again).
-// The dash hands its channel to the generic XML parser; the tile goes in right before that call (the poll is a fallback).
-static volatile bool g_tileDone;
-static void AddTileOnce(bool dashThread)
+static int UnknownCalls()                   // the image is complete here: DashIsStock looked at its last part, the channel
 {
-    if (!g_tileDone) { g_tileDone = true; LogNotify(0xE2000000, dashThread, 0); AddTile(); }   // the tile first: it must never wait on the packages
-    if (dashThread) PackagesStart();
+    int n = 0;
+    for (int i = 0; i < CALLS; ++i) n += *(DWORD*)kCalls[i].at != kCalls[i].original;
+    return n;
 }
-static int XmlParseHook(void* ctx, char* buf, int size)
+static void Put(const Patch& patch)         // b / bl to the hook, keeping the link bit
 {
-    if (buf == CHANNEL) { LogNotify(0xE2000010, 0, 0); AddTileOnce(true); }
-    return ((int (*)(void*, char*, int))0x92527700)(ctx, buf, size);
+    Poke(patch.at, 0x48000000 | (((DWORD)patch.hook - patch.at) & 0x03FFFFFC) | (patch.original & 1));
 }
 
+// The plugin outlives titles, so watch for 9199's dash being launched (again).
 static DWORD WINAPI Watch(LPVOID)
 {
     LARGE_INTEGER delay;
     delay.QuadPart = -100000;       // 10 ms: the tile must be in place before the dash reads its channel
+    bool again = false;             // unknown calls get one more look before they are left out
     for (;;) {
-        if (DashIsStock()) {
+        if (DashIsStock() && (again || !(again = UnknownCalls() != 0))) {
+            again = false;
             PackagesReset();
             LibraryReset();
-            g_tileDone = false;
-            AddTileOnce(false);
+            LogNotify(0xE2000000, 0, 0);
+            AddTile();
             g_liveSync = true;
             g_tries = 0;
             g_logon = false;
-            for (int i = 0; i < PATCHES; ++i) {
-                const Patch& patch = kPatches[i];
-                // b / bl to the hook, keeping the link bit
-                Poke(patch.at, 0x48000000 | (((DWORD)patch.hook - patch.at) & 0x03FFFFFC) | (patch.original & 1));
+            for (int i = 0; i < CALLS; ++i) {
+                DWORD is = *(DWORD*)kCalls[i].at;
+                if (is == kCalls[i].original) Put(kCalls[i]);
+                else LogNotify(0xE6000003, kCalls[i].at, is);
             }
+            for (int i = 0; i < PATCHES; ++i) Put(kPatches[i]);
             for (int i = 0; i < WORDS; ++i) Poke(kWords[i].at, kWords[i].value);
         }
         if (g_logon) { g_logon = false; StartLogon(); }

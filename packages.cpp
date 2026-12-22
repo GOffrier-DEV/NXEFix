@@ -422,7 +422,7 @@ static void Link()                                  // ROOT; goes away with the 
 }
 
 static volatile bool g_finished;                    // Generate got to its end
-static DWORD WINAPI Generate(LPVOID)
+static void Generate()
 {
     LARGE_INTEGER delay;
     g_count = 0;
@@ -430,7 +430,7 @@ static DWORD WINAPI Generate(LPVOID)
     Link();
     delay.QuadPart = -10000000;                     // 1 s
     for (int i = 0; i < 15 && !Exists(ROOT "Content"); i++) KeDelayExecutionThread(0, FALSE, &delay);
-    if (!Exists(ROOT "Content")) { g_finished = true; return 0; }
+    if (!Exists(ROOT "Content")) return;
     WIN32_FIND_DATAA fd;
     DWORD error;
     HANDLE h = FindFirstFileA(ROOT "Games\\*", &fd);
@@ -457,39 +457,44 @@ static DWORD WINAPI Generate(LPVOID)
         if (!g_games[i].have) Create(g_games[i]);
     MusicStart();
     GuideStart();
-    g_finished = true;
-    return 0;
 }
 
-// 0 not run, 1 running, 2 done. Whoever comes first starts it; everyone waits until the packages are there.
+// 0 not run, 1 running, 2 done. Whoever comes first starts it; the lists wait until the packages are there.
 static volatile LONG g_state;
 static volatile DWORD g_worker;
+static DWORD WINAPI Worker(LPVOID)
+{
+    Generate();
+    g_finished = true;
+    LogNotify(0xE1000001, g_count, g_made);         // games, packages written
+    g_worker = 0;
+    g_state = 2;
+    return 0;
+}
+void PackagesBegin()
+{
+    if (g_state || InterlockedCompareExchange(&g_state, 1, 0)) return;
+    LogNotify(0xE1000000, 0, 0);
+    // a worker does the file work: the dash's own thread can't
+    DWORD id;
+    HANDLE t = CreateThread(NULL, 0x10000, Worker, NULL, CREATE_SUSPENDED, &id);
+    if (!t) { g_state = 2; return; }
+    g_worker = id;
+    ResumeThread(t);
+    CloseHandle(t);
+}
 void PackagesStart()
 {
     if (g_state == 2 || GetCurrentThreadId() == g_worker) return;
-    if (InterlockedCompareExchange(&g_state, 1, 0) == 0) {
-        LogNotify(0xE1000000, 0, 0);
-        // a worker does the file work: the dash's own thread can't
-        DWORD id;
-        HANDLE t = CreateThread(NULL, 0x10000, Generate, NULL, CREATE_SUSPENDED, &id);
-        if (t) {
-            g_worker = id;
-            ResumeThread(t);
-            WaitForSingleObject(t, 20000);
-            CloseHandle(t);
-        }
-        g_worker = 0;
-        g_state = 2;
-        LogNotify(0xE1000001, g_count, g_made);     // games, packages written
-    } else {
-        for (int i = 0; i < 2000 && g_state == 1; i++) Sleep(10);
-    }
+    PackagesBegin();
+    for (int i = 0; i < 2000 && g_state == 1; i++) Sleep(10);
+    if (g_state == 1) g_state = 2;                  // it goes on, but nobody waits for it any more
 }
 
 // a new dash is starting: a run its predecessor didn't live to finish starts over, also one PackagesStart gave up waiting for
 void PackagesReset()
 {
-    if (g_state && !g_finished) { g_worker = 0; g_state = 0; }
+    if (g_state) { g_worker = 0; g_state = g_finished ? 2 : 0; }    // 1 with the work done: it ended before it could say so
 }
 
 // the dash is launching one of our packages: start the game folder it stands for

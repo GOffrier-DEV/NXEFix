@@ -5,16 +5,16 @@
 // ---- is there room ----
 // The game can't take the system's memory, but what xam does for a game (voice, party, music, downloads) comes from the same pool.
 // Pages of 4 KB: the program, and every picture in its file as a texture (32 aligned, 4 bytes a pixel). Nothing shows all of
-// them at once, so this is more than is ever used: opening the Guide took 91 pages on the console, skin included.
+// them at once, so this is more than is ever used: opening the Guide takes 295 pages on the console, skin included.
 static const struct { const char* file; WORD program, pictures; } kSizes[] = {
-    { "guide", 96, 141 },
+    { "guide", 96, 105 },
     { "friends", 153, 255 }, { "quickchat", 70, 98 }, { "voicemail", 59, 27 }, { "feedback", 53, 24 }, { "gamerprofile", 74, 34 },
     { "signin", 40, 0 }, { "createprofile", 32, 57 }, { "deviceselector", 15, 20 }, { "vk", 32, 16 }, { "minimediaplayer", 33, 11 },
-    { "marketplace", 224, 226 },
+    { "marketplace", 170, 46 },
 };
 #define SKIN_PROGRAM  56
 #define SKIN_PICTURES 132
-#define ANY_PAGE      450                   // one that isn't in the list: as much as the largest
+#define ANY_PAGE      787                   // one that isn't in the list: avatarminicreator, 123 and 664
 #define SPARE         128                   // left over for: the keyboard on top (48), gamer pictures (4 each), glyphs, a pop-up
 #define ONE_PIECE     0x40000               // the largest picture needs 208 KB in one piece
 #define XUI_FREE      0x80000               // heap 4. All scenes of skin and Guide are 120 KB as files, four times that as objects
@@ -60,32 +60,35 @@ extern "C" {
     LONG ObCreateSymbolicLink(KString*, KString*);
     LONG ObDeleteSymbolicLink(KString*);
 }
-static char g_dash[80];                     // PrsmD:\dash.xex
+static char g_dash[80], g_dashFolder[260];  // PrsmD:\dash.xex, what PrsmD: stands for
 void GuideDashPath()                        // from dashftp.cpp when the 9199 dash has its home page up
 {
-    static char folder[260];
     const char* name = ExLoadedImageName;
     g_dash[0] = 0;
     if (!MmIsAddressValid((void*)name) || strncmp(name, "\\Device\\", 8) || !strncmp(name, "\\Device\\Flash", 13)) return;
     const char* file = strrchr(name, '\\') + 1;
-    if (file - name >= sizeof(folder) || strlen(file) >= sizeof(g_dash) - 8) return;
-    memcpy(folder, name, file - name - 1);
-    folder[file - name - 1] = 0;
+    if (file - name >= sizeof(g_dashFolder) || strlen(file) >= sizeof(g_dash) - 8) return;
+    memcpy(g_dashFolder, name, file - name - 1);
+    g_dashFolder[file - name - 1] = 0;
+    strcat(strcpy(g_dash, "PrsmD:\\"), file);
+    LogNotify(0xE9000053, 0, g_memory.inGames);
+}
+// On the Guide's thread, a system one: the kernel takes every object a title's thread made out of the whole name space when the
+// title ends (8008A818), also out of \System??. xam turns the path into a \Device one during the call (816A0FD4).
+static bool DashLink()
+{
     KString link, target;
-    RtlInitAnsiString(&target, folder);
-    RtlInitAnsiString(&link, "\\System??\\PrsmD:");        // stays when the title goes, and the Guide's thread looks here
+    RtlInitAnsiString(&target, g_dashFolder);
+    RtlInitAnsiString(&link, "\\System??\\PrsmD:");
     ObDeleteSymbolicLink(&link);
     LONG r = ObCreateSymbolicLink(&link, &target);
-    if (r >= 0) strcat(strcpy(g_dash, "PrsmD:\\"), file);
-    LogNotify(0xE9000053, r, g_memory.inGames);
+    LogNotify(0xE9000054, r, 0);
+    return r >= 0;
 }
 static LONG LaunchTitle(const char* path, const char* mount, const char* arguments, DWORD flags)
 {
     // 2: whatever is in the drive; 1000: the right trigger is held, xam's way to the dash in flash
-    if (!path && !(flags & 0x1002) && g_dash[0] && g_memory.inGames && !DashRunning() && ((int (*)())0x81A721C4)() == 2) {
-        LogNotify(0xE9000054, flags, 0);
-        path = g_dash;
-    }
+    if (!path && !(flags & 0x1002) && g_dash[0] && g_memory.inGames && !DashRunning() && ((int (*)())0x81A721C4)() == 2 && DashLink()) path = g_dash;
     return ((LONG (*)(const char*, const char*, const char*, DWORD))0x816A0D70)(path, mount, arguments, flags);
 }
 

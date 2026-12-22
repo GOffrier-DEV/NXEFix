@@ -1,6 +1,7 @@
 // The 9199 dash's calls into xam that 17559 no longer has or that changed. Included by dashftp.cpp; DASH_CALLS go into kPatches.
 // The kernel lets a missing call through as "do nothing": it returns with r3 as it was, the first argument. xam 9199 addresses in brackets.
 #include <string.h>
+#include "../music.h"                    // XamPut
 
 #define WELCOME 0x4E584538             // first word of its request for the welcome page; the same in guide_pages.inl
 bool GuideReady();                      // this and the next: pages/dashlink.inl
@@ -42,9 +43,24 @@ static int FindPackageHook(const char* name, char* path, DWORD room, DWORD* flag
     strcpy(path, package);
     return 0;
 }
+// livepack.xex 2.0.9199 calls the Messenger service through import stubs of its own (9F86B420, the same code as 92468D28 in the dash):
+// they get the dash's answers. The kernel made the stubs into lis, addi, mtctr, bctr
+static void LivePackCall(DWORD site, DWORD call, DWORD stub, void* to)
+{
+    const DWORD* s = (const DWORD*)stub;
+    if (!MmIsAddressValid((void*)site) || !MmIsAddressValid((void*)stub) || *(const DWORD*)site != call ||
+        s[2] != 0x7D6903A6 || s[3] != 0x4E800420) { LogNotify(0xE6000004, site, 0); return; }
+    XamPut(stub, 0x3D600000 | ((DWORD)to >> 16));
+    XamPut(stub + 4, 0x616B0000 | ((DWORD)to & 0xFFFF));
+}
 static int LivePackHook()                                   // 921446A0, once while the dash starts
 {
+    PackagesBegin();                                        // the first list that needs them is asked for 0.25 s later
     int r = ((int (*)())0x921446A0)();
+    if (*(volatile DWORD*)0x92801730) {
+        LivePackCall(0x9F86B464, 0x480B1DF1, 0x9F91D254, (void*)DashServiceCall);
+        LivePackCall(0x9F86B480, 0x480B1605, 0x9F91CA84, (void*)DashServiceStart);
+    }
     LogNotify(0xE6000001, *(volatile DWORD*)0x92801730, r); // its module, 0: not loaded
     return r;
 }

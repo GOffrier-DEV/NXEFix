@@ -9,6 +9,7 @@ int FtpClients();                   // clients connected right now
 DWORD FtpBytes();                   // data moved so far (wraps)
 void DashStartPatcher();
 void NotifyLogStart();
+void PackagesBegin();                   // starts making the game packages; PackagesStart also waits for them
 void PackagesStart();
 void PackagesReset();
 void GuideStart();                      // the 9199 Guide (guide.cpp)

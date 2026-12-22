@@ -477,11 +477,51 @@ static void Failed_(const Page* page) { BYTE& f = g_failed[page - kPages]; if (f
 
 #include "pages/xamdrawn.inl"
 
-static bool Look(bool ours)                 // on the Guide's thread only, while no page is in the frame
+// ---- the program is read while the look is made and xam plays its opening animation; xam itself only starts behind that ----
+static const Page* g_earlyPage;
+static HANDLE volatile g_early;
+static volatile LONG g_earlyState;          // 0 nothing, 1 it is being read, 2 read
+static void EarlyRead(void*)
+{
+    HANDLE module = NULL;
+    if (LoadOwn(g_earlyPage->file, &module) >= 0) g_early = module;
+    __lwsync();
+    g_earlyState = 2;
+}
+static void EarlyStart(const Page* page)    // on the Guide's thread
+{
+    if (g_earlyState || (page == &kPages[0] && g_module)) return;
+    g_earlyPage = page;
+    g_earlyState = 1;
+    if (!Task(EarlyRead)) g_earlyState = 0;
+}
+static HANDLE EarlyTake()
+{
+    if (!g_earlyState) return NULL;
+    while (g_earlyState == 1) Sleep(5);
+    __lwsync();
+    HANDLE module = InterlockedExchangePointer((void* volatile*)&g_early, NULL);
+    g_earlyState = 0;
+    return module;
+}
+static void EarlyDrop()                     // nobody came for it: the opening failed before
+{
+    HANDLE module = EarlyTake();
+    if (module) XexUnloadImage(module);
+}
+static LONG LoadPage(const Page* page, HANDLE* module)      // on the loader's thread
+{
+    if (g_earlyPage != page) EarlyDrop();
+    else if ((*module = EarlyTake()) != NULL) return 0;
+    return LoadOwn(page->file, module);
+}
+
+static bool Look(bool ours, const Page* page = NULL)        // on the Guide's thread only, while no page is in the frame. page: is opened next
 {
     if (ours) {
         if (!g_framed) Memory(0xE9000016);
         if (SkinFile(true)) {
+            if (page) EarlyStart(page);     // behind the skin: the kernel loads one file at a time
             Skin(true);
             if (Reframe(true)) { Font(true); CardScore(true); Memory(0xE9000017); return true; }
         }
@@ -499,12 +539,13 @@ static void OpeningHook(void* hud, DWORD user)
 {
     BYTE* app = *(BYTE**)0x81AA20F4;
     g_opening = true;
+    EarlyDrop();
     if (*(DWORD*)0x81AA2100) {              // back to one that was saved: only the one that saved it can read it
         g_now = app ? Marked(app) : NULL;
-        Look(g_now != NULL);
+        Look(g_now != NULL, g_now);
     } else {
         g_now = app ? Find(app, *(const DWORD**)0x81AA20F8) : NULL;
-        if (!Look(g_now != NULL)) g_now = NULL;
+        if (!Look(g_now != NULL, g_now)) g_now = NULL;
         if (app) SetMark(app, g_now);
     }
     ((void (*)(void*, DWORD))0x81693E08)(hud, user);        // the gamer picture: of the new frame
@@ -519,6 +560,7 @@ static int ShowingHook(void* app, DWORD message, DWORD* a, DWORD* b)
 static void ClosedHook()
 {
     bool ours = g_framed;
+    EarlyDrop();
     Look(false);
     g_now = NULL;
     if (ours) ((void (*)(BOOL))0x8177E228)(TRUE);           // 948: XUI keeps up to 768 KB of pictures nobody uses (816C8328)
@@ -532,7 +574,7 @@ static bool GuideLoad()                     // on the loader's thread
 {
     if (g_module) return true;              // it refused to close
     HANDLE module = NULL;
-    LONG r = LoadOwn("guide", &module);
+    LONG r = LoadPage(&kPages[0], &module);
     LogNotify(0xE9000000, r, (DWORD)module);
     if (r < 0) return false;
     const Imports* head = Head(module);
@@ -612,6 +654,7 @@ static struct {
     HANDLE module;
     Proc proc;
     volatile bool open;
+    DWORD* room;                            // its parameters: it may keep the address
 } g_page;
 
 static int PageProc(DWORD message, DWORD* a, DWORD b)
@@ -620,10 +663,16 @@ static int PageProc(DWORD message, DWORD* a, DWORD b)
     if (!proc) return (int)0x80004005;
     if (message == 0x80000004) {
         const Page* page = g_now;
-        static DWORD room[ROOM];            // one page at a time; it may keep the address
-        memset(room, 0, sizeof(room));
         DWORD open[4] = { a[0], a[1], (DWORD)g_page.module, a[3] };
-        if (page && (a[0] & 1)) open[1] = (DWORD)page->open((const DWORD*)a[1], room);
+        if (page && (a[0] & 1)) {
+            if (!g_page.room && ((int (*)(DWORD, DWORD, DWORD**))0x816E67A0)(0, ROOM * 4, &g_page.room) < 0) {     // XamAlloc
+                g_page.room = NULL;
+                return (int)0x8007000E;
+            }
+            memset(g_page.room, 0, ROOM * 4);
+            open[1] = (DWORD)page->open((const DWORD*)a[1], g_page.room);
+            if (open[1] == (DWORD)No) return (int)0x80004005;       // changed its mind since Find(): 17559's opens
+        }
         g_page.open = true;                 // it may ask xam for things that answer with a message
         int r = Call(proc, message, open, b);
         if (r < 0) g_page.open = false;
@@ -653,6 +702,8 @@ static void PageGone(bool attached)         // before the module goes: its entry
 {
     HANDLE module = g_page.module;
     if (attached) Main(module, 0);
+    if (g_page.room) ((void (*)(void*))0x816E6AB0)(g_page.room);            // XMemFree
+    g_page.room = NULL;
     g_page.open = false;
     g_page.proc = NULL;
     g_page.module = NULL;
@@ -662,7 +713,7 @@ static void PageGone(bool attached)         // before the module goes: its entry
 static bool PageLoad(BYTE* app, const Page* page)           // on the loader's thread, a xam task: the module is the system's
 {
     HANDLE module = NULL;
-    LONG r = LoadOwn(page->file, &module);
+    LONG r = LoadPage(page, &module);
     LogNotify(0xE9000010, r, page - kPages);
     if (r < 0) return false;
     g_page.app = app;

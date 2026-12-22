@@ -101,8 +101,13 @@ def convert(files,name):           # {file: XUR5} -> {file: (XUR8, tree 9199, tr
     return out
 
 # ---------------------------------------------------------------- archives
+def trim(b):                       # pictures without the notes of the program that drew them (tEXt, pHYs): nothing reads those
+    if b[:4]!=b'\x89PNG': return b
+    p=8; o=b[:8]
+    while p<len(b): n=12+U('>I',b,p)[0]; o+=b'' if b[p+4:p+8] in(b'tEXt',b'pHYs') else b[p:p+n]; p+=n
+    return o
 def xzp(out):
-    D=[];n=0;dirs=b'';seen={}
+    out={f:trim(b) for f,b in out.items()}; D=[];n=0;dirs=b'';seen={}
     for f,b in out.items():
         if b not in seen: seen[b]=n; D.append(b); n+=len(b)
         e=f.encode('latin1'); dirs+=struct.pack('>IIB',len(b),seen[b],len(e))+e
@@ -346,7 +351,7 @@ def wanted(vis):                   # visual -> who asks first
     for o in load8(old['skin.xur'],cmp8.T('x17559','hud'))[0].kids:       # what the Guide's skin has now stays
         if ident(o) not in why: say('only in the Guide\'s present skin:',ident(o)); add(ident(o),'guide skin')
     return why,miss,old
-def hollow(base):                  # a module with nothing but a return-true
+def hollow(base):                  # a module with nothing but a return-true. One without any program locked the console up (with XBDM's list of modules)
     I=type('X',(),{})(); I.b=bytearray(0x3000); I.base=base; struct.pack_into('>II',I.b,0x1000,0x38600001,0x4E800020); I.end=0x2004; I.exports=[]; I.text=lambda:range(base+0x1000,base+0x1008,4); I.W=lambda a:U('>I',I.b,a-base)[0]
     I.sec=[('.rdata',0x400,0x100,0x40000040),('.pdata',0x600,8,0x40000040),('.text',0x1000,8,0x60000020),('.data',0x2000,4,0xC0000040)]; return pe(I)
 def skin(known,langs):

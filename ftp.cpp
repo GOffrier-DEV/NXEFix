@@ -2,7 +2,6 @@
 #include "plugin.h"
 #include <winsockx.h>
 #include <stdarg.h>
-#include <ppcintrinsics.h>
 
 #define SESSIONS   4
 #define XFER       (1024 * 1024)
@@ -413,8 +412,6 @@ struct Pipe
     volatile bool quit;     // download given up: the reader stops
     volatile bool failed;   // the file could not be written or read
     int len[SLOTS];         // 0 ends the stream
-    ULONGLONG disk;         // time base ticks spent on the file
-    ULONGLONG slowest;      // the longest single file operation
 };
 
 static DWORD WINAPI DiskThread(LPVOID arg)
@@ -426,7 +423,6 @@ static DWORD WINAPI DiskThread(LPVOID arg)
         int n = p.store ? p.len[i] : SLOT;
         if (p.store && !n) break;
         DWORD done = 0;
-        ULONGLONG t = __mftb();
         if (p.store) {
             // After a failure the blocks are still taken, so the receiver never waits for ever.
             if (!p.failed && (!WriteFile(p.file, p.buf + i * SLOT, n, &done, NULL) || done != (DWORD)n)) p.failed = true;
@@ -434,9 +430,6 @@ static DWORD WINAPI DiskThread(LPVOID arg)
             p.failed = true;
             done = 0;
         }
-        t = __mftb() - t;
-        p.disk += t;
-        if (t > p.slowest) p.slowest = t;
         if (!p.store) p.len[i] = done;
         ReleaseSemaphore(p.store ? p.empty : p.filled, 1, NULL);
         if (!p.store && !done) break;
@@ -491,9 +484,7 @@ static void Transfer(Session& s, const char* arg, bool store)
         ResumeThread(thread);
     }
     ok = thread != NULL;
-    // net is the time spent in the socket, for the 226 line. The time base runs at 50 MHz.
-    ULONGLONG net = 0, total = 0, gap = 0, t;
-    DWORD stalls = 0;       // socket waits over 100 ms
+    ULONGLONG total = 0;
     DWORD began = GetTickCount();
     for (int i = 0; thread; i = (i + 1) % SLOTS) {
         char* block = s.buf + i * SLOT;
@@ -502,12 +493,7 @@ static void Transfer(Session& s, const char* arg, bool store)
             // What arrived before an error is kept, for the client to resume.
             int have = 0, r = 1;
             while (have < SLOT && !p.failed) {
-                t = __mftb();
                 r = RecvData(s.data, block + have, SLOT - have);
-                t = __mftb() - t;
-                net += t;
-                if (t > gap) gap = t;
-                if (t > 5000000) ++stalls;
                 if (r <= 0) break;
                 have += r;
             }
@@ -527,12 +513,7 @@ static void Transfer(Session& s, const char* arg, bool store)
         } else {
             int n = p.len[i];
             if (!n) break;
-            t = __mftb();
             ok = !g_stop && SendData(s.data, block, n);
-            t = __mftb() - t;
-            net += t;
-            if (t > gap) gap = t;
-            if (t > 5000000) ++stalls;
             if (!ok) {
                 p.quit = true;
                 ReleaseSemaphore(p.empty, 1, NULL);
@@ -554,12 +535,8 @@ static void Transfer(Session& s, const char* arg, bool store)
     Close(s.data);
     if (LISTED) x.done = ok;
     if (!ok) { Reply(s, "426 Transfer aborted"); return; }
-    MEMORYSTATUS memory;
-    GlobalMemoryStatus(&memory);
-    char line[192];
-    Fmt(line, sizeof(line), "226 Done: %I64u KB in %u ms, disk %u ms (worst %u), net %u ms (worst %u, %u over 100), %u KB free",
-        total / 1024, GetTickCount() - began, (DWORD)(p.disk / 50000), (DWORD)(p.slowest / 50000),
-        (DWORD)(net / 50000), (DWORD)(gap / 50000), stalls, (DWORD)(memory.dwAvailPhys / 1024));
+    char line[64];
+    Fmt(line, sizeof(line), "226 Done: %I64u KB in %u ms", total / 1024, GetTickCount() - began);
     Reply(s, line);
 }
 
@@ -694,6 +671,7 @@ const char* FtpStart(char* ip)
     memset(g_thread, 0, sizeof(g_thread));
     g_listen = INVALID_SOCKET;
     g_net = false;
+    g_mounted = 0;
     g_stop = 0;
     g_xferN = 0;
     g_clients = 0;

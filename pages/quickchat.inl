@@ -10,32 +10,6 @@ static DWORD TextPadLight(DWORD user, DWORD state, BOOL)
     return set ? ((DWORD (*)(DWORD, DWORD))set)(user, state) : 0;      // XInputdSetTextMessengerIndicator
 }
 
-// 574, 575 (8192A450, 8192A530; 537 and 538 kept their arguments): profile setting 1004003D, "is the Windows Live ID password saved"
-#define DASHBOARD 0xFFFE07D1
-#define SETTING   0x1004003D
-static int GetPasswordSaved(DWORD user, DWORD* value)
-{
-    __declspec(align(8)) DWORD result[12];          // {count, settings, one setting of 40 bytes}
-    DWORD id = SETTING, size = sizeof(result);
-    result[0] = 0;
-    int r = ((int (*)(DWORD, DWORD, DWORD, const void*, DWORD, const DWORD*, DWORD*, void*, void*))0x816B1F28)
-        (DASHBOARD, user, 0, NULL, 1, &id, &size, result, NULL);
-    if (r) return r > 0 ? (r & 0xFFFF) | 0x80070000 : r;
-    if (result[0] != 1 || result[6] != SETTING || result[2] == 0 || result[2] == 3 || *(BYTE*)&result[8] != 1) return (int)0x80004005;
-    *value = result[10];
-    return 0;
-}
-static int SetPasswordSaved(DWORD user, DWORD value)
-{
-    __declspec(align(8)) DWORD setting[10] = { 0 };
-    setting[2] = user;
-    setting[4] = SETTING;
-    *(BYTE*)&setting[6] = 1;
-    setting[8] = value;
-    int r = ((int (*)(DWORD, DWORD, DWORD, const void*, void*))0x816B1968)(DASHBOARD, user, 1, setting, NULL);
-    return r > 0 ? (r & 0xFFFF) | 0x80070000 : r;
-}
-
 // 572 has other arguments now (user, on or off, overlapped): 9199's password would be taken for the overlapped.
 // Windows Live IDs can't be stored this way any more.
 static int SaveCredentials(DWORD, const WCHAR*, const WCHAR*, void*) { return (int)0x80004005; }

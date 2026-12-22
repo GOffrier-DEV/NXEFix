@@ -17,6 +17,32 @@ static int SendMessage28(HANDLE object, PageMessage* m)
     m->dataSize = 8;
     return r;
 }
+// 550, 574, 575 of 9199 (8192A450, 8192A530; 537 and 538 kept their arguments): a DWORD setting of a profile
+static int GetSetting(DWORD user, DWORD id, DWORD* value)
+{
+    __declspec(align(8)) DWORD result[12];          // {count, settings, one setting of 40 bytes}
+    DWORD size = sizeof(result);
+    result[0] = 0;
+    int r = ((int (*)(DWORD, DWORD, DWORD, const void*, DWORD, const DWORD*, DWORD*, void*, void*))0x816B1F28)
+        (0xFFFE07D1, user, 0, NULL, 1, &id, &size, result, NULL);
+    if (r) return r > 0 ? (r & 0xFFFF) | 0x80070000 : r;
+    if (result[0] != 1 || result[6] != id || result[2] == 0 || result[2] == 3 || *(BYTE*)&result[8] != 1) return (int)0x80004005;
+    *value = result[10];
+    return 0;
+}
+static int SetSetting(DWORD user, DWORD id, DWORD value)
+{
+    __declspec(align(8)) DWORD setting[10] = { 0 };
+    setting[2] = user;
+    setting[4] = id;
+    *(BYTE*)&setting[6] = 1;                        // XUSER_DATA_TYPE_INT32
+    setting[8] = value;
+    int r = ((int (*)(DWORD, DWORD, DWORD, const void*, void*))0x816B1968)(0xFFFE07D1, user, 1, setting, NULL);
+    return r > 0 ? (r & 0xFFFF) | 0x80070000 : r;
+}
+// 574, 575: "is the Windows Live ID password saved"
+static int GetPasswordSaved(DWORD user, DWORD* value) { return GetSetting(user, 0x1004003D, value); }
+static int SetPasswordSaved(DWORD user, DWORD value) { return SetSetting(user, 0x1004003D, value); }
 // The avatar programs are not packages with these names any more. createprofile and signin of 17559 ask for the size of
 // Guide.AvatarMiniCreator.xex and call XamLaunchAvatarEditor. The launch data is the same: 'EPIX', user, 0, page (128 letters,
 // "Marketplace" from the Guide's Avatar Marketplace, else none).

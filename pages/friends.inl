@@ -44,16 +44,6 @@ static int PartyInvite(DWORD user, const ULONGLONG* xuids, DWORD count, const WC
 // ---- calls that are gone ----
 static int NoTitleKey(ULONGLONG*, BYTE*) { return 0; }      // 467: a session's id and key; the page makes random ones unless this is 4 (9010D850)
 
-static bool Setting(DWORD user, DWORD id, DWORD* value)     // as 9199's xam did it for 550 and 574: a DWORD setting of the profile
-{
-    DWORD buffer[12], size = sizeof(buffer);
-    memset(buffer, 0, sizeof(buffer));
-    int r = ((int (*)(DWORD, DWORD, DWORD, const ULONGLONG*, DWORD, const DWORD*, DWORD*, void*, void*))0x816B1F28)
-        (0xFFFE07D1, user, 0, NULL, 1, &id, &size, buffer, NULL);
-    if (r || buffer[0] != 1 || buffer[6] != id || buffer[2] == 0 || buffer[2] == 3 || *(BYTE*)&buffer[8] != 1) return false;
-    *value = buffer[10];
-    return true;
-}
 static struct { ULONGLONG xuid; bool known, on; } g_messenger[4];       // xam kept it with the user
 static bool Messenger(DWORD user, bool** known, bool** on)
 {
@@ -70,7 +60,7 @@ static int GetMessengerSignIn(DWORD user)                   // 550, setting 1004
     if (!Messenger(user, &known, &on)) return 0;
     if (!*known) {
         DWORD value = 0;
-        *on = Setting(user, 0x1004003E, &value) && (value & 1);
+        *on = !GetSetting(user, 0x1004003E, &value) && (value & 1);
         *known = true;
     }
     return *on;
@@ -80,20 +70,10 @@ static int SetMessengerSignIn(DWORD user, DWORD value)      // 549
     bool *known, *on;
     if (!Messenger(user, &known, &on)) return 0;
     if (*known && *on == (value != 0)) return 0;
-    DWORD setting[10];
-    memset(setting, 0, sizeof(setting));
-    setting[2] = user;
-    setting[4] = 0x1004003E;
-    *(BYTE*)&setting[6] = 1;                                // XUSER_DATA_TYPE_INT32
-    setting[8] = value;
-    ((int (*)(DWORD, DWORD, DWORD, const void*, void*))0x816B1968)(0xFFFE07D1, user, 1, setting, NULL);
+    SetSetting(user, 0x1004003E, value);
     *known = true;
     *on = (value & 1) != 0;
     return 0;
-}
-static int GetMessengerSignUp(DWORD user, DWORD* value)     // 574, setting 1004003D
-{
-    return Setting(user, 0x1004003D, value) ? 0 : (int)0x80004005;
 }
 static int GetReminders(DWORD, void*, DWORD* count) { if (count) *count = 0; return 1168; }     // 1400: xam's reminder manager is gone
 static int NoReminder(DWORD, const void*) { return 1168; }                                      // 1402 set, 1403 delete
@@ -112,7 +92,7 @@ static int VisualCreate(const WCHAR* name, const WCHAR* prefix, HANDLE* visual) 
 
 static const Shim kFriends[] = {
     { 467, (void*)NoTitleKey }, { 549, (void*)SetMessengerSignIn }, { 550, (void*)GetMessengerSignIn }, { 572, (void*)SaveLiveId },
-    { 574, (void*)GetMessengerSignUp }, { 787, (void*)JoinById }, { 930, (void*)VisualCreate },
+    { 574, (void*)GetPasswordSaved }, { 787, (void*)JoinById }, { 930, (void*)VisualCreate },
     { 1400, (void*)GetReminders }, { 1402, (void*)NoReminder }, { 1403, (void*)NoReminder },
     { 2814, (void*)PartyInvite }, { 2815, (void*)PartyList }, { 2823, (void*)PartyListInternal }, { 2825, (void*)PartyJoinable },
     { 2831, (void*)PartyState }, { 2840, (void*)PartyAccess },

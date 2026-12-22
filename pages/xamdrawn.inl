@@ -21,7 +21,7 @@ static const struct { BYTE type, image; } kToastTypes[] = {         // xam 9199 
     { 56, 18 }, { 57, 18 }, { 58, 18 }, { 59, 16 }, { 60, 19 }, { 61, 18 }, { 62, 14 },
 };
 static const WORD kToastTexts[] = { 63, 117, 118, 112, 288, 131, 73, 133, 129, 128, 132, 134, 130, 65, 151 };     // 17559's numbers, in Toast.xus' order
-static WCHAR g_toastPaths[COUNT(kToastImages)][64];
+static WCHAR g_toastPaths[COUNT(kToastImages)][52];     // "section://XXXXXXXX,toast#fileComplaint_hamr1_32.png"
 static DWORD g_toastWas[TOAST_COUNT];
 static bool g_toasts;                       // 9199's now
 static bool g_toastFont;                    // the typeface is 9199's for a toast alone: ToastStep puts it back
@@ -33,7 +33,7 @@ static void ToastLook(bool ours)            // on xam's toast thread only
         DWORD* entry = (DWORD*)(TOASTS + 16 * i);
         for (int k = 0; k < COUNT(kToastTypes); k++) if (kToastTypes[k].type == entry[0]) {
             WCHAR* path = g_toastPaths[kToastTypes[k].image];
-            if (!path[0]) DynamicLocator(0, g_toastModule, L"toast", kToastImages[kToastTypes[k].image], path, 64);
+            if (!path[0]) DynamicLocator(0, g_toastModule, L"toast", kToastImages[kToastTypes[k].image], path, 52);
             if (!g_toastWas[i]) g_toastWas[i] = entry[1];
             XamPut((DWORD)(entry + 1), ours ? (DWORD)path : g_toastWas[i]);
         }

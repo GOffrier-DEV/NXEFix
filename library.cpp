@@ -15,6 +15,8 @@ extern "C" {
     void __cdecl free(void*);
     void* __cdecl realloc(void*, size_t);
     LONG MmQueryStatistics(DWORD* statistics);
+    void KeEnterCriticalRegion();           // a game that starts doesn't end this thread before KeLeaveCriticalRegion
+    void KeLeaveCriticalRegion();
 }
 // Pages of the system's pool, for what must still be there in the next title: the index, and the lists of songs that play on.
 // spare: free pages that must be left. free() takes these too.
@@ -27,7 +29,7 @@ static void* PageAlloc(DWORD size, DWORD spare)
     *(DWORD*)p = size;                      // as malloc() does
     return p + 16;
 }
-#define INDEX_SPARE 640                     // the 9199 Guide wants up to 457 in a game (pages/games.inl), its Friends more
+#define INDEX_SPARE 640                     // the 9199 Guide wants up to 517 in a game (pages/games.inl), its Friends more
 #define LIST_SPARE  128
 typedef unsigned short U16;
 
@@ -48,55 +50,63 @@ static bool Same(const U16* a, const U16* b) { return !((int (*)(const U16*, con
 // ---- the index ----
 #define MOST 25000                          // what the dash's play list holds
 enum { ALBUM, ARTIST, GENRE, KINDS };       // item types 3, 4, 5 in xam
+typedef DWORD Text;                         // a string of an Index: number of its block * 4096 + where in it. Never 0
 struct Group {
-    const U16* name;
-    const U16* artist;                      // albums: the album's artist
+    Text name;
+    Text artist;                            // albums: the album's artist
     DWORD hash;                             // of the name, see NameHash
     DWORD stock;                            // record id of the same thing in the database, or NONE
     int parent;                             // albums: artist group, -1 none
     int genre;
 };
 struct Song {
-    const char* path;                       // UTF-8, relative to Music
-    const U16 *title, *performer;
-    DWORD hash, size, time, ms;
+    Text folder, name;                      // UTF-8: "Artist\\Album\\" relative to Music; "file.mp3", 0, the title, 0
+    Text performer;
+    DWORD stamp, ms;
     U16 track, format;
-    int in[KINDS];                          // groups, -1 none
+    U16 in[KINDS];                          // groups, NOGROUP none
 };
-// A scan makes the index in the dash's memory, where there is plenty. A game ends that, so the index is then read back from the
-// saved file into the system's pages, exactly as large as needed. A library that is too big for those stays in the dash's memory:
-// it is there in the dash as always, and not in games.
+#define NOGROUP 0xFFFF
+// A scan makes the index in the dash's memory, where there is plenty. A game ends that, so a copy goes into the system's pages, exactly
+// as large as needed. A library that is too big for those stays in the dash's memory: it is there in the dash as always, and not in games.
 struct Index {
     volatile LONG refs;
-    bool pages;
+    bool pages;                             // the copy: all but the blocks is in one piece with this
     DWORD generation;
     Song* songs;
     int count, room;
     Group* groups[KINDS];
     int groupCount[KINDS], groupRoom[KINDS];
     bool linked[KINDS];                     // Group::stock is filled in
-    BYTE* block;                            // strings: a chain of blocks
-    DWORD used;
+    BYTE** blocks;                          // strings
+    int blockCount, blockRoom;
+    DWORD used;                             // of the last block
+    DWORD* shared;                          // while it is made: hash and Text of the strings that many songs have
+    int sharedCount, sharedRoom;
 };
-#define BLOCK 0x3FF0                        // with PageAlloc's 16 bytes: four pages
+#define BLOCK 0xFF0                         // with PageAlloc's 16 bytes: a page
 static Index* volatile g_index;
 static volatile LONG g_lock, g_scanning;
 static volatile DWORD g_scanTick;
 static volatile bool g_databaseChanged;
 static bool g_kept;                         // g_index is in the system's pages
 static volatile DWORD g_dashes;             // counts LibraryReset
-// What a scan has in the system's pages, for LibraryReset: starting a game ends its thread anywhere. The rest goes with the title's memory
-static Index *volatile g_loading, *volatile g_held;
+static Index* volatile g_held[4];           // references of the title's threads, for LibraryReset: starting a game ends them. The rest goes with its memory
 static bool Kept(const void* p) { return (DWORD)p >= 0xA0000000; }
 
-static void Lock()   { while (InterlockedCompareExchange(&g_lock, 1, 0)) Sleep(0); }
-static void Unlock() { InterlockedExchange(&g_lock, 0); }
+// A title's threads are ended by an APC: not while they have the lock, or the player and the Guide would wait for it in the next title
+static void Lock()   { KeEnterCriticalRegion(); while (InterlockedCompareExchange(&g_lock, 1, 0)) Sleep(0); }
+static void Unlock() { InterlockedExchange(&g_lock, 0); KeLeaveCriticalRegion(); }
 static void Put(Index* x)
 {
     if (!x || InterlockedDecrement(&x->refs)) return;
-    for (BYTE* b = x->block; b; ) { BYTE* next = *(BYTE**)b; free(b); b = next; }
-    for (int k = 0; k < KINDS; k++) free(x->groups[k]);
-    free(x->songs);
+    for (int i = 0; i < x->blockCount; i++) free(x->blocks[i]);
+    if (!x->pages) {
+        for (int k = 0; k < KINDS; k++) free(x->groups[k]);
+        free(x->songs);
+        free(x->blocks);
+        free(x->shared);
+    }
     free(x);
 }
 static Index* Grab()
@@ -108,31 +118,26 @@ static Index* Grab()
     return x;
 }
 
-static void* Room(const Index* x, DWORD size) { return x->pages ? PageAlloc(size, INDEX_SPARE) : malloc(size); }
-static void* Keep(Index* x, const void* p, DWORD size)      // NULL: no memory
+// Grab and Put for a function that takes its time
+static Index* Hold()
 {
-    size = (size + 3) & ~3;
-    if (!x->block || x->used + size > BLOCK) {
-        BYTE* b = (BYTE*)Room(x, BLOCK);
-        if (!b) return NULL;
-        *(BYTE**)b = x->block;
-        x->block = b;
-        x->used = 4;
-    }
-    BYTE* to = x->block + x->used;
-    x->used += size;
-    memcpy(to, p, size);
-    return to;
+    KeEnterCriticalRegion();
+    Index* x = Grab();
+    if (x && KeGetCurrentProcessType() == 1)
+        for (int i = 0; i < 4 && InterlockedCompareExchange((volatile LONG*)&g_held[i], (LONG)x, 0); i++) ;
+    KeLeaveCriticalRegion();
+    return x;
 }
-static const U16* KeepText(Index* x, const U16* s)
+static void Release(Index* x, bool put = true)      // put false: the reference goes on elsewhere; in a critical region
 {
-    U16 t[40];
-    int n = 0;
-    while (n < 39 && s[n]) { t[n] = s[n]; n++; }
-    t[n] = 0;
-    return (const U16*)Keep(x, t, (n + 1) * 2);
+    KeEnterCriticalRegion();
+    if (x && KeGetCurrentProcessType() == 1)
+        for (int i = 0; i < 4 && InterlockedCompareExchange((volatile LONG*)&g_held[i], 0, (LONG)x) != (LONG)x; i++) ;
+    if (put) Put(x);
+    KeLeaveCriticalRegion();
 }
-static bool Grow(void** list, int* room, int count, int size)      // of an index that is being made: never in pages
+
+static bool Grow(void** list, int* room, int count, int size)
 {
     if (count < *room) return true;
     int n = *room ? *room * 2 : 64;
@@ -140,6 +145,86 @@ static bool Grow(void** list, int* room, int count, int size)      // of an inde
     if (!p) return false;
     *list = p;
     *room = n;
+    return true;
+}
+static const char* Utf8(const Index* x, Text t) { return (const char*)x->blocks[t >> 12] + (t & 0xFFF); }
+static const U16* Wide(const Index* x, Text t)  { return (const U16*)Utf8(x, t); }
+static char* Keep(Index* x, DWORD size, int align, Text* t)     // room for a string; NULL: no memory
+{
+    DWORD at = (x->used + align - 1) & ~(align - 1);
+    if (!x->blockCount || at + size > BLOCK) {
+        if (!Grow((void**)&x->blocks, &x->blockRoom, x->blockCount, 4)) return NULL;
+        BYTE* b = (BYTE*)malloc(BLOCK);
+        if (!b) return NULL;
+        x->blocks[x->blockCount++] = b;
+        at = 2;
+    }
+    x->used = at + size;
+    *t = ((DWORD)(x->blockCount - 1) << 12) | at;
+    return (char*)x->blocks[x->blockCount - 1] + at;
+}
+static Text Share(Index* x, const void* p, DWORD size)      // with its 0; the same one again for the same bytes. 0: no memory
+{
+    DWORD hash = 0x811C9DC6, i;
+    Text t;
+    for (i = 0; i < size; i++) hash = (hash ^ ((const BYTE*)p)[i]) * 0x01000193;
+    if (x->sharedCount * 2 >= x->sharedRoom) {
+        int n = x->sharedRoom ? x->sharedRoom * 2 : 256;
+        DWORD* to = (DWORD*)malloc(n * 8);
+        if (!to) return 0;
+        memset(to, 0, n * 8);
+        for (int k = 0; k < x->sharedRoom; k++) {
+            const DWORD* e = x->shared + k * 2;
+            if (!e[1]) continue;
+            for (i = e[0] & (n - 1); to[i * 2 + 1]; ) i = (i + 1) & (n - 1);
+            to[i * 2] = e[0];
+            to[i * 2 + 1] = e[1];
+        }
+        free(x->shared);
+        x->shared = to;
+        x->sharedRoom = n;
+    }
+    for (i = hash & (x->sharedRoom - 1); (t = x->shared[i * 2 + 1]) != 0; i = (i + 1) & (x->sharedRoom - 1))
+        if (x->shared[i * 2] == hash && (t & 0xFFF) + size <= BLOCK && !memcmp(Utf8(x, t), p, size)) return t;
+    char* to = Keep(x, size, 2, &t);
+    if (!to) return 0;
+    memcpy(to, p, size);
+    x->shared[i * 2] = hash;
+    x->shared[i * 2 + 1] = t;
+    x->sharedCount++;
+    return t;
+}
+static Text ShareText(Index* x, const U16* s)
+{
+    U16 t[40];
+    int n = 0;
+    while (n < 39 && s[n]) { t[n] = s[n]; n++; }
+    t[n] = 0;
+    return Share(x, t, (n + 1) * 2);
+}
+static bool KeepPath(Index* x, Song& s, const char* path, const U16* title)
+{
+    const char* name = path;
+    for (const char* p = path; *p; p++) if (*p == '\\') name = p + 1;
+    char folder[300], text[40 * 3], *to = text;
+    DWORD n = (DWORD)(name - path), length = (DWORD)strlen(name) + 1;
+    memcpy(folder, path, n);
+    folder[n] = 0;
+    for (int i = 0; i < 39 && title[i]; i++) {
+        DWORD c = title[i];
+        if (c < 0x80) *to++ = (char)c;
+        else {
+            if (c < 0x800) *to++ = (char)(0xC0 | (c >> 6));
+            else { *to++ = (char)(0xE0 | (c >> 12)); *to++ = (char)(0x80 | ((c >> 6) & 63)); }
+            *to++ = (char)(0x80 | (c & 63));
+        }
+    }
+    *to++ = 0;
+    if ((s.folder = Share(x, folder, n + 1)) == 0) return false;
+    char* at = Keep(x, length + (DWORD)(to - text), 1, &s.name);
+    if (!at) return false;
+    memcpy(at, name, length);
+    memcpy(at + length, text, to - text);
     return true;
 }
 
@@ -156,14 +241,14 @@ static int FindGroup(Index* x, int kind, const U16* name, const U16* artist)
     DWORD hash = NameHash(name);
     for (i = n - 1; i >= 0; i--) {
         const Group& g = x->groups[kind][i];
-        if (g.hash == hash && Same(g.name, name) && (kind != ALBUM || Same(g.artist, artist))) return i;
+        if (g.hash == hash && Same(Wide(x, g.name), name) && (kind != ALBUM || Same(Wide(x, g.artist), artist))) return i;
     }
     if (!Grow((void**)&x->groups[kind], &x->groupRoom[kind], n, sizeof(Group))) return -1;
     Group& g = x->groups[kind][n];
     memset(&g, 0, sizeof(g));
     g.hash = hash;
-    g.name = KeepText(x, name);
-    g.artist = kind == ALBUM ? KeepText(x, artist) : g.name;
+    g.name = ShareText(x, name);
+    g.artist = kind == ALBUM ? ShareText(x, artist) : g.name;
     g.stock = NONE;
     g.parent = g.genre = -1;
     if (!g.name || !g.artist) return -1;
@@ -189,6 +274,25 @@ static bool ToWide(const char* s, WCHAR* to, int room)      // false: not UTF-8 
     to[k] = 0;
     return true;
 }
+static char* PathOf(const Index* x, const Song& s, char* to)    // 300 characters, as in Scan
+{
+    strcpy(to, Utf8(x, s.folder));
+    strcat(to, Utf8(x, s.name));
+    return to;
+}
+static const U16* TitleOf(const Index* x, const Song& s, U16* to)       // 40 characters
+{
+    const char* name = Utf8(x, s.name);
+    ToWide(name + strlen(name) + 1, (WCHAR*)to, 40);
+    return to;
+}
+static DWORD PathHash(const char* s)
+{
+    DWORD h = 0x811C9DC6;
+    while (*s) h = (h ^ (BYTE)*s++) * 0x01000193;
+    return h;
+}
+static DWORD Stamp(DWORD size, DWORD time) { return size ^ time * 0x01000193; }     // of a file, to see that it changed; (stamp, 0) gives stamp
 
 struct Scan {
     Index *x, *old;                         // x NULL: only looks whether old still holds
@@ -212,18 +316,20 @@ static bool HashOld(Scan& s)
     memset(s.table, 0, n * 4);
     s.tableMask = n - 1;
     for (int i = 0; i < s.old->count; i++) {
-        DWORD at = s.old->songs[i].hash & s.tableMask;
+        char path[300];
+        DWORD at = PathHash(PathOf(s.old, s.old->songs[i], path)) & s.tableMask;
         while (s.table[at]) at = (at + 1) & s.tableMask;
         s.table[at] = i + 1;
     }
     return true;
 }
-static const Song* FindOld(const Scan& s, const Song& n, const char* path)      // the same file, unchanged
+static const Song* FindOld(const Scan& s, DWORD stamp, const char* path)        // the same file, unchanged
 {
     if (!s.table) return NULL;
-    for (DWORD at = n.hash & s.tableMask; s.table[at]; at = (at + 1) & s.tableMask) {
+    for (DWORD at = PathHash(path) & s.tableMask; s.table[at]; at = (at + 1) & s.tableMask) {
         const Song& o = s.old->songs[s.table[at] - 1];
-        if (o.hash == n.hash && o.size == n.size && o.time == n.time && !strcmp(o.path, path)) return &o;
+        char was[300];
+        if (o.stamp == stamp && !strcmp(PathOf(s.old, o, was), path)) return &o;
     }
     return NULL;
 }
@@ -238,31 +344,27 @@ static void AddFile(Scan& s, const WIN32_FIND_DATAA& fd)
     if (!(MusicType(name) & 0xC)) return;                   // MP3, WMA and ours
     Song n;
     memset(&n, 0, sizeof(n));
-    n.size = fd.nFileSizeLow;
-    n.time = fd.ftLastWriteTime.dwLowDateTime ^ fd.ftLastWriteTime.dwHighDateTime;
-    n.hash = 0x811C9DC6;
-    DWORD length = 0;
-    for (; rel[length]; length++) n.hash = (n.hash ^ (BYTE)rel[length]) * 0x01000193;
+    n.stamp = Stamp(fd.nFileSizeLow, fd.ftLastWriteTime.dwLowDateTime ^ fd.ftLastWriteTime.dwHighDateTime);
+    const Song* same = FindOld(s, n.stamp, rel);
+    if (++s.seen > MOST) return;
+    if (!x) { if (!same) s.changed = true; return; }
 
     U16 *title = (U16*)(s.song + 572), *performer = (U16*)(s.song + 652), *album = (U16*)(s.song + 732),
         *albumArtist = (U16*)(s.song + 812), *genre = (U16*)(s.song + 892);
     memset(s.song, 0, sizeof(s.song));
-    const Song* same = FindOld(s, n, rel);
-    if (++s.seen > MOST) return;
-    if (!x) { if (!same) s.changed = true; return; }
     if (!Grow((void**)&x->songs, &x->room, x->count, sizeof(Song))) { s.failed = true; return; }
     if (same) {                             // unchanged: the tags are known
         n.ms = same->ms;
         n.track = same->track;
         n.format = same->format;
-        lstrcpynW((WCHAR*)title, (const WCHAR*)same->title, 40);
-        lstrcpynW((WCHAR*)performer, (const WCHAR*)same->performer, 40);
-        if (same->in[ALBUM] >= 0) {
+        TitleOf(s.old, *same, title);
+        lstrcpynW((WCHAR*)performer, (const WCHAR*)Wide(s.old, same->performer), 40);
+        if (same->in[ALBUM] != NOGROUP) {
             const Group& g = s.old->groups[ALBUM][same->in[ALBUM]];
-            lstrcpynW((WCHAR*)album, (const WCHAR*)g.name, 40);
-            lstrcpynW((WCHAR*)albumArtist, (const WCHAR*)g.artist, 40);
-        } else if (same->in[ARTIST] >= 0) lstrcpynW((WCHAR*)albumArtist, (const WCHAR*)s.old->groups[ARTIST][same->in[ARTIST]].name, 40);
-        if (same->in[GENRE] >= 0) lstrcpynW((WCHAR*)genre, (const WCHAR*)s.old->groups[GENRE][same->in[GENRE]].name, 40);
+            lstrcpynW((WCHAR*)album, (const WCHAR*)Wide(s.old, g.name), 40);
+            lstrcpynW((WCHAR*)albumArtist, (const WCHAR*)Wide(s.old, g.artist), 40);
+        } else if (same->in[ARTIST] != NOGROUP) lstrcpynW((WCHAR*)albumArtist, (const WCHAR*)Wide(s.old, s.old->groups[ARTIST][same->in[ARTIST]].name), 40);
+        if (same->in[GENRE] != NOGROUP) lstrcpynW((WCHAR*)genre, (const WCHAR*)Wide(s.old, s.old->groups[GENRE][same->in[GENRE]].name), 40);
     } else {
         MusicInfo(s.wide, s.song);
         n.ms = *(DWORD*)(s.song + 976);
@@ -286,18 +388,17 @@ static void AddFile(Scan& s, const WIN32_FIND_DATAA& fd)
         if (!albumArtist[0]) memcpy(albumArtist, performer, 80);
         if (!title[0]) lstrcpynW((WCHAR*)title, name, 40);
     }
-    n.path = (const char*)Keep(x, rel, length + 1);
-    n.title = KeepText(x, title);
-    n.performer = KeepText(x, performer);
-    if (!n.path || !n.title || !n.performer) { s.failed = true; return; }
-    n.in[ARTIST] = FindGroup(x, ARTIST, albumArtist, albumArtist);
-    n.in[ALBUM] = FindGroup(x, ALBUM, album, albumArtist);
-    n.in[GENRE] = FindGroup(x, GENRE, genre, genre);
-    if ((n.in[ARTIST] < 0 && albumArtist[0]) || (n.in[ALBUM] < 0 && album[0]) || (n.in[GENRE] < 0 && genre[0])) { s.failed = true; return; }
-    if (n.in[ALBUM] >= 0) {
-        Group& g = x->groups[ALBUM][n.in[ALBUM]];
-        g.parent = n.in[ARTIST];
-        if (g.genre < 0) g.genre = n.in[GENRE];
+    n.performer = ShareText(x, performer);
+    if (!n.performer || !KeepPath(x, n, rel, title)) { s.failed = true; return; }
+    const int artist = FindGroup(x, ARTIST, albumArtist, albumArtist), in = FindGroup(x, ALBUM, album, albumArtist), of = FindGroup(x, GENRE, genre, genre);
+    if ((artist < 0 && albumArtist[0]) || (in < 0 && album[0]) || (of < 0 && genre[0])) { s.failed = true; return; }
+    n.in[ARTIST] = (U16)artist;             // -1: NOGROUP
+    n.in[ALBUM] = (U16)in;
+    n.in[GENRE] = (U16)of;
+    if (in >= 0) {
+        Group& g = x->groups[ALBUM][in];
+        g.parent = artist;
+        if (g.genre < 0) g.genre = of;
     }
     x->songs[x->count++] = n;
 }
@@ -334,13 +435,17 @@ static void Sort(const Index* x, int kind, int* v, int n, Order order)
 static int ByName(const Index* x, int kind, int a, int b)
 {
     const Group &g = x->groups[kind][a], &h = x->groups[kind][b];
-    int r = Cmp(g.name, h.name);
-    return r ? r : kind == ALBUM ? (r = Cmp(g.artist, h.artist)) != 0 ? r : a - b : a - b;
+    int r = Cmp(Wide(x, g.name), Wide(x, h.name));
+    return r ? r : kind == ALBUM ? (r = Cmp(Wide(x, g.artist), Wide(x, h.artist))) != 0 ? r : a - b : a - b;
 }
 static int ByTitle(const Index* x, int, int a, int b)
 {
-    int r = Cmp(x->songs[a].title, x->songs[b].title);
-    return r ? r : strcmp(x->songs[a].path, x->songs[b].path);
+    const Song &s = x->songs[a], &t = x->songs[b];
+    U16 u[40], v[40];
+    int r = Cmp(TitleOf(x, s, u), TitleOf(x, t, v));
+    if (r) return r;
+    char p[300], q[300];
+    return strcmp(PathOf(x, s, p), PathOf(x, t, q));
 }
 static DWORD TrackKey(DWORD track) { return track ? track : 0xFFFF; }
 static int ByTrack(const Index* x, int, int a, int b)       // songs of one album; a and b are in title order
@@ -350,7 +455,7 @@ static int ByTrack(const Index* x, int, int a, int b)       // songs of one albu
 }
 static int ByAlbum(const Index* x, int, int a, int b)       // albums are in name order
 {
-    int r = (DWORD)x->songs[a].in[ALBUM] < (DWORD)x->songs[b].in[ALBUM] ? -1 : x->songs[a].in[ALBUM] != x->songs[b].in[ALBUM];
+    int r = (int)x->songs[a].in[ALBUM] - (int)x->songs[b].in[ALBUM];
     return r ? r : ByTrack(x, 0, a, b);
 }
 
@@ -369,7 +474,7 @@ static bool Arrange(Index* x)               // groups by name, songs by title
         Group* g = (Group*)sorted;
         for (i = 0; i < n; i++) { g[i] = x->groups[k][v[i]]; to[v[i]] = i; }
         memcpy(x->groups[k], g, n * sizeof(Group));
-        for (i = 0; i < x->count; i++) if (x->songs[i].in[k] >= 0) x->songs[i].in[k] = to[x->songs[i].in[k]];
+        for (i = 0; i < x->count; i++) if (x->songs[i].in[k] != NOGROUP) x->songs[i].in[k] = (U16)to[x->songs[i].in[k]];
         for (i = 0; k != ALBUM && i < x->groupCount[ALBUM]; i++) {
             int& up = k == ARTIST ? x->groups[ALBUM][i].parent : x->groups[ALBUM][i].genre;
             if (up >= 0) up = to[up];
@@ -431,14 +536,19 @@ static void PutText(File& f, const U16* s)
     Put(f, &n, 2);
     Put(f, s, n * 2);
 }
-static const U16* GetText(File& f, Index* x)
+static void ReadText(File& f, U16* t)
 {
-    U16 n = 0, t[40];
+    U16 n = 0;
     Get(f, &n, 2);
     if (n > 39) { f.bad = true; n = 0; }
     Get(f, t, n * 2);
     t[n] = 0;
-    const U16* s = KeepText(x, t);
+}
+static Text GetText(File& f, Index* x)
+{
+    U16 t[40];
+    ReadText(f, t);
+    Text s = ShareText(x, t);
     if (!s) f.bad = true;
     return s;
 }
@@ -459,20 +569,23 @@ static bool Save(const Index* x)
             for (i = 0; i < x->groupCount[k]; i++) {
                 const Group& g = x->groups[k][i];
                 int up[2] = { g.parent, g.genre };
-                PutText(*f, g.name);
-                PutText(*f, g.artist);
+                PutText(*f, Wide(x, g.name));
+                PutText(*f, Wide(x, g.artist));
                 Put(*f, up, sizeof(up));
             }
         for (i = 0; i < x->count; i++) {
             const Song& s = x->songs[i];
-            U16 n = (U16)strlen(s.path);
-            DWORD v[5] = { s.hash, s.size, s.time, s.ms, ((DWORD)s.track << 16) | s.format };
+            char path[300];
+            U16 n = (U16)strlen(PathOf(x, s, path)), title[40];
+            DWORD v[5] = { PathHash(path), s.stamp, 0, s.ms, ((DWORD)s.track << 16) | s.format };
+            int in[KINDS];
+            for (k = 0; k < KINDS; k++) in[k] = s.in[k] == NOGROUP ? -1 : s.in[k];
             Put(*f, &n, 2);
-            Put(*f, s.path, n);
-            PutText(*f, s.title);
-            PutText(*f, s.performer);
+            Put(*f, path, n);
+            PutText(*f, TitleOf(x, s, title));
+            PutText(*f, Wide(x, s.performer));
             Put(*f, v, sizeof(v));
-            Put(*f, s.in, sizeof(s.in));
+            Put(*f, in, sizeof(in));
         }
         DWORD sum = f->sum, done;
         Put(*f, &sum, 4);
@@ -488,35 +601,70 @@ static bool Save(const Index* x)
     return ok;
 }
 
-static Index* NewIndex(bool pages)
+static Index* NewIndex()
 {
-    Index* x = (Index*)(pages ? PageAlloc(sizeof(Index), INDEX_SPARE) : malloc(sizeof(Index)));
+    Index* x = (Index*)malloc(sizeof(Index));
     if (!x) return NULL;
     memset(x, 0, sizeof(Index));
     x->refs = 1;
-    x->pages = pages;
     return x;
 }
+static void* Move(BYTE*& to, const void* from, DWORD size)
+{
+    void* p = memcpy(to, from, size);
+    to += size;
+    return p;
+}
+static Index* Pack(const Index* x)          // the copy in the system's pages; NULL: too big
+{
+    DWORD size = sizeof(Index) + x->blockCount * 4 + x->count * sizeof(Song);
+    int k, i;
+    for (k = 0; k < KINDS; k++) size += x->groupCount[k] * sizeof(Group);
+    Index* p = (Index*)PageAlloc(size, INDEX_SPARE + x->blockCount);
+    if (!p) return NULL;
+    memcpy(p, x, sizeof(Index));
+    p->refs = 1;
+    p->pages = true;
+    p->shared = NULL;
+    BYTE* to = (BYTE*)(p + 1);
+    p->blocks = (BYTE**)Move(to, x->blocks, x->blockCount * 4);
+    p->songs = (Song*)Move(to, x->songs, x->count * sizeof(Song));
+    for (k = 0; k < KINDS; k++) {
+        p->groups[k] = (Group*)Move(to, x->groups[k], x->groupCount[k] * sizeof(Group));
+        p->linked[k] = false;               // the dash may be at it
+    }
+    for (i = 0; i < x->blockCount; i++) {
+        DWORD n = i == x->blockCount - 1 ? x->used : BLOCK;
+        BYTE* b = (BYTE*)PageAlloc(n, INDEX_SPARE);
+        if (!b) { p->blockCount = i; Put(p); return NULL; }
+        p->blocks[i] = (BYTE*)memcpy(b, x->blocks[i], n);
+    }
+    return p;
+}
 
-static Index* Load(bool pages)
+static Index* Load()
 {
     File* f = (File*)malloc(sizeof(File));
-    Index* x = NewIndex(pages);
+    Index* x = NewIndex();
     bool ok = false;
-    if (pages) g_loading = x;
-    if (f) memset(f, 0, sizeof(File));
-    if (f && x && (f->h = CreateFileA(CACHE, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, 0, NULL)) != INVALID_HANDLE_VALUE) {
+    if (f) {
+        memset(f, 0, sizeof(File));
+        f->h = CreateFileA(CACHE, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, 0, NULL);
+        // Save got no further than to delete the old one
+        if (f->h == INVALID_HANDLE_VALUE) f->h = CreateFileA(CACHE_NEW, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, 0, NULL);
+    }
+    if (f && f->h != INVALID_HANDLE_VALUE) {
         DWORD head[5];
         int i, k;
         Get(*f, head, sizeof(head));
-        ok = !f->bad && head[0] == CACHE_MAGIC && head[1] <= MOST && head[2] <= MOST && head[3] <= MOST && head[4] <= MOST;
+        ok = x && !f->bad && head[0] == CACHE_MAGIC && head[1] <= MOST && head[2] <= MOST && head[3] <= MOST && head[4] <= MOST;
         for (k = 0; ok && k < KINDS; k++) {
-            x->groups[k] = (Group*)Room(x, (head[2 + k] + 1) * sizeof(Group));
+            x->groups[k] = (Group*)malloc((head[2 + k] + 1) * sizeof(Group));
             if (!x->groups[k]) ok = false;
             else x->groupRoom[k] = head[2 + k] + 1;
         }
         if (ok) {
-            x->songs = (Song*)Room(x, (head[1] + 1) * sizeof(Song));
+            x->songs = (Song*)malloc((head[1] + 1) * sizeof(Song));
             x->room = head[1] + 1;
             ok = x->songs != NULL;
         }
@@ -529,7 +677,7 @@ static Index* Load(bool pages)
                 Get(*f, up, sizeof(up));
                 ok = !f->bad && up[0] >= -1 && up[0] < (int)head[2 + ARTIST] && up[1] >= -1 && up[1] < (int)head[2 + GENRE];
                 if (!ok) break;
-                g.hash = NameHash(g.name);
+                g.hash = NameHash(Wide(x, g.name));
                 g.stock = NONE;
                 g.parent = up[0];
                 g.genre = up[1];
@@ -539,23 +687,25 @@ static Index* Load(bool pages)
             Song& s = x->songs[i];
             U16 n = 0;
             char path[300];                 // as in Scan
+            U16 title[40];
             DWORD v[5];
+            int in[KINDS];
             Get(*f, &n, 2);
             ok = n > 0 && n < sizeof(path);
             if (!ok) break;
             Get(*f, path, n);
             path[n] = 0;
-            s.path = (const char*)Keep(x, path, n + 1);
-            s.title = GetText(*f, x);
+            ReadText(*f, title);
             s.performer = GetText(*f, x);
             Get(*f, v, sizeof(v));
-            Get(*f, s.in, sizeof(s.in));
-            ok = !f->bad && s.path != NULL;
-            for (k = 0; k < KINDS; k++) if (s.in[k] < -1 || s.in[k] >= (int)head[2 + k]) ok = false;
+            Get(*f, in, sizeof(in));
+            ok = !f->bad && KeepPath(x, s, path, title);
+            for (k = 0; k < KINDS; k++) {
+                if (in[k] < -1 || in[k] >= (int)head[2 + k]) ok = false;
+                s.in[k] = (U16)in[k];
+            }
             if (!ok) break;
-            s.hash = v[0];
-            s.size = v[1];
-            s.time = v[2];
+            s.stamp = Stamp(v[1], v[2]);
             s.ms = v[3];
             s.track = (U16)(v[4] >> 16);
             s.format = (U16)v[4];
@@ -569,7 +719,6 @@ static Index* Load(bool pages)
         CloseHandle(f->h);
     }
     free(f);
-    g_loading = NULL;
     if (!ok && x) { Put(x); x = NULL; }
     return x;
 }
@@ -578,36 +727,51 @@ static void Publish(Index* x, bool same)    // same: what is there already, else
 {
     static DWORD generation;
     x->generation = (same ? generation : ++generation) & 0xFF;
+    KeEnterCriticalRegion();                // or the old one stays for good
     Lock();
     Index* old = g_index;
     g_index = x;
     g_kept = x->pages;
     Unlock();
     Put(old);
-    if (!same) ((void (*)(DWORD, DWORD))0x816A93C8)(0x8A000006, 0);         // the library changed: the dash reads it again
+    KeLeaveCriticalRegion();
 }
+static bool ToPages()                       // the index for games; false: too big
+{
+    KeEnterCriticalRegion();
+    Index *x = Grab(), *p = NULL;
+    if (x && !x->pages && (p = Pack(x)) != NULL) Publish(p, true);
+    bool ok = p || (x && x->pages);
+    Put(x);
+    KeLeaveCriticalRegion();
+    return ok;
+}
+static void Changed() { ((void (*)(DWORD, DWORD))0x816A93C8)(0x8A000006, 0); }       // the library: the dash reads it again
 
 static DWORD WINAPI ScanThread(LPVOID)
 {
     DWORD start = GetTickCount();
     MusicScanLink();
     if (!g_index) {                         // first since power-on: what the last scan found, until this one is done
-        Index* x = Load(true);
-        if (!x) x = Load(false);
+        Index* x = Load();
         LogNotify(0xE8000001, x ? x->count : 0, GetTickCount() - start);
-        if (x) { LogNotify(0xE8000004, x->pages, 0); Publish(x, false); }
+        if (x) {
+            Publish(x, false);
+            LogNotify(0xE8000004, ToPages(), 0);        // 0: not in games
+            Changed();
+        }
     }
     start = GetTickCount();
     Scan* s = (Scan*)malloc(sizeof(Scan));
     if (s) {
         memset(s, 0, sizeof(Scan));
         strcpy(s->path, SCAN_ROOT);
-        g_held = s->old = Grab();
+        s->old = Hold();
         if (s->old && HashOld(*s)) {
             Walk(*s, s->path + SCAN_SKIP);
             if (!s->changed && (s->seen < MOST ? s->seen : MOST) != s->old->count) s->changed = true;
         } else s->changed = true;
-        if (s->changed && (s->x = NewIndex(false)) != NULL) {
+        if (s->changed && (s->x = NewIndex()) != NULL) {
             s->changed = false;
             s->seen = 0;
             Walk(*s, s->path + SCAN_SKIP);
@@ -615,17 +779,18 @@ static DWORD WINAPI ScanThread(LPVOID)
             if (!s->failed && Arrange(s->x)) {
                 InterlockedIncrement(&s->x->refs);
                 Publish(s->x, false);
-                g_held = NULL;              // makes room for the new one
-                Put(s->old);
+                Changed();
+                Release(s->old);            // makes room for the new one
                 s->old = NULL;
-                Index* x = Save(s->x) ? Load(true) : NULL;
-                LogNotify(0xE8000004, x != NULL, 0);        // 0: not in games
-                if (x) Publish(x, true);
+                Save(s->x);                 // first: what is in the pages counts as saved
+                LogNotify(0xE8000004, ToPages(), 0);
             } else LogNotify(0xE8000002, 0, 0);     // no memory: the old index stays
-        } else LogNotify(0xE8000003, s->seen, GetTickCount() - start);      // nothing changed
-        g_held = NULL;
+        } else {
+            LogNotify(0xE8000003, s->seen, GetTickCount() - start);     // nothing changed
+            ToPages();                      // there may be more room than the last time
+        }
+        Release(s->old);
         Put(s->x);
-        Put(s->old);
         free(s->table);
         free(s);
     }
@@ -650,10 +815,11 @@ void LibraryReset()                         // a new dash: the last one's thread
     g_scanning = g_lock = 0;
     g_dashes++;
     if (!g_kept) g_index = NULL;
-    Index *x = g_loading, *held = g_held;
-    g_loading = g_held = NULL;
-    Put(x);
-    if (Kept(held)) Put(held);
+    for (int i = 0; i < 4; i++) {
+        Index* x = g_held[i];
+        g_held[i] = NULL;
+        if (Kept(x)) Put(x);
+    }
 }
 void LibraryDatabaseChanged() { g_databaseChanged = true; }
 
@@ -664,8 +830,8 @@ struct Merge {                              // behind the stock state (11 words)
     bool stock, info;                       // the database is open; stock songs are read one by one
     Index* x;
     DWORD dash;                             // g_dashes
-    DWORD* refs;                            // OURS | index into x, or position in the stock list
-    DWORD* ids;                             // the stock list's record ids
+    DWORD* refs;                            // OURS | index into x, or position in the stock list. NULL: all of x in its order
+    DWORD* ids;                             // the stock list's record ids, behind refs
     DWORD total, pos, last, flags;
     bool filled;
     int kind;                               // KINDS: songs
@@ -678,7 +844,6 @@ static void Drop(DWORD* st)
     Merge& m = Of(st);
     if (m.magic != MAGIC) return;
     free(m.refs);
-    free(m.ids);
     if (Alive(m)) Put(m.x);
     memset(&m, 0, sizeof(m));
 }
@@ -711,7 +876,7 @@ static void Link(Index* x, int kind, const BYTE* item)
     DWORD hash = NameHash((const U16*)(item + 572));
     for (int i = 0; i < x->groupCount[kind]; i++) {
         Group& g = x->groups[kind][i];
-        if (g.hash == hash && Same(g.name, (const U16*)(item + 572)) && (kind != ALBUM || Same(g.artist, (const U16*)(item + 656)))) {
+        if (g.hash == hash && Same(Wide(x, g.name), (const U16*)(item + 572)) && (kind != ALBUM || Same(Wide(x, g.artist), (const U16*)(item + 656)))) {
             g.stock = *(const DWORD*)(item + 48);
             return;
         }
@@ -753,11 +918,12 @@ static void MergeEach(void* p, DWORD at, const BYTE* item)
     int lo = at ? c.before[at - 1] : 0, hi = c.count;
     while (lo < hi) {
         int mid = (lo + hi) / 2, r = 0;
-        if (c.kind < KINDS) r = Cmp(c.x->groups[c.kind][c.list[mid]].name, name);
+        if (c.kind < KINDS) r = Cmp(Wide(c.x, c.x->groups[c.kind][c.list[mid]].name), name);
         else {
             const Song& s = c.x->songs[c.list[mid]];
-            if (c.order == 2) r = Cmp(s.in[ALBUM] >= 0 ? c.x->groups[ALBUM][s.in[ALBUM]].name : (const U16*)L"\xFFFF", (const U16*)(item + 732));
-            if (!r) r = c.order ? (int)TrackKey(s.track) - (int)TrackKey(*(const DWORD*)(item + 972)) : Cmp(s.title, name);
+            if (c.order == 2) r = Cmp(s.in[ALBUM] != NOGROUP ? Wide(c.x, c.x->groups[ALBUM][s.in[ALBUM]].name) : (const U16*)L"\xFFFF", (const U16*)(item + 732));
+            U16 title[40];
+            if (!r) r = c.order ? (int)TrackKey(s.track) - (int)TrackKey(*(const DWORD*)(item + 972)) : Cmp(TitleOf(c.x, s, title), name);
         }
         if (r < 0) lo = mid + 1; else hi = mid;
     }
@@ -772,7 +938,7 @@ static int Open(void* self, const DWORD* c, DWORD mask, DWORD kind, DWORD sort, 
     const int what = mask == 1 ? KINDS : mask == 8 ? ALBUM : mask == 16 ? ARTIST : mask == 32 ? GENRE : -1;
     const DWORD type = c ? c[11] : 8, id = c ? c[12] : 0;
     if (mask == 8 && !c && GetTickCount() - g_scanTick > 30000 && DashRunning() && KeGetCurrentProcessType() == 1) LibraryScan();
-    Index* x = what >= 0 && (!c || (c[0] == 0 && type >= 3 && type <= 5)) ? Grab() : NULL;
+    Index* x = what >= 0 && (!c || (c[0] == 0 && type >= 3 && type <= 5)) ? Hold() : NULL;
     if (!x) return stockOpen(self, c, mask, kind, sort, start, flags, st, opened, sorted, total);
 
     int group = -1, filter = c ? type - 3 : -1, i, n = 0;
@@ -806,7 +972,7 @@ static int Open(void* self, const DWORD* c, DWORD mask, DWORD kind, DWORD sort, 
         int *has = (int*)malloc((x->groupCount[ALBUM] + 1) * 4);
         if (has) {
             memset(has, 0, x->groupCount[ALBUM] * 4);
-            for (i = 0; i < x->count; i++) if (x->songs[i].in[GENRE] == group && x->songs[i].in[ALBUM] >= 0) has[x->songs[i].in[ALBUM]] = 1;
+            for (i = 0; i < x->count; i++) if (x->songs[i].in[GENRE] == group && x->songs[i].in[ALBUM] != NOGROUP) has[x->songs[i].in[ALBUM]] = 1;
             for (i = 0; i < x->groupCount[ALBUM]; i++) if (has[i] && x->groups[ALBUM][i].stock == NONE) list[n++] = i;
             free(has);
         }
@@ -817,47 +983,60 @@ static int Open(void* self, const DWORD* c, DWORD mask, DWORD kind, DWORD sort, 
         r = stockOpen(self, c, mask, kind, sort, start, flags, st, opened, sorted, total);
         open = r >= 0 && *opened;
         if (open) stock = *total;
-        if (!n || (!open && c)) { free(list); Put(x); return r; }           // nothing of ours, or not a list
+        if (!n || (!open && c)) { free(list); Release(x); return r; }           // nothing of ours, or not a list
     }
     MergeContext mc;
     mc.x = x; mc.list = list; mc.count = n; mc.kind = what;
     mc.order = what < KINDS ? 0 : filter == ALBUM ? 1 : filter == ARTIST && sort == 4 ? 2 : 0;
     if (mc.order) Sort(x, 0, list, n, mc.order == 1 ? ByTrack : ByAlbum);
-    DWORD* refs = (DWORD*)PageAlloc((stock + n + 1) * 4, LIST_SPARE);
-    mc.ids = (DWORD*)PageAlloc((stock + 1) * 4, LIST_SPARE);
+    mc.ids = (DWORD*)malloc((stock + 1) * 4);
     mc.before = (int*)malloc((stock + 1) * 4);
-    bool ok = list && refs && mc.ids && mc.before;
+    bool ok = list && mc.ids && mc.before;
     if (ok && stock) ok = ReadStock(self, st, ItemSize(what), stock, MergeEach, &mc);
+    const DWORD at = stock + n;
+    DWORD* refs = NULL;
+    if (ok && (stock || c || n != (what == KINDS ? x->count : x->groupCount[what]))) {
+        KeEnterCriticalRegion();            // until st has it
+        refs = (DWORD*)PageAlloc((at + stock + 1) * 4, LIST_SPARE);
+        if (!refs) { KeLeaveCriticalRegion(); ok = false; }
+    } else if (ok) KeEnterCriticalRegion();
     if (!ok) {                              // the stock list alone, as it was opened
-        free(list); free(refs); free(mc.ids); free(mc.before);
-        Put(x);
+        free(list); free(mc.ids); free(mc.before);
+        Release(x);
         if (open) return r;
         *opened = 0;
         return E_OUTOFMEMORY;
     }
-    int at = 0, k = 0;
-    for (i = 0; i < stock; i++) {
-        while (k < mc.before[i]) refs[at++] = OURS | list[k++];
-        refs[at++] = i;
+    if (refs) {
+        DWORD to = 0;
+        int k = 0;
+        for (i = 0; i < stock; i++) {
+            while (k < mc.before[i]) refs[to++] = OURS | list[k++];
+            refs[to++] = i;
+        }
+        while (k < n) refs[to++] = OURS | list[k++];
+        memcpy(refs + at, mc.ids, stock * 4);
     }
-    while (k < n) refs[at++] = OURS | list[k++];
-    free(list);
-    free(mc.before);
 
     Merge& m = Of(st);
     m.magic = MAGIC;
     m.stock = open;
     m.info = mc.order == 2;
     m.x = x;
+    Release(x, false);
     m.dash = g_dashes;
     m.refs = refs;
-    m.ids = mc.ids;
+    m.ids = refs + at;
     m.total = at;
-    m.pos = start < (DWORD)at ? start : 0;
+    m.pos = start < at ? start : 0;
     m.last = 0;
     m.flags = flags;
     m.filled = false;
     m.kind = what;
+    KeLeaveCriticalRegion();
+    free(list);
+    free(mc.ids);
+    free(mc.before);
     *opened = *sorted = 1;
     *total = at;
     return 0;
@@ -867,18 +1046,19 @@ static void PutSong(const Index* x, const Song& s, BYTE* item, int size)
 {
     *(DWORD*)(item + 40) = 0;
     memset(item + 44, 0, 528);
-    ToWide(s.path, (WCHAR*)(item + 44), 260);
+    char path[300];
+    ToWide(PathOf(x, s, path), (WCHAR*)(item + 44), 260);
     item[566] = 1;
-    lstrcpynW((WCHAR*)(item + 572), (const WCHAR*)s.title, 40);
+    TitleOf(x, s, (U16*)(item + 572));
     if (size == 664) {
         *(DWORD*)(item + 652) = s.format;
         *(DWORD*)(item + 656) = s.ms;
         return;
     }
-    lstrcpynW((WCHAR*)(item + 652), (const WCHAR*)s.performer, 40);
-    if (s.in[ALBUM] >= 0) lstrcpynW((WCHAR*)(item + 732), (const WCHAR*)x->groups[ALBUM][s.in[ALBUM]].name, 40);
-    if (s.in[ARTIST] >= 0) lstrcpynW((WCHAR*)(item + 812), (const WCHAR*)x->groups[ARTIST][s.in[ARTIST]].name, 40);
-    if (s.in[GENRE] >= 0) lstrcpynW((WCHAR*)(item + 892), (const WCHAR*)x->groups[GENRE][s.in[GENRE]].name, 40);
+    lstrcpynW((WCHAR*)(item + 652), (const WCHAR*)Wide(x, s.performer), 40);
+    if (s.in[ALBUM] != NOGROUP) lstrcpynW((WCHAR*)(item + 732), (const WCHAR*)Wide(x, x->groups[ALBUM][s.in[ALBUM]].name), 40);
+    if (s.in[ARTIST] != NOGROUP) lstrcpynW((WCHAR*)(item + 812), (const WCHAR*)Wide(x, x->groups[ARTIST][s.in[ARTIST]].name), 40);
+    if (s.in[GENRE] != NOGROUP) lstrcpynW((WCHAR*)(item + 892), (const WCHAR*)Wide(x, x->groups[GENRE][s.in[GENRE]].name), 40);
     *(DWORD*)(item + 972) = s.track;
     *(DWORD*)(item + 976) = s.ms;
     *(DWORD*)(item + 980) = s.format;
@@ -897,17 +1077,18 @@ static void PutGroup(const Index* x, int kind, int i, BYTE* item)
     const Group& g = x->groups[kind][i];
     *(DWORD*)(item + 40) = *(DWORD*)(item + 44) = 3 + kind;
     *(DWORD*)(item + 48) = 0x40000000 | (x->generation << 16) | i;          // no record has such an id: deleting fails harmlessly
-    lstrcpynW((WCHAR*)(item + 572), (const WCHAR*)g.name, 40);
+    lstrcpynW((WCHAR*)(item + 572), (const WCHAR*)Wide(x, g.name), 40);
     if (kind == ALBUM) {
-        lstrcpynW((WCHAR*)(item + 656), (const WCHAR*)g.artist, 40);
-        if (g.genre >= 0) lstrcpynW((WCHAR*)(item + 736), (const WCHAR*)x->groups[GENRE][g.genre].name, 40);
+        lstrcpynW((WCHAR*)(item + 656), (const WCHAR*)Wide(x, g.artist), 40);
+        if (g.genre >= 0) lstrcpynW((WCHAR*)(item + 736), (const WCHAR*)Wide(x, x->groups[GENRE][g.genre].name), 40);
     } else *(DWORD*)(item + 656) = AlbumsIn(x, kind, i);
 }
 
+static DWORD RefAt(const Merge& m, DWORD i) { return m.refs ? m.refs[i] : OURS | i; }
 static int Emit(void* self, const DWORD* st, const Merge& m, DWORD at, DWORD n, BYTE* items, int size)
 {
     for (DWORD i = 0; i < n; ) {
-        DWORD ref = m.refs[at + i];
+        DWORD ref = RefAt(m, at + i);
         BYTE* item = items + i * size;
         if (ref & OURS) {
             if (m.kind == KINDS) PutSong(m.x, m.x->songs[ref & ~OURS], item, size);
@@ -926,7 +1107,7 @@ static int Emit(void* self, const DWORD* st, const Merge& m, DWORD at, DWORD n, 
             continue;
         }
         DWORD run = 1, got = 0, s[16];
-        while (i + run < n && m.refs[at + i + run] == ref + run) run++;
+        while (i + run < n && RefAt(m, at + i + run) == ref + run) run++;
         memcpy(s, st, sizeof(s));
         s[5] = ref ? m.ids[ref - 1] : NONE;                 // go on after this one
         s[6] = s[7] = 0;

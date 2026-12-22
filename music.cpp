@@ -56,14 +56,23 @@ static bool Skip(void* s, int n) { return ((int (*)(void*, int))VT(s, 52))(s, n)
 static bool Rewind(void* s)      { return ((int (*)(void*, int))VT(s, 56))(s, 1) >= 0; }
 
 static int IoRead(void* s, unsigned char* to, int n) { return Read(s, to, n); }
-static int IoSeek(void* s, unsigned at) { return at <= 0x7FFFFFFF && Rewind(s) && (!at || Skip(s, at)); }
+#define FILE_STREAM 0x81619A10             // the one class whose fields we know: +56 size, +64 where its 128 KB buffer starts, +72 position in it
+static int IoSeek(void* s, unsigned at)
+{
+    if (at > 0x7FFFFFFF) return 0;
+    const DWORD* f = (const DWORD*)s;
+    if (f[0] != FILE_STREAM) return Rewind(s) && (!at || Skip(s, at));
+    // from here, not from the start: Rewind reads the buffer anew, and Skip once more
+    DWORD pos = f[17] + f[18];
+    return (at == pos && !(f[20] & 4)) || Skip(s, (int)(at - pos));     // 4: at the end
+}
 static void OpenIo(void* s, McIo& io)
 {
     io.h = s;
     io.read = IoRead;
     io.seek = IoSeek;
     io.size = 0;
-    if (*(DWORD*)s == 0x81619A10) {         // the one file stream class whose size we know where to find
+    if (*(DWORD*)s == FILE_STREAM) {
         ULONGLONG size = *(ULONGLONG*)((BYTE*)s + 56);
         if (size <= 0x7FFFFFFF) io.size = (unsigned)size;
     }
