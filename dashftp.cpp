@@ -631,6 +631,7 @@ static void ChannelTickHook(void* manager)      // the channel page's 20 ms time
     RetryTick();
     if (g_liveSync && ChannelReady) {
         g_liveSync = false;
+        LibraryScan();
         LogNotify(0xE4000000, *(volatile DWORD*)0x92828CEC, *(volatile DWORD*)0x92800F84);     // caller: launch data type
         // as sub_92141DA0 sends it: the handler reads the XUID through the pointer
         DWORD user = *(volatile DWORD*)(0x92800DF8 + 300);
@@ -723,10 +724,10 @@ static DWORD WINAPI Watch(LPVOID)
 {
     LARGE_INTEGER delay;
     delay.QuadPart = -100000;       // 10 ms: the tile must be in place before the dash reads its channel
-    MusicLink();
     for (;;) {
         if (DashIsStock()) {
             PackagesReset();
+            LibraryReset();
             g_tileDone = false;
             AddTileOnce(false);
             g_liveSync = true;

@@ -11,7 +11,9 @@ void DashStartPatcher();
 void NotifyLogStart();
 void PackagesStart();
 void PackagesReset();
-void MusicLink();
+void LibraryScan();                     // looks for changes in HDD:\Music, in the background (library.cpp)
+void LibraryReset();
+void LibraryDatabaseChanged();
 void MusicStart();                      // HDD:\Music in the music library (music.cpp)
 bool PackageLaunch(const char* name);   // starts the game folder a PRISM_ package stands for
 void LiveStatus(DWORD status);          // Live connection status, from the notify hook
