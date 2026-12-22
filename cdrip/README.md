@@ -17,7 +17,8 @@ NXEfix loads it only while it is needed; `cdrip.h` is the interface. The work is
   unpacks it there; a package already in that folder is taken instead. None of its scripts is run
 
 Options: `--rebuild`; `--package` puts everything a release needs into `build\release`; `--timing` makes a module for a test that writes the
-times of every track to `HDD:\cdrip.log`, in `build\timing`.
+times of every track to `HDD:\cdrip.log`, in `build\timing`. Before its first rip it tries the drive for about two minutes
+(`measure.h`: speeds, C2).
 
 The build stops when the image has a path or user name of this machine, C stdio, or GPL code of RXDK's runtime in it.
 

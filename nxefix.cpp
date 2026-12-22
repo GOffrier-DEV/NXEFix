@@ -2,6 +2,7 @@
 // 9199 passes XamSetDashContext a value that 17559's xam treats as "Guide disabled".
 #include <xtl.h>
 #include "plugin.h"
+#include "music.h"                          // XamPut
 
 typedef struct { WORD Major, Minor, Build, Qfe; } KRNL_VERSION;
 extern "C" KRNL_VERSION *XboxKrnlVersion;
@@ -41,10 +42,45 @@ static __declspec(naked) void InvalidateLine(void *p)
     }
 }
 
+// xam is out of reach of a branch from here: each hook gets a jump of 16 bytes at stubs, in the unused end of xam's last code page.
+// In use: 81A7F000 music.cpp, F400 guide.cpp, F600 and F700 gamelib.inl, F800 cdinfo.cpp
+void XamJump(DWORD at, const void* to)
+{
+    XamPut(at, 0x3D600000 | ((DWORD)to >> 16));         // lis r11, to@h
+    XamPut(at + 4, 0x616B0000 | ((DWORD)to & 0xFFFF));  // ori r11, r11, to@l
+    XamPut(at + 8, 0x7D6903A6);                         // mtctr r11
+    XamPut(at + 12, 0x4E800420);                        // bctr
+}
+bool XamHooks(const XamHook* hooks, int count, DWORD stubs)
+{
+    int i;
+    for (i = 0; i < count; i++) if (*(const DWORD*)(hooks[i].at & ~3) != hooks[i].original) return false;
+    for (i = 0; i < count * 4; i++) if (((const DWORD*)stubs)[i]) return false;
+    for (i = 0; i < count; i++) XamJump(stubs + i * 16, hooks[i].to);
+    for (i = 0; i < count; i++) {           // a call stays a call (bl); a function's first instruction becomes a jump
+        const DWORD at = hooks[i].at & ~3, was = hooks[i].original;
+        XamPut(at, 0x48000000 | ((stubs + i * 16 - at) & 0x03FFFFFC) | (was >> 26 == 18 ? was & 1 : hooks[i].at & MAKE_CALL));
+    }
+    return true;
+}
+
+// Over four instructions of xam that sit in one cache line: write it back, then drop the stale code.
+void PatchJump(DWORD* f, const void* to)
+{
+    f[0] = 0x3D600000 | ((DWORD)to >> 16);      // lis r11, to@h
+    f[1] = 0x616B0000 | ((DWORD)to & 0xFFFF);   // ori r11, r11, to@l
+    f[2] = 0x7D6903A6;                          // mtctr r11
+    f[3] = 0x4E800420;                          // bctr
+    __dcbst(0, f);
+    __sync();
+    InvalidateLine(f);
+    __sync();
+    __emit(0x4C00012C);                         // isync
+}
+
 BOOL APIENTRY DllMain(HANDLE hModule, DWORD reason, LPVOID reserved)
 {
     DWORD *f = SETDASHCONTEXT;
-    DWORD hook = (DWORD)SetDashContextHook;
 
     if (reason != DLL_PROCESS_ATTACH)
         return TRUE;
@@ -55,16 +91,7 @@ BOOL APIENTRY DllMain(HANDLE hModule, DWORD reason, LPVOID reserved)
         f[2] != 0xFBE1FFF0 || f[3] != 0x9421FFA0)
         return FALSE;
 
-    f[0] = 0x3D600000 | (hook >> 16);    // lis r11, hook@h
-    f[1] = 0x616B0000 | (hook & 0xFFFF); // ori r11, r11, hook@l
-    f[2] = 0x7D6903A6;                   // mtctr r11
-    f[3] = 0x4E800420;                   // bctr
-    // The 16 bytes sit in one cache line: write it back, then drop the stale code.
-    __dcbst(0, f);
-    __sync();
-    InvalidateLine(f);
-    __sync();
-    __emit(0x4C00012C);                  // isync
+    PatchJump(f, (void*)SetDashContextHook);
     DashStartPatcher();
     NotifyLogStart();
     return TRUE;

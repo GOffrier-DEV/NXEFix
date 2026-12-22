@@ -60,26 +60,9 @@ static __declspec(naked) void BroadcastHook()
     }
 }
 
-static __declspec(naked) void InvalidateLine(void* p)
-{
-    __asm {
-        icbi r0, r3
-        blr
-    }
-}
-
 void NotifyLogStart()
 {
     DWORD* f = SITE;
-    DWORD hook = (DWORD)BroadcastHook;
     if (f[0] != 0x483C8EF9 || f[1] != 0x93E10050 || f[2] != 0x3D6081AA || f[3] != 0x3BEB06F4) return;
-    f[0] = 0x3D600000 | (hook >> 16);   // lis r11, hook@h
-    f[1] = 0x616B0000 | (hook & 0xFFFF);
-    f[2] = 0x7D6903A6;                  // mtctr r11
-    f[3] = 0x4E800420;                  // bctr
-    __dcbst(0, f);
-    __sync();
-    InvalidateLine(f);
-    __sync();
-    __emit(0x4C00012C);                 // isync
+    PatchJump(f, (void*)BroadcastHook);
 }

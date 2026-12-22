@@ -51,8 +51,10 @@ static void Sha(const BYTE* p, DWORD n, BYTE* out) { XeCryptSha(p, n, 0, 0, 0, 0
 struct Xex {
     HANDLE file;
     BYTE* hdr;
+    BYTE disc;
     DWORD peoff, load, titleId, mediaId, nblocks, resVa, resSize;
     bool enc, flat, basic, lzx, started, have;       // flat: neither compressed nor cut into blocks
+    bool failed;                                     // the disk (or no memory), not what is in the file
     DWORD winSize, firstBlock, imgSize;              // LZX: window size, size of the first block, size of the image
     DWORD cpos, cs, bend, bnext, imgNext, cacheOff;  // LZX stream position: next chunk, its size, block end, next block's size, next image offset, offset of the cached chunk
     LzxCtx* lz; BYTE* lzWin; BYTE* lzBuf; const BYTE* cache;
@@ -79,13 +81,13 @@ static bool ReadRaw(Xex& x, DWORD off, BYTE* out, DWORD n)
     if (!x.ahead) {
         x.ahead = AllocA(AHEAD + 2 * PIECE);
         x.aheadSize = 0;
-        if (!x.ahead) return false;
+        if (!x.ahead) { x.failed = true; return false; }
     }
     while (n) {
         if (off < x.aheadAt || off - x.aheadAt >= x.aheadSize) {
             if (n >= AHEAD) return ReadAt(x.file, off, out, n);
             x.aheadAt = off;
-            if (SetFilePointer(x.file, off, NULL, FILE_BEGIN) == INVALID_SET_FILE_POINTER || !ReadFile(x.file, x.ahead, AHEAD, &x.aheadSize, NULL)) x.aheadSize = 0;
+            if (SetFilePointer(x.file, off, NULL, FILE_BEGIN) == INVALID_SET_FILE_POINTER || !ReadFile(x.file, x.ahead, AHEAD, &x.aheadSize, NULL)) { x.aheadSize = 0; x.failed = true; }
             if (!x.aheadSize) return false;
         }
         DWORD c = x.aheadSize - (off - x.aheadAt);
@@ -236,7 +238,7 @@ static bool OpenXex(const char* path, Xex& x)
     for (DWORD i = 0; i < count; i++) {
         DWORD key = B32(x.hdr + 0x18 + i * 8), val = B32(x.hdr + 0x1C + i * 8);
         if (val > x.peoff - 0x20) continue;
-        if (key == 0x40006) { x.mediaId = B32(x.hdr + val); x.titleId = B32(x.hdr + val + 0xC); }
+        if (key == 0x40006) { x.mediaId = B32(x.hdr + val); x.titleId = B32(x.hdr + val + 0xC); x.disc = x.hdr[val + 0x12]; }      // XEX_EXECUTION_ID
         else if (key == 0x3FF && !x.lzWin && !x.blocks) {
             x.enc = (B32(x.hdr + val + 4) >> 16) == 1;
             x.flat = (B32(x.hdr + val + 4) & 0xFFFF) == 0;
@@ -291,7 +293,7 @@ static DWORD TitleIcon(Xex& x, BYTE* out, bool* wrong)    // wrong: this isn't t
     DWORD tableLen = B32(h + 8), count = B32(h + 12), freeLen = B32(h + 16);
     if (!count || count > 2000) return 0;
     BYTE* t = (BYTE*)malloc(count * 18);
-    if (!t) return 0;
+    if (!t) { x.failed = true; return 0; }
     DWORD size = 0;
     if (ReadImage(x, base + 24, t, count * 18)) {
         for (DWORD i = 0; i < count; i++) {
@@ -401,7 +403,7 @@ static void BuildPackage(BYTE* t, const char* name, DWORD titleId, DWORD mediaId
 static bool Exists(const char* path) { return GetFileAttributesA(path) != INVALID_FILE_ATTRIBUTES; }
 
 struct Game { DWORD hash; bool have; char name[71]; };
-static Game g_games[MAX_GAMES];
+static Game* g_games;                               // the dash's memory, while Generate runs
 static int g_count;
 static int g_made;
 static char g_packRoot[80];                         // the games folder g_games was read from
@@ -434,6 +436,7 @@ static void Create(Game& g)
     if (!pkg || !icon) goto done;
     {
         DWORD len = TitleIcon(x, icon);
+        if (x.failed) goto done;                    // without its picture for ever
         BuildPackage(pkg, g.name, x.titleId, x.mediaId, icon, len, Marked(g.name, path));
         p = path;
         Dirs(path, x.titleId);
@@ -516,59 +519,81 @@ static void Link()                                  // ROOT; goes away with the 
     ObCreateSymbolicLink(&link, &device);
 }
 
-static volatile bool g_finished;                    // Generate got to its end
-static void Generate()
+static bool Hidden(DWORD id);
+static volatile LONG g_making;                      // after a slow disk the first run and one for a changed index can meet
+static void MakePackages()
 {
-    LARGE_INTEGER delay;
-    int count = 0;                                  // g_count stays: the Guide may be starting a game from the last list
-    g_made = 0;
-    Link();
-    delay.QuadPart = -10000000;                     // 1 s
-    for (int i = 0; i < 15 && !Exists(ROOT "Content"); i++) KeDelayExecutionThread(0, FALSE, &delay);
-    if (!Exists(ROOT "Content")) return;
-    MusicStart();                                   // they don't need the packages, which can take minutes
-    GuideStart();
-    SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_LOWEST);     // a CD's reader and the pictures on screen go first
+    if (InterlockedCompareExchange(&g_making, 1, 0)) return;
+    int count = 0;
     WIN32_FIND_DATAA fd;
     DWORD error;
     char path[300];
-    GamesSettings(g_packRoot);
-    Cat(Cat(path, g_packRoot), "\\*");
-    HANDLE h = FindFirstFileA(path, &fd);
-    if (h != INVALID_HANDLE_VALUE) {
-        do {
-            if (!(fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) || fd.cFileName[0] == '.' || strlen(fd.cFileName) > 70) continue;
-            PackPath(path, fd.cFileName);
-            if (count < MAX_GAMES && Exists(path)) {
-                g_games[count].hash = Fnv(fd.cFileName);
-                g_games[count].have = false;
-                Cat(g_games[count].name, fd.cFileName);
-                count++;
-            }
-        } while (FindNextFileA(h, &fd));
-        error = GetLastError();
-        FindClose(h);
-    } else error = GetLastError();
-    g_count = count;
-    // after a read error the list isn't complete: no reason to delete anything
-    Sweep(error == ERROR_NO_MORE_FILES || error == ERROR_FILE_NOT_FOUND || error == ERROR_PATH_NOT_FOUND);
-    for (int i = 0; i < g_count; i++)
-        if (!g_games[i].have) Create(g_games[i]);
+    g_made = g_count = 0;
+    if ((g_games = (Game*)malloc(MAX_GAMES * sizeof(Game))) != NULL) {
+        GamesSettings(g_packRoot);
+        Cat(Cat(path, g_packRoot), "\\*");
+        HANDLE h = FindFirstFileA(path, &fd);
+        if (h != INVALID_HANDLE_VALUE) {
+            do {
+                if (!(fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) || fd.cFileName[0] == '.' || strlen(fd.cFileName) > 70) continue;
+                PackPath(path, fd.cFileName);
+                if (count < MAX_GAMES && Exists(path)) {
+                    g_games[count].hash = Fnv(fd.cFileName);
+                    g_games[count].have = false;
+                    Cat(g_games[count].name, fd.cFileName);
+                    count++;
+                }
+            } while (FindNextFileA(h, &fd));
+            error = GetLastError();
+            FindClose(h);
+        } else error = GetLastError();
+        g_count = count;
+        // after a read error the list isn't complete: no reason to delete anything
+        Sweep(error == ERROR_NO_MORE_FILES || error == ERROR_FILE_NOT_FOUND || error == ERROR_PATH_NOT_FOUND);
+        for (int i = 0; i < g_count; i++)
+            if (!g_games[i].have && !Hidden(g_games[i].hash)) Create(g_games[i]);
+        free(g_games);
+        g_games = NULL;
+    }
+    LogNotify(0xE1000001, g_count, g_made);         // games, packages written
+    InterlockedExchange(&g_making, 0);
 }
+
+static volatile bool g_finished;                    // Generate got to its end
+// 0 not run, 1 running, 2 done. Whoever comes first starts it; the lists wait until the packages are there.
+static volatile LONG g_state;
+static void Generate()
+{
+    LARGE_INTEGER delay;
+    Link();
+    delay.QuadPart = -10000000;                     // 1 s
+    for (int i = 0; !Exists(ROOT "Content"); i++) {     // a slow disk: music and Guide start when it comes
+        if (i == 15) g_state = 2;                   // but nobody waits for it any more
+        KeDelayExecutionThread(0, FALSE, &delay);
+    }
+    MusicStart();                                   // they don't need the packages, which can take minutes
+    GuideStart();
+    SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_LOWEST);     // a CD's reader and the pictures on screen go first
+    MakePackages();
+}
+static void PackagesAgain();
 
 #include "gameindex.inl"
 
-// 0 not run, 1 running, 2 done. Whoever comes first starts it; the lists wait until the packages are there.
-static volatile LONG g_state;
 static volatile DWORD g_worker;
 static DWORD WINAPI Worker(LPVOID)
 {
     Generate();
     g_finished = true;
-    LogNotify(0xE1000001, g_count, g_made);         // games, packages written
     g_worker = 0;
     g_state = 2;
     return 0;
+}
+static void PackagesAgain()                          // the index has changed: Quick Launch shows the packages
+{
+    if (InterlockedCompareExchange(&g_state, 1, 2) != 2) return;
+    MakePackages();
+    g_state = 2;
 }
 void PackagesBegin()
 {
@@ -599,11 +624,12 @@ void PackagesStart()
 // a new dash is starting: a run its predecessor didn't live to finish starts over, also one PackagesStart gave up waiting for
 void PackagesReset()
 {
+    g_making = 0;
     if (g_state) { g_worker = 0; g_state = g_finished ? 2 : 0; }    // 1 with the work done: it ended before it could say so
 }
 
-// A launch ends the title that is running, also when there is nothing to start. xam looks first (816EFED0) and gives an error, which the dash
-// doesn't show; the Guide does. "false" would have the dash start the package, which has only an empty default.xex
+// A launch ends the title that is running, also when there is nothing to start. xam looks first (816EFED0) and gives an error. The Guide shows it;
+// the library shows "Can't Play Game" for every launch that comes back, whatever this returns (92278F80). "false" would have the dash start the package, which has only an empty default.xex
 static bool NotStarted() { return KeGetCurrentProcessType() != 2; }
 static bool StartGame(const char* path, DWORD flags)
 {
@@ -636,13 +662,22 @@ bool PackageLaunch(const char* name, DWORD flags)       // flags: XamLoaderLaunc
         return StartGame(path, flags);
     }
     GamesPut(x);
-    // from the list Generate made
-    for (int i = 0; i < g_count; i++) {
-        if (g_games[i].hash != want) continue;
-        char path[300];
-        // not a \Device path: XLaunchNewImage makes xam drop any path starting with a backslash and boot the
-        // default dash instead (0x816A0E5C)
-        PackPath(path, g_games[i].name);
+    // the index is the dash's: in a game, and before it is there, the folder itself tells which one it is
+    char path[300], game[71];
+    WIN32_FIND_DATAA fd;
+    Link();
+    Cat(Cat(path, g_packRoot), "\\*");
+    HANDLE h = g_packRoot[0] ? FindFirstFileA(path, &fd) : INVALID_HANDLE_VALUE;
+    if (h == INVALID_HANDLE_VALUE) return NotStarted();
+    game[0] = 0;
+    do {
+        if ((fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) && strlen(fd.cFileName) <= 70 && Fnv(fd.cFileName) == want) Cat(game, fd.cFileName);
+    } while (!game[0] && FindNextFileA(h, &fd));
+    FindClose(h);
+    // not a \Device path: XLaunchNewImage makes xam drop any path starting with a backslash and boot the
+    // default dash instead (0x816A0E5C)
+    if (game[0]) {
+        PackPath(path, game);
         return StartGame(path, flags);
     }
     return NotStarted();

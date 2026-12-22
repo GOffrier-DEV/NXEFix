@@ -51,8 +51,7 @@ static void LivePackCall(DWORD site, DWORD call, DWORD stub, void* to)
     const DWORD* s = (const DWORD*)stub;
     if (!MmIsAddressValid((void*)site) || !MmIsAddressValid((void*)stub) || *(const DWORD*)site != call ||
         s[2] != 0x7D6903A6 || s[3] != 0x4E800420) { LogNotify(0xE6000004, site, 0); return; }
-    XamPut(stub, 0x3D600000 | ((DWORD)to >> 16));
-    XamPut(stub + 4, 0x616B0000 | ((DWORD)to & 0xFFFF));
+    XamJump(stub, to);
 }
 static DWORD g_dashThread;                                  // its UI thread
 static int LivePackHook()                                   // 921446A0, once while the dash starts

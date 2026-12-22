@@ -119,14 +119,14 @@ static bool SkinFile(bool wanted)
     return !wanted || g_skinModule != NULL;
 }
 
-#define SCENES 16
+#define SCENES 48                           // Friends: 5 and two more for each friend of a friend (90115DB0, 9012A728), all of them stay
 static HANDLE g_scenes[SCENES];             // the latest ones it made
 static DWORD g_nextScene;
 static void Remember(HANDLE scene)          // in the place of one that is gone, so the main page isn't pushed out
 {
     int i = 0;
     while (i < SCENES && g_scenes[i] && ((HANDLE (*)(HANDLE))0x817AF168)(g_scenes[i])) i++;    // XuiGetOuter: NULL for dead handles
-    g_scenes[i < SCENES ? i : g_nextScene++ % SCENES] = scene;
+    g_scenes[i < SCENES ? i : 1 + g_nextScene++ % (SCENES - 1)] = scene;      // and never the first: it is the one that stays longest
 }
 static WCHAR g_ours[2][32];                 // "section://<module>,", what the locators of its files begin with: the Guide, the open page
 static void Locator(HANDLE module, WCHAR* to)
@@ -222,10 +222,12 @@ static int FormatDate(DWORD, ULONGLONG time, WCHAR* to, DWORD room) { return ((i
 static int Zero() { return 0; }
 static int NotFound() { return 1168; }                      // reminders
 static int Failed() { return (int)0x80004005; }             // store departments
+// There are none any more. After an error the store picker waits for ever (913FAEF8). So: answered, and nothing to read (1901): then both
+// tabs end their wait animation and show the text 9199 has for an empty list, "Game departments appear here." (913FB9F0, 913FB970)
 static int DepartmentList(DWORD, void**, void*, DWORD* overlapped)
 {
-    if (overlapped) { overlapped[0] = 1627; overlapped[6] = 0x80004005; }
-    return 1627;
+    if (overlapped) overlapped[0] = overlapped[1] = overlapped[6] = 0;
+    return 0;
 }
 static int ShowMessenger(DWORD user, DWORD) { return ((int (*)(DWORD))0x816C2210)(user); }                                  // quick chat
 // 9199 (819169C0): message 21021h, hud.xex with {user, 7, tab}. 17559 opens hud.xex with a word in front for 21014h (816C77C8)
@@ -289,10 +291,7 @@ static int Connect(HANDLE module, const Shim* own, int count, bool page)        
             continue;
         }
         if (!m.slot) { XamPut(m.at, (DWORD)to); continue; }
-        XamPut(m.at, 0x3D600000 | ((DWORD)to >> 16));           // lis r11, to@h
-        XamPut(m.at + 4, 0x616B0000 | ((DWORD)to & 0xFFFF));    // ori r11, r11, to@l
-        XamPut(m.at + 8, 0x7D6903A6);                           // mtctr r11
-        XamPut(m.at + 12, 0x4E800420);                          // bctr
+        XamJump(m.at, to);
     }
     return missing;
 }
@@ -563,15 +562,39 @@ static int ShowingHook(void* app, DWORD message, DWORD* a, DWORD* b)
     Look(g_now != NULL);
     return ((int (*)(void*, DWORD, DWORD*, DWORD*))0x816A2B90)(app, message, a, b);
 }
-// xam: after the closing animation
-static void ClosedHook()
+static void NothingOpen()
 {
     bool ours = g_framed;
     EarlyDrop();
     Look(false);
     g_now = NULL;
     if (ours) ((void (*)(BOOL))0x8177E228)(TRUE);           // 948: XUI keeps up to 768 KB of pictures nobody uses (816C8328)
+}
+// xam: after the closing animation
+static void ClosedHook()
+{
+    NothingOpen();
     ((void (*)())0x816C9AB8)();
+}
+// xam 816CE6C4: a program didn't open, and whoever asked for it doesn't want it any more (r11 = 1): there is no error box then. With the
+// panel up it closes that next (816CD6E8). Without one (friends and others open it themselves) nothing else follows
+static void Cancelled() { if (!*(volatile DWORD*)0x81AA2188) NothingOpen(); }
+static __declspec(naked) void CancelledHook()               // in place of cmplwi cr6, r11, 1
+{
+    __asm {
+        cmplwi cr6, r11, 1
+        bnelr cr6
+        mflr r12
+        stw r12, -8(r1)
+        stwu r1, -0x60(r1)
+        bl Cancelled
+        addi r1, r1, 0x60
+        lwz r12, -8(r1)
+        mtlr r12
+        li r11, 1
+        cmplwi cr6, r11, 1
+        blr
+    }
 }
 
 // ---- the Guide ----
@@ -703,7 +726,8 @@ static int PageProc(DWORD message, DWORD* a, DWORD b)
         g_opening = false;
         LogNotify(0xE9000014, r, 0);
         Memory(0xE9000050);
-        if (g_now) { if (r < 0) Failed_(g_now); else g_failed[g_now - kPages] = 0; }
+        // 80004004: it already was about to close, not a failure. "Create profile" says so after B in the device selector (901065C8)
+        if (g_now && r != (int)0x80004004) { if (r < 0) Failed_(g_now); else g_failed[g_now - kPages] = 0; }
     }
     return r;
 }
@@ -808,37 +832,22 @@ static LONG UnloadHook(HANDLE module)
 #include "pages/dashlink.inl"
 
 // ---- installing ----
-static const struct { DWORD at, original; void* to; DWORD call; } kHooks[] = {
-    { 0x817E1CF0, 0x7D8802A6, (void*)PrefixHook, 0 }, { 0x817C4A58, 0x7CC83378, (void*)SceneCreate, 0 },
-    { 0x816CE4A0, 0x4BFC5969, (void*)OpeningHook, 1 }, { 0x816CE3B4, 0x4BFFB705, (void*)ClosedHook, 1 },
-    { 0x816CE5E8, 0x4BFD45A9, (void*)ShowingHook, 1 }, { 0x816A13FC, 0x4BFFF975, (void*)LaunchTitle, 1 },
-    { 0x816C8F14, 0x4BFD7E5D, (void*)LaunchForCd, 1 },
-    { 0x816AA664, 0x4803658D, (void*)ToastText, 1 }, { 0x816AA6A4, 0x4803654D, (void*)ToastText, 1 },
-    { 0x816AA784, 0x4803646D, (void*)ToastText, 1 }, { 0x816923FC, 0x48036835, (void*)IconLocator, 1 },
-    { 0x816BCD70, 0x48138AA9, (void*)SizeHook, 1 }, { 0x816BCDC8, 0x483B54ED, (void*)LoadHook, 1 },
-    { 0x816BCED8, 0x4BFE5CB9, (void*)OpenHook, 1 },
-    { 0x81693F78, 0x48129E71, (void*)FrameName, 1 }, { 0x81693F9C, 0x48129E4D, (void*)FrameName, 1 },
-    { 0x816C1774, 0x4801B9A5, (void*)SigninGateHook, 1 }, { 0x816CD3F4, 0x4BFDDEB5, (void*)ToastStep, 1 },
-    { 0x816BCF14, 0x483B5381, (void*)UnloadHook, 1 }, { 0x816BD010, 0x483B5285, (void*)UnloadHook, 1 },
+static const XamHook kHooks[] = {
+    { 0x817E1CF0, 0x7D8802A6, (void*)PrefixHook }, { 0x817C4A58, 0x7CC83378, (void*)SceneCreate },
+    { 0x816CE4A0, 0x4BFC5969, (void*)OpeningHook }, { 0x816CE3B4, 0x4BFFB705, (void*)ClosedHook },
+    { 0x816CE5E8, 0x4BFD45A9, (void*)ShowingHook }, { 0x816A13FC, 0x4BFFF975, (void*)LaunchTitle },
+    { 0x816C8F14, 0x4BFD7E5D, (void*)LaunchForCd },
+    { 0x816AA664, 0x4803658D, (void*)ToastText }, { 0x816AA6A4, 0x4803654D, (void*)ToastText },
+    { 0x816AA784, 0x4803646D, (void*)ToastText }, { 0x816923FC, 0x48036835, (void*)IconLocator },
+    { 0x816BCD70, 0x48138AA9, (void*)SizeHook }, { 0x816BCDC8, 0x483B54ED, (void*)LoadHook },
+    { 0x816BCED8, 0x4BFE5CB9, (void*)OpenHook },
+    { 0x81693F78, 0x48129E71, (void*)FrameName }, { 0x81693F9C, 0x48129E4D, (void*)FrameName },
+    { 0x816C1774, 0x4801B9A5, (void*)SigninGateHook }, { 0x816CD3F4, 0x4BFDDEB5, (void*)ToastStep },
+    { 0x816CE6C4 | MAKE_CALL, 0x2B0B0001, (void*)CancelledHook },
+    { 0x816BCF14, 0x483B5381, (void*)UnloadHook }, { 0x816BD010, 0x483B5285, (void*)UnloadHook },
 };
 #define HOOKS (sizeof(kHooks) / sizeof(kHooks[0]))
 #define STUBS 0x81A7F400                    // behind music.cpp's
-static bool Hook()
-{
-    int i;
-    for (i = 0; i < HOOKS; i++) if (*(DWORD*)kHooks[i].at != kHooks[i].original) return false;
-    for (i = 0; i < HOOKS * 4; i++) if (((const DWORD*)STUBS)[i]) return false;
-    for (i = 0; i < HOOKS; i++) {
-        DWORD s = STUBS + i * 16, to = (DWORD)kHooks[i].to;
-        XamPut(s, 0x3D600000 | (to >> 16));
-        XamPut(s + 4, 0x616B0000 | (to & 0xFFFF));
-        XamPut(s + 8, 0x7D6903A6);
-        XamPut(s + 12, 0x4E800420);
-    }
-    for (i = 0; i < HOOKS; i++) XamPut(kHooks[i].at, 0x48000000 | ((STUBS + i * 16 - kHooks[i].at) & 0x03FFFFFC) | kHooks[i].call);
-    return true;
-}
-
 static void Load(void*)                     // a xam task: the modules belong to the system, not to the dash
 {
     const DWORD* stock = (const DWORD*)STOCK_PROC;
@@ -849,7 +858,7 @@ static void Load(void*)                     // a xam task: the modules belong to
     LogNotify(0xE9000021, r, (DWORD)module);
     if (r >= 0) g_toastModule = module;
     g_stock = (Proc)stock[0];
-    if (!Hook()) { LogNotify(0xE9000006, 0, 1); return; }
+    if (!XamHooks(kHooks, HOOKS, STUBS)) { LogNotify(0xE9000006, 0, 1); return; }
     XamPut(STOCK_PROC, (DWORD)GuideProc);
     g_ready = true;
 }

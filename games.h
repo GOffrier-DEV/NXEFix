@@ -7,7 +7,8 @@ struct GameRec {
     DWORD media, stamp;                     // media id; size and time of default.xex
     volatile DWORD icon;                    // where its picture is in games.icn. 0: not looked for yet, 1: it has none
     WORD iconLength;
-    volatile WORD hidden;                   // deleted in the dash: gone until the dash starts again
+    volatile BYTE hidden;                   // deleted in the dash: gone until the dash starts again
+    BYTE disc;                              // 1, 2, .. of a game with several
     DWORD path;                             // place in GameIndex::text: Game or Group\Game
 };
 struct GameIndex {

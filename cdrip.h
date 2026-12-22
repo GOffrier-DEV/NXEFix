@@ -12,7 +12,7 @@ enum CdRipLookup { CDRIP_NONE, CDRIP_FOUND, CDRIP_NO_MATCH, CDRIP_OFFLINE };
 struct CdRipEdition { WCHAR title[128], artist[128]; WCHAR line[128]; };     // line: year, country, label, catalogue number, format; what tells editions apart
 struct CdRipTrack { WCHAR title[128], artist[128]; DWORD seconds; };
 struct CdRipState {
-    CdRipStatus status; CdRipLookup lookup; HRESULT error;
+    CdRipStatus status; CdRipLookup lookup; HRESULT error;          // error with CDRIP_READY: ERROR_TIME_SKEW when OFFLINE is the console's date, not the network
     DWORD editions, tracks;
     DWORD track, trackPercent, discPercent, done, total;    // while ripping: track is the number on the disc
     DWORD verified;                                         // tracks AccurateRip agrees with

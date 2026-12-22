@@ -22,6 +22,7 @@ struct Mc {
     uint16_t crc[256];
     uint8_t seg[255];           /* Opus: page being read */
     int ns, si, preskip;
+    int streams, keep;          /* Opus: in the file, and which of them are heard (bits); keep 0: all, as they are */
     uint32_t serial;
 };
 
@@ -265,6 +266,91 @@ static int64_t opus_length(Mc* m)
     return g;
 }
 
+/* 5.1 and others are several streams in one packet, and only the front three channels are heard: the others needn't be decoded.
+   Makes a header of three channels, left, centre and right, with the streams that have them */
+static void opus_front(Mc* m)
+{
+    uint8_t *b = m->b, *map = b + 21, to[3];
+    int ch = b[9], streams, pairs, keep = 0, i, k;
+    if (m->n < 21 + ch || b[18] != 1 || ch < 5 || ch > 8) return;     /* 4: no centre */
+    streams = b[19];
+    pairs = b[20];
+    if (streams > 16 || pairs > streams) return;
+    for (i = 0; i < ch; i++) if (map[i] != 255 && map[i] >= streams + pairs) return;
+    for (i = 0; i < 3; i++) if (map[i] != 255) keep |= 1 << (map[i] < 2 * pairs ? map[i] / 2 : map[i] - pairs);
+    if (!keep || keep == (1 << streams) - 1) return;
+    b[19] = b[20] = 0;
+    for (k = 0; k < streams; k++) if (keep >> k & 1) { b[19]++; b[20] += k < pairs; }
+    for (i = 0; i < 3; i++) {
+        int s = map[i] < 2 * pairs ? map[i] / 2 : map[i] - pairs, at = 0;
+        for (k = 0; k < s && map[i] != 255; k++) at += keep >> k & 1;
+        to[i] = map[i] == 255 ? 255 : s < pairs ? 2 * at + (map[i] & 1) : b[20] + at;
+    }
+    memcpy(map, to, 3);
+    b[9] = m->ch = 3;
+    m->n = 21 + 3;
+    m->streams = streams;
+    m->keep = keep;
+}
+
+static int opus_lace(const uint8_t* b, int n, int* at)     /* a length; -1: cut off */
+{
+    int v;
+    if (*at >= n) return -1;
+    if ((v = b[(*at)++]) < 252) return v;
+    return *at < n ? v + 4 * b[(*at)++] : -1;
+}
+/* RFC 6716, appendix B: what one stream has of a packet, all but the last say their length. Returns the size, 0: damaged.
+   from, to: the length that the last one doesn't have */
+static int opus_part(const uint8_t* b, int n, int* from, int* to)
+{
+    int at = 1, code, count, vbr, sum = 0, len, i;
+    if (n < 2) return 0;
+    code = b[0] & 3;
+    count = code ? 2 : 1;
+    vbr = code == 2;
+    if (code == 3) {
+        count = b[1] & 63;
+        vbr = b[1] >> 7;
+        at = 2;
+        if (!count) return 0;
+        if (b[1] & 64) do {
+            if (at >= n) return 0;
+            i = b[at++];
+            sum += i == 255 ? 254 : i;
+        } while (i == 255);
+    }
+    if (vbr) for (i = 1; i < count; i++) {
+        if ((len = opus_lace(b, n, &at)) < 0) return 0;
+        sum += len;
+    }
+    *from = at;
+    if ((len = opus_lace(b, n, &at)) < 0) return 0;
+    *to = at;
+    at += sum + (vbr ? len : len * count);
+    return at <= n ? at : 0;
+}
+static int opus_cut(Mc* m)      /* the packet with the streams to keep: its new size, 0: damaged */
+{
+    uint8_t* b = m->b;
+    int at = 0, to = 0, i;
+    for (i = 0; i < m->streams; i++) {
+        int from = 0, end = 0, size = i + 1 < m->streams ? opus_part(b + at, m->n - at, &from, &end) : m->n - at;
+        if (size <= 0) return 0;
+        if (m->keep >> i & 1) {
+            if (!(m->keep >> (i + 1))) {                /* now the last one */
+                memmove(b + to, b + at, from);
+                memmove(b + to + from, b + at + end, size - end);
+                return to + from + size - end;
+            }
+            memmove(b + to, b + at, size);
+            to += size;
+        }
+        at += size;
+    }
+    return 0;
+}
+
 static int opus_open(Mc* m)     /* at the file's start */
 {
     int64_t g;
@@ -274,6 +360,7 @@ static int opus_open(Mc* m)     /* at the file's start */
     m->ch = m->b[9];
     m->rate = 48000;
     m->preskip = l16(m->b + 10);
+    opus_front(m);
     if (!m->ch || m->ch > 8 || !open_dec(m, &ff_opus_decoder, m->b, m->n)) return 0;
     if (!packet(m, 0)) return 0;                        /* tags */
     while (m->si >= m->ns) {                            /* audio starts on a new page */
@@ -294,6 +381,7 @@ static int opus_next(Mc* m)
 {
     m->off = m->avail = 0;
     if (!packet(m, 1)) return 0;
+    if (m->n && m->keep) m->n = opus_cut(m);
     if (!m->n) return 1;
     memset(m->b + m->n, 0, PAD);
     feed(m, m->b, m->n);

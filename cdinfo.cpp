@@ -65,14 +65,8 @@ static bool XamReady()                      // the hook is in, or goes in now
     static int is;                          // 1 yes, 2 no
     if (is) return is == 1;
     is = 2;
-    const DWORD* s = (const DWORD*)STUB;
-    if (!MmIsAddressValid((void*)s) || *CD != CD_VT || *(DWORD*)NAMES_CALL != 0x4BFFF189 || s[0] || s[1] || s[2] || s[3]) return false;
-    const DWORD to = (DWORD)NamesHook;
-    XamPut(STUB, 0x3D600000 | (to >> 16));              // lis r11, to@h
-    XamPut(STUB + 4, 0x616B0000 | (to & 0xFFFF));       // ori r11, r11, to@l
-    XamPut(STUB + 8, 0x7D6903A6);                       // mtctr r11
-    XamPut(STUB + 12, 0x4E800420);                      // bctr
-    XamPut(NAMES_CALL, 0x48000001 | ((STUB - NAMES_CALL) & 0x03FFFFFC));
+    static const XamHook kNames = { NAMES_CALL, 0x4BFFF189, (void*)NamesHook };
+    if (!MmIsAddressValid((void*)STUB) || *CD != CD_VT || !XamHooks(&kNames, 1, STUB)) return false;
     is = 1;
     return true;
 }

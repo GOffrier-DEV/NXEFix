@@ -14,6 +14,7 @@ extern "C" {
     LONG ObCreateSymbolicLink(KSTR*, KSTR*);
     DWORD MmQueryAddressProtect(void*);
     LONG KeSetBasePriorityThread(void*, LONG);
+    LONG KeSetPriorityClassThread(void*, BOOL);
     void ObReferenceObject(void*);
     void ObDereferenceObject(void*);
     LONG KeDelayExecutionThread(int, int, LARGE_INTEGER*);
@@ -105,7 +106,13 @@ static volatile LONG g_paceLock;
 static void PaceLock()   { while (InterlockedCompareExchange(&g_paceLock, 1, 0)) Sleep(0); }
 static void PaceUnlock() { InterlockedExchange(&g_paceLock, 0); }
 static DWORD Ms() { return (DWORD)(__mftb() / 50000); }
-#define HIGH 8                              // level with ordinary title threads
+// Its class is the system's: base 5, and never above 9 whatever is added. Ordinary title threads have 13: only the title's class gets there.
+// One above them, or each rest in Decode would cost another 20 ms, the time a busy one of the same level may keep the processor
+static void Raise(void* thread, bool high)
+{
+    KeSetPriorityClassThread(thread, high);
+    KeSetBasePriorityThread(thread, high ? 1 : 0);
+}
 
 static __declspec(naked) void* CurrentThread()
 {
@@ -114,33 +121,34 @@ static __declspec(naked) void* CurrentThread()
         blr
     }
 }
-static void Decide()                        // locked
-{
-    if (g_player && PaceDecide(g_pace, Ms())) KeSetBasePriorityThread(g_player, g_pace.high ? HIGH : 0);
-}
+// Locked; true: Raise the thread, after unlocking when it is this one. Lowered it may not run again for long, and MusicPace couldn't get the lock
+static bool Decide() { return g_player && PaceDecide(g_pace, Ms()); }
 static void PaceSong(int bytesPerSecond)    // a song starts on this thread; 0: ended
 {
     void *now = bytesPerSecond ? CurrentThread() : NULL, *old;
     if (now) ObReferenceObject(now);
     PaceLock();
     old = g_player;
-    if (old) KeSetBasePriorityThread(old, 0);
     g_player = now;
     g_pace.high = false;
     if (now) {
         PaceReset(g_pace, Ms(), bytesPerSecond);
         g_pace.lowest = g_pace.full;
         g_pace.raised = 0;
-        Decide();
+        Decide();                           // yes: nothing is waiting
     }
     PaceUnlock();
-    if (old) ObDereferenceObject(old);
+    if (now) Raise(now, true);
+    if (old) {
+        if (old != now) Raise(old, false);
+        ObDereferenceObject(old);
+    }
 }
 // Every 10 ms from a thread that always gets to run: the player's own can't raise itself while it is kept waiting
 void MusicPace()
 {
     if (!g_player || InterlockedCompareExchange(&g_paceLock, 1, 0)) return;
-    if (!g_pace.high) Decide();
+    if (!g_pace.high && Decide()) Raise(g_player, true);
     PaceUnlock();
 }
 
@@ -258,7 +266,7 @@ static int Decode(void* codec, DWORD room, DWORD* out)
     const DWORD ch = s.channels, div = s.div;
     const DWORD rate = s.rate / div;
     DWORD left = room / (ch * 2), done = 0, slice = 0;
-    ULONGLONG start = __mftb();
+    ULONGLONG start = __mftb(), from = start;
     PaceLock();
     PaceEnter(g_pace, Ms());
     PaceUnlock();
@@ -280,23 +288,27 @@ static int Decode(void* codec, DWORD room, DWORD* out)
         left -= k;
         if (got < want * div) break;
 
-        // what is waiting decides the priority; when raised, never more than about a millisecond in one go
+        // what is waiting decides the priority. Raised, a piece of 20 ms takes 16 with the rest after it: enough to catch up, and
+        // the others get what decoding leaves of them. At a song's start somebody waits for it: the shortest rest
         slice += k;
-        bool rest = false;
+        int rest = 0;
         if (slice >= rate / 50) {
             PaceLock();
             PaceMade(g_pace, Ms(), (int)((ULONGLONG)slice * 1000000 / rate));
-            Decide();
-            rest = g_pace.high;
+            const bool change = Decide(), high = g_pace.high;
+            if (high) rest = g_pace.filling ? 1 : PaceRest((int)((ULONGLONG)slice * 1000 / rate), (int)((__mftb() - from) / 50000));
             PaceUnlock();
+            if (change) Raise(CurrentThread(), high);
             slice = 0;
+            from = __mftb();
         }
         if (rest && left) {
             ULONGLONG t = __mftb();
             LARGE_INTEGER ms;
-            ms.QuadPart = -10000;
+            ms.QuadPart = -10000 * rest;
             KeDelayExecutionThread(0, FALSE, &ms);
-            start += __mftb() - t;
+            from = __mftb();
+            start += from - t;
         }
     }
     s.busy += __mftb() - start;
@@ -304,8 +316,9 @@ static int Decode(void* codec, DWORD room, DWORD* out)
     PaceLock();
     if (slice) PaceMade(g_pace, Ms(), (int)((ULONGLONG)slice * 1000000 / rate));
     g_pace.left = Ms();
-    Decide();
+    const bool change = Decide(), high = g_pace.high;
     PaceUnlock();
+    if (change) Raise(CurrentThread(), high);
     if (!done) return 0;                                    // end of the song
     *out = done * ch * 2;
     return ((int (*)(void*, DWORD))VT(sink, 72))(sink, *out);
@@ -402,10 +415,8 @@ static int TagHook(void* reader, const char* device, const WCHAR* path, BYTE* so
 }
 
 // ---- installing ----
-// xam is out of reach of a branch from here: each hook gets a jump in the unused end of xam's last code page.
 #define STUBS 0x81A7F000
-struct Hook { DWORD at, original; void* to; };
-static const Hook kHooks[] = {
+static const XamHook kHooks[] = {
     { 0x81707864, 0x4BFFF1D5, (void*)OpenHook },
     { 0x81707890, 0x48005B31, (void*)CodecHook },
     { 0x8187F57C, 0x4BFE335D, (void*)TypeHook },
@@ -413,6 +424,10 @@ static const Hook kHooks[] = {
     { 0x8187A810, 0x48004CE9, (void*)TagHook },
     { 0x8187FB58, 0x4BFFF9A1, (void*)TagHook },
     { 0x818704E4, 0x4800E385, (void*)LibrarySavePlaylistSong },
+#ifdef DELETE_FILES                        // waits for the owner of this console to say yes: Delete in the dash then deletes the files
+    { 0x81700758, 0x481611F1, (void*)LibraryDeleteSong },
+    { 0x817007C8, 0x48161199, (void*)LibraryDeleteGroup },
+#endif
 };
 #define HOOKS (sizeof(kHooks) / sizeof(kHooks[0]))
 
@@ -437,22 +452,6 @@ static void Put(DWORD at, DWORD value)
     if (protect) MmSetAddressProtect(p, 4, protect);
 }
 void XamPut(DWORD at, DWORD value) { Put(at, value); }
-
-static bool Install()
-{
-    int i;
-    for (i = 0; i < HOOKS; i++) if (*(DWORD*)kHooks[i].at != kHooks[i].original) return false;
-    for (i = 0; i < HOOKS * 4; i++) if (((DWORD*)STUBS)[i]) return false;
-    for (i = 0; i < HOOKS; i++) {
-        DWORD s = STUBS + i * 16, to = (DWORD)kHooks[i].to;
-        Put(s, 0x3D600000 | (to >> 16));            // lis r11, to@h
-        Put(s + 4, 0x616B0000 | (to & 0xFFFF));     // ori r11, r11, to@l
-        Put(s + 8, 0x7D6903A6);                     // mtctr r11
-        Put(s + 12, 0x4E800420);                    // bctr
-    }
-    for (i = 0; i < HOOKS; i++) Put(kHooks[i].at, 0x48000001 | ((STUBS + i * 16 - kHooks[i].at) & 0x03FFFFFC));
-    return true;
-}
 
 // ---- for library.cpp ----
 #define FOLDER "\\Device\\Harddisk0\\Partition1\\Music\\"
@@ -495,7 +494,7 @@ DWORD MusicTags(const char* file, const WCHAR* path, TagFile& f, BYTE* song)
         if (size <= 0x7FFFFFFF) io.size = size;
         ReadTags(&io, t);
         CloseHandle(f.h);
-    }
+    } else t.disc = NOFILE;
     PutTags(song, t, path);
     return t.disc;
 }
@@ -521,6 +520,6 @@ bool DashRunning()
 // Once per power-on
 void MusicStart()
 {
-    bool hooks = Install();
+    bool hooks = XamHooks(kHooks, HOOKS, STUBS);
     LogNotify(0xE7000000, hooks, hooks && LibraryInstall());
 }

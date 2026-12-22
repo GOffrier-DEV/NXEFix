@@ -78,7 +78,6 @@ static U16 TrackOf(DWORD track, DWORD disc)
 struct Index {
     volatile LONG refs;
     bool pages;                             // the copy: all but the blocks is in one piece with this
-    DWORD generation;
     Song* songs;
     int count, room;
     Group* groups[KINDS];
@@ -305,6 +304,7 @@ struct Scan {
     int* table;                             // old's songs by path hash: index + 1, 0 free
     DWORD tableMask;
     int seen;
+    DWORD saved, pause;                     // when what has been read so far was saved, and how long until the next time
     bool changed, failed;                   // failed: out of memory
     char path[300];                         // "PrsmM:\Music\" and what follows
     WCHAR wide[260];
@@ -339,6 +339,20 @@ static const Song* FindOld(const Scan& s, DWORD stamp, const char* path)        
         if (o.stamp == stamp && !strcmp(PathOf(s.old, o, was), path)) return &o;
     }
     return NULL;
+}
+
+// The first scan of a big library takes minutes, and a game ends it: the next one goes on from here. Not when the old index knows more
+#define SAVE_PAUSE 60000
+static bool Arrange(Index* x);
+static bool Save(const Index* x);
+static void SaveSoFar(Scan& s)
+{
+    const DWORD now = GetTickCount();
+    if (now - s.saved < s.pause || (s.old && s.x->count <= s.old->count)) return;
+    if (Arrange(s.x)) Save(s.x);
+    s.saved = GetTickCount();
+    s.pause = SAVE_PAUSE + (s.saved - now) * 20;
+    LogNotify(0xE8000005, s.x->count, s.saved - now);
 }
 
 static void AddFile(Scan& s, const WIN32_FIND_DATAA& fd)
@@ -377,6 +391,7 @@ static void AddFile(Scan& s, const WIN32_FIND_DATAA& fd)
         n.ms = *(DWORD*)(s.song + 976);
         n.track = TrackOf(*(DWORD*)(s.song + 972), disc);
         n.format = (U16)*(DWORD*)(s.song + 980);
+        if (disc == NOFILE) n.stamp = ~n.stamp;     // written to just now, by FTP or the ripper: the next scan reads it again
         if (!(n.format & 0xC)) n.format = (U16)MusicType(name);
         title[39] = performer[39] = album[39] = albumArtist[39] = genre[39] = 0;
         // no tags: Artist\Album\song
@@ -408,6 +423,7 @@ static void AddFile(Scan& s, const WIN32_FIND_DATAA& fd)
         if (g.genre < 0) g.genre = of;
     }
     x->songs[x->count++] = n;
+    SaveSoFar(s);
 }
 
 static void Walk(Scan& s, char* end)        // end: where names go in s.path
@@ -732,10 +748,8 @@ static Index* Load()
     return x;
 }
 
-static void Publish(Index* x, bool same)    // same: what is there already, elsewhere in memory
+static void Publish(Index* x)
 {
-    static DWORD generation;
-    x->generation = (same ? generation : ++generation) & 0xFF;
     KeEnterCriticalRegion();                // or the old one stays for good
     Lock();
     Index* old = g_index;
@@ -749,7 +763,7 @@ static bool ToPages()                       // the index for games; false: too b
 {
     KeEnterCriticalRegion();
     Index *x = Grab(), *p = NULL;
-    if (x && !x->pages && (p = Pack(x)) != NULL) Publish(p, true);
+    if (x && !x->pages && (p = Pack(x)) != NULL) Publish(p);
     bool ok = p || (x && x->pages);
     Put(x);
     KeLeaveCriticalRegion();
@@ -765,7 +779,7 @@ static DWORD WINAPI ScanThread(LPVOID)
         Index* x = Load();
         LogNotify(0xE8000001, x ? x->count : 0, GetTickCount() - start);
         if (x) {
-            Publish(x, false);
+            Publish(x);
             LogNotify(0xE8000004, ToPages(), 0);        // 0: not in games
             Changed();
         }
@@ -783,11 +797,13 @@ static DWORD WINAPI ScanThread(LPVOID)
         if (s->changed && (s->x = NewIndex()) != NULL) {
             s->changed = false;
             s->seen = 0;
+            s->saved = GetTickCount();
+            s->pause = SAVE_PAUSE;
             Walk(*s, s->path + SCAN_SKIP);
             LogNotify(0xE8000000, s->x->count, GetTickCount() - start);     // songs, ms
             if (!s->failed && Arrange(s->x)) {
                 InterlockedIncrement(&s->x->refs);
-                Publish(s->x, false);
+                Publish(s->x);
                 Changed();
                 Release(s->old);            // makes room for the new one
                 s->old = NULL;
@@ -862,6 +878,21 @@ static void Drop(DWORD* st)
     free(m.refs);
     if (Alive(m)) Put(m.x);
     memset(&m, 0, sizeof(m));
+}
+
+// The dash's pages keep an album's item, and with it the id, while a scan changes the index: the id comes from the names, not from the place.
+// No record of the database has such an id
+static DWORD GroupId(const Index* x, int kind, int i)
+{
+    const Group& g = x->groups[kind][i];
+    DWORD h = g.hash;
+    if (kind == ALBUM) h = (h ^ h >> 15) * 0x01000193 ^ NameHash(Wide(x, g.artist));
+    return 0x40000000 | (h & 0x3FFFFFFF);
+}
+static int GroupOf(const Index* x, int kind, DWORD id)      // -1: not there any more
+{
+    for (int i = 0; i < x->groupCount[kind]; i++) if (GroupId(x, kind, i) == id) return i;
+    return -1;
 }
 
 static int ItemSize(int kind) { return kind == KINDS ? 984 : 820; }
@@ -962,7 +993,7 @@ static int Open(void* self, const DWORD* c, DWORD mask, DWORD kind, DWORD sort, 
     if (c) {
         if (id & 0x40000000) {
             only = true;
-            if (((id >> 16) & 0xFF) == x->generation && (int)(id & 0xFFFF) < x->groupCount[filter]) group = id & 0xFFFF;
+            group = GroupOf(x, filter, id);
         } else {
             LinkAll(self, x, filter);
             for (i = 0; i < x->groupCount[filter]; i++) if (x->groups[filter][i].stock == id) { group = i; break; }
@@ -1092,7 +1123,7 @@ static void PutGroup(const Index* x, int kind, int i, BYTE* item)
 {
     const Group& g = x->groups[kind][i];
     *(DWORD*)(item + 40) = *(DWORD*)(item + 44) = 3 + kind;
-    *(DWORD*)(item + 48) = 0x40000000 | (x->generation << 16) | i;          // no record has such an id: deleting fails harmlessly
+    *(DWORD*)(item + 48) = GroupId(x, kind, i);
     lstrcpynW((WCHAR*)(item + 572), (const WCHAR*)Wide(x, g.name), 40);
     if (kind == ALBUM) {
         lstrcpynW((WCHAR*)(item + 656), (const WCHAR*)Wide(x, g.artist), 40);
@@ -1196,6 +1227,55 @@ static int Stream(void* self, const DWORD* d, int type, int format, void** out)
     if (IsStock(d)) return ((int (*)(void*, const DWORD*, int, int, void**))STOCK(0x34))(self, d, type, format, out);
     return MusicOpen((const WCHAR*)d, type, out);
 }
+
+// ---- deleting ----
+// The dash asks first ("This will permanently delete it from the hard drive"), and takes the songs out of what is playing
+static int DeleteSongs(const Index* x, const WCHAR* song, int album)        // one by its path, or all of an album. E_ARG: none found
+{
+    int r = E_ARG;
+    for (int i = 0; i < x->count; i++) {
+        const Song& s = x->songs[i];
+        char path[SCAN_SKIP + 300];
+        strcpy(path, SCAN_ROOT);
+        PathOf(x, s, path + SCAN_SKIP);
+        if (song) {
+            WCHAR wide[260];
+            if (!ToWide(path + SCAN_SKIP, wide, 260) || wcscmp(wide, song)) continue;
+        } else if (s.in[ALBUM] != album) continue;
+        if (r == E_ARG) r = 0;
+        for (int tries = 0; !DeleteFileA(path); tries++) {
+            const DWORD e = GetLastError();
+            if (e == ERROR_FILE_NOT_FOUND || e == ERROR_PATH_NOT_FOUND) break;
+            if (e != ERROR_SHARING_VIOLATION || tries == 10) { r = HRESULT_FROM_WIN32(e); break; }
+            Sleep(50);                      // the player is just closing it
+        }
+        if (song || r < 0) break;
+    }
+    return r;
+}
+// In place of sub_81861948 (a song or a playlist's song) and sub_81861960 (an album, artist, genre or playlist)
+static int Delete(const DWORD* item, bool group)
+{
+    typedef int (*Stock)(const DWORD*);
+    int r = E_ARG;
+    if (item[0] == 0 && (group ? item[11] == 3 && item[12] != NONE && (item[12] & 0x40000000) : item[11] >= 0x10000)) {
+        Index* x = Hold();
+        if (x) {
+            const int album = group ? GroupOf(x, ALBUM, item[12]) : -1;
+            if (!group) r = DeleteSongs(x, (const WCHAR*)(item + 11), 0);
+            else if (album >= 0) r = DeleteSongs(x, NULL, album);
+            Release(x);
+        }
+        if (r != E_ARG) {                   // also after an error: some may be gone
+            if (KeGetCurrentProcessType() == 1 && DashRunning()) LibraryScan();
+            else g_scanTick = GetTickCount() - 30001;       // the next look at the albums
+        }
+        return r;
+    }
+    return group ? ((Stock)0x81861960)(item) : ((Stock)0x81861948)(item);
+}
+int LibraryDeleteSong(const DWORD* item)  { return Delete(item, false); }
+int LibraryDeleteGroup(const DWORD* item) { return Delete(item, true); }
 
 // sub_8187E868 stores a song in a saved playlist: Hard Drive's own as a record id, those of any other source as they
 // are. Ours take the second way, through an object that says it isn't Hard Drive.

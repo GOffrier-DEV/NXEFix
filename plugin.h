@@ -24,4 +24,9 @@ void MusicStart();                      // HDD:\Music in the music library (musi
 void CdRipDash();                       // the names of a CD (cdinfo.cpp) and Rip CD (cdrip.cpp): a new dash is in memory
 bool PackageLaunch(const char* name, DWORD flags = 0);      // starts the game folder a PRISM_ package stands for
 void LiveStatus(DWORD status);          // Live connection status, from the notify hook
+struct XamHook { DWORD at, original; void* to; };
+#define MAKE_CALL 1                     // added to at: a call in place of an instruction that isn't one
+void PatchJump(DWORD* f, const void* to);    // the same over code that runs already, in one cache line
+void XamJump(DWORD at, const void* to);  // writes "jump to" there, 16 bytes
+bool XamHooks(const XamHook* hooks, int count, DWORD stubs);     // into xam, all or none (nxefix.cpp)
 extern "C" void LogNotify(DWORD id, DWORD param, DWORD caller);

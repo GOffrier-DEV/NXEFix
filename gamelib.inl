@@ -20,12 +20,19 @@ extern "C" {
 #define ITEM_LESS(a, b)     ((char (*)(const BYTE*, const BYTE*))0x92275098)(a, b)          // of the library's tree
 #define TITLE_LESS(m, a, b) ((char (*)(const DWORD*, DWORD, DWORD))0x9226F030)(m, a, b)     // of a list on screen
 #define NO_PICTURE          ((const WCHAR*)0x92021398)
+#define DASH_TITLE(m, id)   (*(DWORD (**)(DWORD, DWORD*))(*(DWORD*)(m) + 12))(m, id)
+#define DASH_REMOVE(l, i)   ((int (*)(DWORD, const BYTE*))0x922769F0)(l, i)
+#define DASH_DROP(node)     ((void (*)(BYTE*, int))0x922752B8)(node, 1)
+#define DASH_NAME(to, from) ((void (*)(BYTE*, const BYTE*))0x9227A300)(to, from)
 #endif
 #define PENDING_ ((int)0x8000000A)
 #define ITEM    512                         // XCONTENT_DATA_INTERNAL
 #define META    37846                       // XCONTENT_METADATA
 #define PACKAGE 0xE000                      // what a game's package would take
-#define ONLY    0x4F4E4C59                  // in an item's +472, unused in games: there is no package behind it
+// an item's +472, unused in games: there is no package behind it, and it is not a game's first disc
+#define NOTE(item)      (*(DWORD*)((item) + 472))
+#define ONLY            0x4F4E4C00
+#define LATER           1
 
 static bool OurItem(const BYTE* item) { return *(const DWORD*)(item + 4) == 0x7000 && !memcmp(item + 264, "PRISM_", 6); }
 static DWORD ItemId(const BYTE* item)
@@ -46,6 +53,7 @@ static void MakeItem(BYTE* item, DWORD device, const GameIndex* x, const GameRec
     *(DWORD*)(item + 320) = g->title;
     *(ULONGLONG*)(item + 328) = PACKAGE;
     *(ULONGLONG*)(item + 336) = g->created;
+    if (g->disc > 1) NOTE(item) = LATER;
 }
 
 // ---- 1. the list of content ----
@@ -90,7 +98,7 @@ static void MergeGames(DWORD* list, DWORD device)       // list: items, order, c
         for (i = count - 1; i >= 0; ) {
             if (x->games[i].hidden) { i--; continue; }
             MakeItem(one, device, x, &x->games[i]);     // not in the list yet: before the first of ours the others lie right behind the gap
-            if (!has[i]) *(DWORD*)(one + 472) = ONLY;
+            if (!has[i]) NOTE(one) |= ONLY;
             for (; from >= 0 && ITEM_ORDER(items + from * ITEM, one) > 0; from--) memcpy(items + to-- * ITEM, items + from * ITEM, ITEM);
             memcpy(items + to-- * ITEM, one, ITEM);
             i--;
@@ -371,6 +379,9 @@ static int LoadHook(DWORD* task, char* changed, DWORD c)
 {
     bool ours = OurItem((const BYTE*)(task + 6));
     if (ours && g_content.started - g_content.loaded >= 2048) return PENDING_;     // the next round, 0.1 s later
+    // The library has one row for a title. The first one made gives it its name and picture and is the one that starts (92278DC8): disc 1,
+    // not whichever folder's hash is the smallest. The others wait for the next round
+    if (ours && (NOTE((BYTE*)(task + 6)) & LATER)) { NOTE((BYTE*)(task + 6)) &= ~LATER; return PENDING_; }
     g_loadsOurs = ours;
     int r = ((int (*)(DWORD*, char*, DWORD))0x9227BD50)(task, changed, c);
     g_loadsOurs = false;
@@ -465,13 +476,49 @@ static int DeleteHook(const BYTE* item, void* overlapped)   // XamContentDeleteI
 {
     if (!OurItem(item)) return ((int (*)(const BYTE*, void*))0x927415A4)(item, overlapped);
     GamesHide(ItemId(item));                // comes back with the next start of the dash, as before
-    if (*(const DWORD*)(item + 472) != ONLY) return ((int (*)(const BYTE*, void*))0x927415A4)(item, overlapped);
+    if (!(NOTE(item) & ONLY)) return ((int (*)(const BYTE*, void*))0x927415A4)(item, overlapped);
     ((void (*)(int, const BYTE*))0x922009D8)(1, item);      // xam's word for "deleted"
+    return 0;
+}
+// The library's question before that (9226D6A8 in 9226E400). For everything not installed from a disc it says that the profile the game was
+// downloaded with can download it again, which nobody can. The one for games from a disc only asks
+static int DeleteTextHook(DWORD box, const WCHAR* text, const WCHAR* name)      // name: the title's, at +8244
+{
+    if (TitleContent((DWORD)name - 8244)) text = ((const WCHAR* (*)(DWORD, int))0x9226ABB0)(*(const DWORD*)0x927F1660, 20);
+    return ((int (*)(DWORD, const WCHAR*, const WCHAR*))0x9226D6A8)(box, text, name);
+}
+// A game has gone from the list. 92279720 takes everything of the title on that device out of its row: with a second folder (another disc, a
+// real copy) the row vanished until the library was opened again. Only what has gone goes, and the row takes the name of what is first now
+static int RemoveHook(DWORD library, const BYTE* item)      // 922769F0 in 92277538
+{
+    DWORD titles = library + 68, id = *(const DWORD*)(item + 320);
+    BYTE* title = *(const DWORD*)(item + 4) == 0x7000 ? (BYTE*)DASH_TITLE(titles, &id) : NULL;
+    if (!title) return DASH_REMOVE(library, item);
+    int others = 0;
+    bool ours = OurItem(item);
+    BYTE **at = NULL, *node;
+    for (BYTE** p = (BYTE**)(title + 40); (node = *p) != NULL; p = (BYTE**)(node + 4)) {
+        const BYTE* o = *(BYTE**)node;
+        if (*(const DWORD*)o == *(const DWORD*)item && *(const DWORD*)(o + 4) == 0x7000 && !strncmp((const char*)o + 264, (const char*)item + 264, 42)) at = p;
+        else { others++; ours |= OurItem(o); }
+    }
+    if (!ours || !others) return DASH_REMOVE(library, item);
+    char isNew;
+    *TreeHook((BYTE**)(library + 524), item, &isNew) = 0;
+    if (at) {
+        node = *at;
+        *at = *(BYTE**)(node + 4);
+        if (*(BYTE***)(title + 44) == (BYTE**)(node + 4)) *(BYTE***)(title + 44) = at;
+        --*(int*)(title + 48);
+        DASH_DROP(node);
+        *(DWORD*)(title + 8240) = GetTickCount();
+        DASH_NAME(title + 8244, **(BYTE***)(title + 40) + 8);
+    }
     return 0;
 }
 static int StorageHook(DWORD* list, const BYTE* item)       // 922016D0 in Memory: what takes no space isn't listed
 {
-    if (OurItem(item) && *(const DWORD*)(item + 472) == ONLY) return -1;
+    if (OurItem(item) && (NOTE(item) & ONLY)) return -1;
     return ((int (*)(DWORD*, const BYTE*))0x922016D0)(list, item);
 }
 
@@ -513,10 +560,9 @@ static int DetailsHook(DWORD a, DWORD b)    // 81685588, the last that reads the
     return r;
 }
 #define XAM_STUBS 0x81A7F600                // behind guide.cpp's
-struct XamPatch { DWORD at, original; void* hook; };
 static void PatchXamScan()                  // once per power-on
 {
-    static const XamPatch kXam[] = {
+    static const XamHook kXam[] = {
         { 0x81684984, 0x4BFFED4D, (void*)FirstLookHook },
         { 0x816849E4, 0x4BFFECED, (void*)SeenHook }, { 0x81684A28, 0x4BFFECA9, (void*)SeenHook }, { 0x81684CC0, 0x4BFFEA11, (void*)SeenHook },
         { 0x81684D08, 0x4BFFE9C9, (void*)SeenHook }, { 0x81684DC0, 0x4BFFE911, (void*)SeenHook }, { 0x81684840, 0x4BFFEE91, (void*)SeenHook },
@@ -525,17 +571,7 @@ static void PatchXamScan()                  // once per power-on
     static bool done;
     if (done) return;
     done = true;
-    int i, n = sizeof(kXam) / sizeof(kXam[0]);
-    for (i = 0; i < n; i++) if (*(const DWORD*)kXam[i].at != kXam[i].original) return;
-    for (i = 0; i < n * 4; i++) if (((const DWORD*)XAM_STUBS)[i]) return;
-    for (i = 0; i < n; i++) {               // the plugin is out of a branch's reach from xam
-        DWORD s = XAM_STUBS + i * 16, to = (DWORD)kXam[i].hook;
-        XamPut(s, 0x3D600000 | (to >> 16));
-        XamPut(s + 4, 0x616B0000 | (to & 0xFFFF));
-        XamPut(s + 8, 0x7D6903A6);
-        XamPut(s + 12, 0x4E800420);
-    }
-    for (i = 0; i < n; i++) XamPut(kXam[i].at, 0x48000001 | ((XAM_STUBS + i * 16 - kXam[i].at) & 0x03FFFFFC));
+    XamHooks(kXam, sizeof(kXam) / sizeof(kXam[0]), XAM_STUBS);
 }
 // The tray (xam 816AE338). The first look at it after power-on takes "open" for "the disc has just gone" and starts "the dash", which is
 // 17559's: with an open tray ours was ended a second after it began. Nothing to start when it runs; from a game it is ours that comes
@@ -550,14 +586,8 @@ static LONG TrayHook(const char* path, const char* mount, const char* arguments,
 }
 static void PatchTray()                     // once per power-on, before that first look
 {
-    const DWORD at = 0x816AE448, s = 0x81A7F700, to = (DWORD)TrayHook;
-    const DWORD* stub = (const DWORD*)s;
-    if (*(const DWORD*)at != 0x4BFF2929 || stub[0] || stub[1] || stub[2] || stub[3]) return;
-    XamPut(s, 0x3D600000 | (to >> 16));
-    XamPut(s + 4, 0x616B0000 | (to & 0xFFFF));
-    XamPut(s + 8, 0x7D6903A6);
-    XamPut(s + 12, 0x4E800420);
-    XamPut(at, 0x48000001 | ((s - at) & 0x03FFFFFC));
+    static const XamHook kTray = { 0x816AE448, 0x4BFF2929, (void*)TrayHook };
+    XamHooks(&kTray, 1, 0x81A7F700);
 }
 static void GameLibReset()                  // Watch, before the dash is patched
 {
@@ -578,6 +608,7 @@ static void GameLibReset()                  // Watch, before the dash is patched
     { 0x9226FC60, 0x4BFFFC39, (void*)FillHook }, { 0x9226F4C8, 0x7D8802A6, (void*)AppendHook }, \
     { 0x922762A8, 0x7D8802A6, (void*)TreeHook }, \
     { 0x9227757C, 0x4BFFFB35, (void*)BulkStart }, { 0x922765A4, 0x4BF8B645, (void*)InsertHook }, { 0x922776D4, 0x4BFFD535, (void*)BulkEnd }, \
+    { 0x922776B8, 0x4BFFF339, (void*)RemoveHook }, \
     { 0x9227C2FC, 0x4BFFC7B5, (void*)ContentAlloc }, { 0x92278C90, 0x4BECB410, (void*)ContentFree }, \
     { 0x9227C694, 0x4BFFF6BC, (void*)LoadHook }, \
     { 0x9227AEA0, 0x484C68F5, (void*)LoadedHook }, { 0x9227AF08, 0x484C686D, (void*)DescriptionHook }, \
@@ -590,4 +621,5 @@ static void GameLibReset()                  // Watch, before the dash is patched
     { 0x92275340, 0x7D8802A6, (void*)VisibleHook }, \
     { 0x922800E4, 0x484C14C1, (void*)DeleteHook }, { 0x922ABD6C, 0x48495839, (void*)DeleteHook }, \
     { 0x922AC1EC, 0x484953B9, (void*)DeleteHook }, \
+    { 0x9226E650, 0x4BFFF059, (void*)DeleteTextHook }, \
     { 0x922A7BD0, 0x4BF59B01, (void*)StorageHook },

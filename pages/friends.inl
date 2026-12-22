@@ -90,9 +90,18 @@ static int VisualCreate(const WCHAR* name, const WCHAR* prefix, HANDLE* visual) 
     return ((int (*)(const WCHAR*, const WCHAR*, HANDLE*))0x817C4D88)(name, prefix ? prefix : L"nxe_", visual);
 }
 
+// 651. After a friend request was declined or withdrawn the page waits for 84000005 (9010AEB0) and shows an error after 20 seconds without it. That
+// comes from a message of the server (818DF3A8, as in 9199). With Xam.Community.xex at work (FC/58064) that one keeps the list and tells
+// xam what changed with FC/58016: for a removed entry that is 04000003 alone (818DF978)
+static BOOL NextNotification(HANDLE listener, DWORD wanted, DWORD* id, ULONG_PTR* parameter)
+{
+    BOOL (*next)(HANDLE, DWORD, DWORD*, ULONG_PTR*) = (BOOL (*)(HANDLE, DWORD, DWORD*, ULONG_PTR*))0x816A8C00;
+    return next(listener, wanted, id, parameter) || (wanted == 0x84000005 && next(listener, 0x04000003, id, parameter));
+}
+
 static const Shim kFriends[] = {
     { 467, (void*)NoTitleKey }, { 549, (void*)SetMessengerSignIn }, { 550, (void*)GetMessengerSignIn }, { 572, (void*)SaveLiveId },
-    { 574, (void*)GetPasswordSaved }, { 787, (void*)JoinById }, { 930, (void*)VisualCreate },
+    { 574, (void*)GetPasswordSaved }, { 651, (void*)NextNotification }, { 787, (void*)JoinById }, { 930, (void*)VisualCreate },
     { 1400, (void*)GetReminders }, { 1402, (void*)NoReminder }, { 1403, (void*)NoReminder },
     { 2814, (void*)PartyInvite }, { 2815, (void*)PartyList }, { 2823, (void*)PartyListInternal }, { 2825, (void*)PartyJoinable },
     { 2831, (void*)PartyState }, { 2840, (void*)PartyAccess },

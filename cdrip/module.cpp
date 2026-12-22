@@ -99,7 +99,7 @@ struct tm* localtime_r(const time_t*, struct tm*) { return NULL; }
 #ifdef CDRIP_TIMING                             // build.py --timing: the times of every track, for a test
 void LogCdDiagnostic(const char* text, HRESULT)
 {
-    if (strncmp(text, "CD rip track", 12)) return;
+    if (strncmp(text, "CD rip track", 12) && strncmp(text, "CD drive", 8)) return;
     HANDLE file = CreateFileA("PrsmM:\\cdrip.log", GENERIC_WRITE, FILE_SHARE_READ, NULL, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
     if (file == INVALID_HANDLE_VALUE) return;
     DWORD written;

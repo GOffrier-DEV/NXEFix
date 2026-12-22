@@ -4,7 +4,8 @@
 int MusicType(const WCHAR* name);                           // by extension: 4 MP3 and ours, 8 WMA, others
 int MusicInfo(const WCHAR* path, BYTE* song);               // fills xam's song record; path relative to HDD:\Music
 struct TagFile { HANDLE h; DWORD pos, at, have, chunk; BYTE buf[16384]; };
-DWORD MusicTags(const char* file, const WCHAR* path, TagFile& f, BYTE* song);  // the same for a scan; file: as the title opens it. The disc's number
+DWORD MusicTags(const char* file, const WCHAR* path, TagFile& f, BYTE* song);  // the same for a scan; file: as the title opens it. The disc's number, or
+#define NOFILE 0xFFFFFFFF                                    // it can't be opened: the title is its name
 int MusicOpen(const WCHAR* path, int type, void** stream);
 void MusicScanLink();                                       // makes PrsmM: for the calling title
 void XamPut(DWORD at, DWORD value);                         // writes a word of code or data in a system module
@@ -12,3 +13,5 @@ bool DashRunning();                                         // our 9199 dash is 
 
 bool LibraryInstall();
 int LibrarySavePlaylistSong(void* self, void* playlist, const DWORD* song);
+int LibraryDeleteSong(const DWORD* item);
+int LibraryDeleteGroup(const DWORD* item);

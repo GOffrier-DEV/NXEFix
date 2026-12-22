@@ -26,6 +26,7 @@ struct CdRip {
     disc360_musicbrainz_metadata* album;            // of the chosen edition or CD-TEXT, NULL without
     LONG wanted;                                    // ASK, NOBODY or an edition: what ChooseEdition was told
     volatile bool again;                            // .. and that it was
+    bool clock;                                     // the servers' certificates aren't valid at the console's date
 
     // Covers to look at. The small and the large ones have a thread each, so that they wait for nothing else
     struct Fetcher { CdRip* r; HANDLE wake, stop, thread; LONG wanted; bool busy; } fetch[2];
@@ -231,6 +232,7 @@ static CdRipLookup AskFor(CdRip* r, LONG wanted, bool more = false, DWORD began 
             } else if (!told && GetTickCount() - started > 30000) break;        // it isn't there any more
         } else if (s.musicbrainz != DISC360_CD_LOOKUP_PENDING) break;
     }
+    r->clock = s.clock_wrong != 0;
     CdRipLookup result = s.musicbrainz == DISC360_CD_LOOKUP_UNAVAILABLE ? CDRIP_OFFLINE : CDRIP_NO_MATCH;
     const disc360_musicbrainz_metadata* found = r->again ? NULL : disc360_cd_lookup_get_metadata(r->lookup);
     if (found && Keep(r, found)) result = CDRIP_FOUND;
@@ -247,6 +249,7 @@ static void LookUp(CdRip* r)
             wanted = r->wanted;
             r->again = false;
             r->state.status = CDRIP_LOOKING_UP;
+            r->clock = false;
             ResetEvent(r->stop);
         }
         SetAlbum(r, NULL);
@@ -256,6 +259,7 @@ static void LookUp(CdRip* r)
     } while (r->again && !r->quit);
     Lock lock(r);
     r->state.lookup = result;
+    r->state.error = result == CDRIP_OFFLINE && r->clock ? HRESULT_FROM_WIN32(ERROR_TIME_SKEW) : S_OK;
     r->state.status = r->cancel ? CDRIP_CANCELLED : r->again ? CDRIP_LOOKING_UP : CDRIP_READY;
 }
 
@@ -449,6 +453,9 @@ static HRESULT Folder(const char* path, bool* made)
     const DWORD error = GetLastError(), attributes = GetFileAttributesA(path);
     return attributes != (DWORD)-1 && (attributes & FILE_ATTRIBUTE_DIRECTORY) ? S_OK : HRESULT_FROM_WIN32(error);
 }
+#ifdef CDRIP_TIMING
+#include "measure.h"
+#endif
 struct Plan {
     disc360_cd_extract_track tracks[DISC360_MAX_TRACKS];
     char names[DISC360_MAX_TRACKS][NAME_MAX_ + 1], partial[MAX_PATH], artist[MAX_PATH], album[MAX_PATH];
@@ -459,6 +466,9 @@ static HRESULT Rip(CdRip* r, Plan& p)
     static const char* const kExtension[] = { ".wav", ".flac", ".opus" };
     static const disc360_cd_extract_format kFormat[] = { DISC360_EXTRACT_WAV, DISC360_EXTRACT_FLAC, DISC360_EXTRACT_OPUS };
     const disc360_musicbrainz_metadata* album = r->album;
+#ifdef CDRIP_TIMING
+    MeasureDrive(r);
+#endif
     if (!r->data && !r->lookup) OpenLookup(r, DISC360_LOOKUP_ACCURATERIP);
     ULONGLONG sectors = 0;
     DWORD count = 0;

@@ -42,6 +42,8 @@ inline void PaceMade(Pace& p, unsigned now, int us)
     if (p.filling && p.ahead >= p.period * 5000) p.filling = false;    // it starts playing after four
     if (!p.filling && p.ahead / 1000 < p.lowest) p.lowest = p.ahead / 1000;
 }
+// Raised: how long to rest, in ms, after a piece of so much music that took so long
+inline int PaceRest(int music, int took) { int r = music * 4 / 5 - took; return r > 1 ? r : 1; }
 // true: change to p.high. Raised below a third, until two thirds are there again
 inline bool PaceDecide(Pace& p, unsigned now)
 {
