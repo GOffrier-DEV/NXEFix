@@ -15,6 +15,7 @@ extern "C" {
     LONG XexGetModuleHandle(const char* name, HANDLE* module);
     LONG XexGetProcedureAddress(HANDLE module, DWORD ordinal, void** address);
     LONG XexUnloadImage(HANDLE module);
+    LONG MmQueryStatistics(DWORD* statistics);
     LONG XexGetModuleSection(HANDLE module, const char* name, void** data, DWORD* size);
 }
 
@@ -47,6 +48,56 @@ static bool Inside()
 }
 
 // ---- calls that changed or are gone ----
+// ---- skin.xex: 9199's visuals, frame, sounds and shared texts, in memory only while something of 9199's is open ----
+static HANDLE g_skinModule;
+static volatile LONG g_skinLock, g_skinWanted;
+static HANDLE SkinModule() { return g_skinModule; }
+static void Task(void (*function)(void*))
+{
+    DWORD attributes[2] = { 0x04000000, 0 };
+    HANDLE task = NULL;
+    LONG r = ((LONG (*)(void (*)(void*), void*, const DWORD*, HANDLE*))0x816BA440)(function, NULL, attributes, &task);
+    if (r < 0) LogNotify(0xE9000000, r, 0);
+    else if (task) ((void (*)(HANDLE))0x816B7B80)(task);
+}
+static void SkinLock() { while (InterlockedCompareExchange(&g_skinLock, 1, 0)) Sleep(5); }
+static void Memory(DWORD when)              // free pages of 4 KB: the title's, the system's
+{
+    DWORD s[26] = { sizeof(s) };
+    if (MmQueryStatistics(s) >= 0) LogNotify(when, s[3], s[14]);
+}
+static void SkinGone(void*)                 // a while after closing: the closing sound is from it
+{
+    Sleep(3000);
+    SkinLock();
+    if (!g_skinWanted && g_skinModule) {
+        LONG r = XexUnloadImage(g_skinModule);
+        LogNotify(0xE9000018, r, 0);
+        g_skinModule = NULL;
+    }
+    g_skinLock = 0;
+    Memory(0xE9000017);
+}
+static bool SkinFile(bool wanted)
+{
+    if (!wanted) {
+        if (InterlockedExchange(&g_skinWanted, 0)) Task(SkinGone);
+        return true;
+    }
+    SkinLock();
+    g_skinWanted = 1;
+    if (!g_skinModule) {
+        HANDLE module = NULL;
+        LONG r = XexLoadImage(FOLDER "skin.xex", 8, 0, &module);
+        if (r >= 0) {
+            if (*(WORD*)((BYTE*)module + 0x40) == 0xFFFF) *(WORD*)((BYTE*)module + 0x40) = 1;     // load count, see PageLoad
+            g_skinModule = module;
+        } else LogNotify(0xE9000018, r, 1);
+    }
+    g_skinLock = 0;
+    return g_skinModule != NULL;
+}
+
 #define SCENES 16
 static HANDLE g_scenes[SCENES];             // the latest ones it made
 static DWORD g_nextScene;
@@ -80,7 +131,7 @@ static int SceneCreate(const WCHAR* base, const WCHAR* file, void* init, HANDLE*
     if (ToastScene(base, file, init, scene, &toast)) return toast;
     WCHAR frame[64];
     if (g_makeFrame && file && wcsstr(file, L"hudbkgnd.xur")) {
-        ((int (*)(HANDLE, const WCHAR*, const WCHAR*, WCHAR*, DWORD))0x816C8A48)(g_module, L"skin", L"hudbkgnd.xur", frame, 64);
+        ((int (*)(HANDLE, const WCHAR*, const WCHAR*, WCHAR*, DWORD))0x816C8A48)(SkinModule(), L"skin", L"hudbkgnd.xur", frame, 64);
         LONG* slot = Enter();
         int r = ((int (*)(const WCHAR*, const WCHAR*, void*, DWORD, DWORD, HANDLE*))0x817C47D8)(base, frame, init, 0, 0, scene);
         Leave(slot);
@@ -117,7 +168,7 @@ static int DynamicLocator(DWORD, HANDLE module, const WCHAR* section, const WCHA
 static int LoadTexts(const WCHAR* file, void** table)       // the shared texts are looked up by number, and those moved
 {
     WCHAR own[128];
-    if (!wcsncmp(file, L"sharedres://", 12)) { DynamicLocator(0, g_module, L"skin", file + 12, own, 128); file = own; }
+    if (!wcsncmp(file, L"sharedres://", 12)) { DynamicLocator(0, SkinModule(), L"skin", file + 12, own, 128); file = own; }
     return ((int (*)(const WCHAR*, void**))0x817C18E0)(file, table);
 }
 // The Games tab asks the marketplace for add-ons of the last game. No answer comes any more and the Guide can't close
@@ -260,7 +311,7 @@ static void Skin(bool load)                 // in memory only while a 9199 page 
     if (g_skin == load) return;
     if (load) {
         WCHAR file[64];
-        DynamicLocator(0, g_module, L"skin", L"skin.xur", file, 64);
+        DynamicLocator(0, SkinModule(), L"skin", L"skin.xur", file, 64);
         int r = ((int (*)(const WCHAR*, const WCHAR*))0x817C62C0)(file, kPrefix);
         LogNotify(0xE9000008, r, GetCurrentThreadId());
         g_skin = true;                      // also after a failure: part of it may be there
@@ -394,13 +445,17 @@ static void Failed_(const Page* page) { BYTE& f = g_failed[page - kPages]; if (f
 static bool Look(bool ours)                 // on the Guide's thread only, while no page is in the frame
 {
     if (ours) {
-        Skin(true);
-        if (Reframe(true)) { Font(true); CardScore(true); return true; }
+        if (!g_framed) Memory(0xE9000016);
+        if (SkinFile(true)) {
+            Skin(true);
+            if (Reframe(true)) { Font(true); CardScore(true); Memory(0xE9000017); return true; }
+        }
     }
     Reframe(false);
     CardScore(false);
     Font(false);
     Skin(false);
+    SkinFile(false);
     return !ours;
 }
 
@@ -663,9 +718,5 @@ void GuideStart()
         g_there[i] = GetFileAttributesA(path) != (DWORD)-1;
     }
     if (!g_there[0]) return;                // the skin is in there
-    DWORD attributes[2] = { 0x04000000, 0 };
-    HANDLE task = NULL;
-    LONG r = ((LONG (*)(void (*)(void*), void*, const DWORD*, HANDLE*))0x816BA440)(Load, NULL, attributes, &task);
-    if (r < 0) LogNotify(0xE9000000, r, 0);
-    else if (task) ((void (*)(HANDLE))0x816B7B80)(task);
+    Task(Load);
 }

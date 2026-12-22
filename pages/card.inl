@@ -6,7 +6,7 @@
 static bool CardFile(const WCHAR* file, WCHAR* own)
 {
     if (!wcsstr(file, L",gamercrd#GamerCard.xur")) return false;
-    return ((int (*)(HANDLE, const WCHAR*, const WCHAR*, WCHAR*, DWORD))0x816C8A48)(g_module, L"skin", L"GamerCard.xur", own, 64) >= 0;
+    return ((int (*)(HANDLE, const WCHAR*, const WCHAR*, WCHAR*, DWORD))0x816C8A48)(SkinModule(), L"skin", L"GamerCard.xur", own, 64) >= 0;
 }
 static void CardScore(bool ours)            // addi r4, r10, L"%u" / L"%u %lc"
 {
