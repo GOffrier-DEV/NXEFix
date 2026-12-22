@@ -24,6 +24,7 @@ static volatile LONG g_count;
 
 extern "C" void LogNotify(DWORD id, DWORD param, DWORD caller)
 {
+    if (id == 0x02000001) LiveStatus(param);
     LONG i = g_count;
     if (i >= MAXLOG) return;
     g_count = i + 1;

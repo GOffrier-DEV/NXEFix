@@ -591,9 +591,44 @@ static void ForgetHomeFailure()
 {
     if (!*(volatile int*)0x92828CEC && *(volatile int*)0x92828CF0 == 1) *(volatile int*)0x92828CF0 = 0;
 }
+// ---- Live sign-in retry ----
+// xam signs in to Live once, as the dash starts. When the network isn't up yet that fails on the DNS lookup, and
+// nothing tries again. While home is on screen, ask for the same logon again, a few times and further and further apart.
+static volatile bool g_dnsFail, g_logon;    // the last logon failed on DNS; Watch is to start a logon
+static volatile DWORD g_failTick;
+static volatile int g_tries;
+void LiveStatus(DWORD status)               // every connection status xam broadcasts
+{
+    if (status == 0x80151903) { g_failTick = GetTickCount(); g_dnsFail = true; }
+    else if (status == 0x001510F0) { g_dnsFail = false; g_tries = 0; }      // connected
+}
+static void RetryTick()                     // home page timer, dash thread
+{
+    static const BYTE kDelay[] = { 3, 5, 10, 15, 30, 60, 60, 60 };      // seconds
+    if (!g_dnsFail || g_tries >= sizeof(kDelay) || GetTickCount() - g_failTick < kDelay[g_tries] * 1000u) return;
+    bool local = false;
+    for (int i = 0; i < 4; ++i) {
+        int state = XUserGetSigninState(i);
+        if (state == eXUserSigninState_SignedInToLive) { g_dnsFail = false; return; }
+        if (state == eXUserSigninState_SignedInLocally) local = true;
+    }
+    if (!local) return;
+    g_dnsFail = false;                      // set again if this one fails too
+    LogNotify(0xE5000000, ++g_tries, 0);
+    g_logon = true;
+}
+static void StartLogon()                    // Watch thread: from a system thread xam runs it as a task of its own
+{
+    // the logon xam does at the dash's start (0x8169F458): (no auto sign-in, don't wait, for the dash). It keeps
+    // the signed-in profiles.
+    const DWORD* f = (const DWORD*)0x816DD308;
+    if (f[0] == 0x7D8802A6 && f[1] == 0x480500BD) ((void (*)(int, int, int))f)(0, 0, 1);
+}
+
 static void ChannelTickHook(void* manager)      // the channel page's 20 ms timer
 {
     ((void (*)(void*))0x922CE690)(manager);
+    RetryTick();
     if (g_liveSync && ChannelReady) {
         g_liveSync = false;
         LogNotify(0xE4000000, *(volatile DWORD*)0x92828CEC, *(volatile DWORD*)0x92800F84);     // caller: launch data type
@@ -694,6 +729,8 @@ static DWORD WINAPI Watch(LPVOID)
             g_tileDone = false;
             AddTileOnce(false);
             g_liveSync = true;
+            g_tries = 0;
+            g_logon = false;
             for (int i = 0; i < PATCHES; ++i) {
                 const Patch& patch = kPatches[i];
                 // b / bl to the hook, keeping the link bit
@@ -701,6 +738,7 @@ static DWORD WINAPI Watch(LPVOID)
             }
             for (int i = 0; i < WORDS; ++i) Poke(kWords[i].at, kWords[i].value);
         }
+        if (g_logon) { g_logon = false; StartLogon(); }
         KeDelayExecutionThread(0, FALSE, &delay);
     }
 }

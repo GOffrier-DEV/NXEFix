@@ -12,4 +12,5 @@ void NotifyLogStart();
 void PackagesStart();
 void PkNote(char c);
 bool PackageLaunch(const char* name);   // starts the game folder a PRISM_ package stands for
+void LiveStatus(DWORD status);          // Live connection status, from the notify hook
 extern "C" void LogNotify(DWORD id, DWORD param, DWORD caller);
