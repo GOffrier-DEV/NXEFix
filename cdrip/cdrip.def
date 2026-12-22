@@ -1,0 +1,3 @@
+LIBRARY "cdrip.exe"
+EXPORTS
+    CdRipGetApi @1 NONAME

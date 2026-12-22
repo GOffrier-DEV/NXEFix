@@ -36,7 +36,7 @@ static const RipHost* g_host;
 #define OpenScene     ((int (*)(DWORD, DWORD, const WCHAR*, void*))0x9222B798)
 #define BasePath      ((DWORD (*)(DWORD))0x9222E960)
 #define DashText      ((const WCHAR* (*)(void*, int))0x9222F078)     // Strings.xus of music
-#define MusicTexts    ((void*)0x927F0D40)
+#define MusicTexts    (*(void**)0x927F0D40)                          // a pointer: the table is at 92813E50
 #define DashAlloc     ((void* (*)(DWORD))0x92144098)
 #define MusicBusy     ((int (*)())0x92238108)
 #define LockPlayer    ((int (*)(DWORD))0x921E8C30)                   // xam 7004C: stops the music, it can't start until 7004D (the page's end)
@@ -285,7 +285,7 @@ static DWORD WINAPI SessionThread(LPVOID)     // loads it and opens the disc: ne
     g.number = DISC;
     g_host->Link();
     ReadFormat();
-    bool ok = XexLoadImage(MODULE, 8, 0, &g.module) >= 0;
+    bool ok = XexLoadImage(MODULE, 9, 0, &g.module) >= 0;       // 9: a DLL of the title, see cdrip.cpp
     if (!ok) g.module = NULL;
     ok = ok && XexGetProcedureAddress(g.module, 1, (void**)&get) >= 0 && get && (g.api = get(CDRIP_VERSION)) != NULL &&
         g.api->version == CDRIP_VERSION && g.api->size >= sizeof(CdRipApi) && g.api->Open(&g.rip) >= 0 && g.rip;
@@ -777,6 +777,8 @@ static int ListProc(DWORD* list, DWORD* m)  // the list of 1021 asks for what it
     const DWORD i = p ? p[0] : 0;
     const DWORD editions = g.phase == LIST && g.rows ? g.rows - 1 : 0;      // rows with one
     const Edition* e = i < editions ? &g.editions[i] : NULL;
+    // p[2] 0: for the list itself, not for a row. List_LibBrowse has a text of its own where "1 of 9" is
+    if ((m[1] == XM_GET_TEXT || m[1] == XM_GET_IMAGE) && !p[2]) { p[m[1] == XM_GET_TEXT ? 3 : 4] = 0; m[2] = 1; return 0; }
     switch (m[1]) {
         case XM_GET_ITEMCOUNT:
             if (i) return 0;                // another question

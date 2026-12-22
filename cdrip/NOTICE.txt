@@ -1,0 +1,43 @@
+cdrip.xex, the CD ripping module of NXEfix
+==========================================
+It contains the following parts. Their licences are in the folder "licenses".
+
+lib360disc          https://github.com/GOffrier-DEV/lib360disc
+                    the CD parts only: CdRip, CdLookup, CdDiscId, Disc360CdExtract, Disc360CdLookup, Disc360Drive,
+                    XboxOpticalDrive. None of its GPL dependencies (libdvdread, libdvdnav, libdvdcss) is in here.
+                    GNU General Public License 2 or later, as its repository says.
+
+FFmpeg 9.1          https://github.com/FFmpeg/FFmpeg, revision 74e4393595cf2b5857f0da925c4e0dd74ea306e5
+                    libavformat, libavcodec, libavutil, libswresample
+                    GNU Lesser General Public License 2.1 or later. Configured without --enable-gpl, --enable-version3 and
+                    --enable-nonfree; its FLAC encoder, WAV, FLAC and Ogg Opus writers and resampler are used, unchanged.
+                    This software uses libraries from the FFmpeg project under the LGPLv2.1.
+
+libopus 1.6.1       https://opus-codec.org, https://downloads.xiph.org/releases/opus/opus-1.6.1.tar.gz
+                    SHA-256 6ffcb593207be92584df15b32466ed64bbec99109f007c82205f0194572411a1
+                    Copyright 2001-2023 Xiph.Org, Skype Limited, Octasic, Jean-Marc Valin, Timothy B. Terriberry, CSIRO,
+                    Gregory Maxwell, Mark Borgerding, Erik de Castro Lopo, Mozilla, Amazon. BSD licence with three clauses;
+                    unchanged. The patent licences it comes with are royalty-free and named in its licence text.
+
+BearSSL             https://www.bearssl.org, revision 7bea48e5e850ab4cafbe68d3765cdaba13a86d6f
+                    Copyright (c) 2016 Thomas Pornin. MIT licence.
+
+picolibc            https://github.com/picolibc/picolibc, as built by RXDK-360
+                    string, number and mathematical functions. BSD style licences of several holders, among them
+                    the Regents of the University of California, Red Hat, Sun Microsystems, Arm, Keith Packard, Joerg Wunsch.
+
+libc++ (LLVM)       https://libcxx.llvm.org, templates from its headers
+                    Apache License 2.0 with LLVM Exceptions: compiled into a program it asks for no notice.
+
+Parts of Microsoft's Xbox 360 XDK (xapilib, xnet, libcmt) are linked in as in every other NXEfix file.
+
+Source and relinking
+--------------------
+The complete source is NXEfix's plugin/cdrip and plugin/codec/elf2coff.py, lib360disc and the versions above of FFmpeg,
+libopus and BearSSL.
+plugin/cdrip/README.md says how cdrip.xex is built from it. To use a changed FFmpeg, change it in lib360disc/deps/ffmpeg or in its build
+folder and run build.cmd; or use the object files in cdrip-objects.zip of the same release, with the link step at the end of build.py.
+You may modify this module for your own use and reverse engineer it to debug such modifications.
+
+MusicBrainz, CUETools' database (db.cue.tools), the Cover Art Archive and AccurateRip are asked about the disc in the drive, over HTTPS.
+The requests hold the disc's identifier or table of contents and the name and version of NXEfix, nothing about the console or its owner.

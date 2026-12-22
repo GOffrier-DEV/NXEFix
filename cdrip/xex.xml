@@ -1,0 +1,12 @@
+<?xml version="1.0"?>
+<!-- A module of the title: the dash loads it, its memory is the dash's (sysdll would take the few system pages). -->
+<xex>
+  <format>
+    <compressed/>
+  </format>
+  <mediatypes>
+    <default/>
+    <allpackages/>
+  </mediatypes>
+  <baseaddr addr="0x9E000000"/>
+</xex>

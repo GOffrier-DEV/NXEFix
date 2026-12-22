@@ -30,7 +30,7 @@ static bool Load()                          // on the dash's UI thread
 {
     HANDLE module = NULL;
     RipPagesFn get = NULL;
-    LONG r = XexLoadImage(MODULE, 8, 0, &module);
+    LONG r = XexLoadImage(MODULE, 9, 0, &module);        // 9: a DLL (8) of the title (1). Without the 1 the kernel refuses it on a thread of the title: C0000022 (XexpAcquireLoaderLock)
     if (r >= 0 && (r = XexGetProcedureAddress(module, 1, (void**)&get)) >= 0 && get) g_pages = get(&kHost);
     if (r >= 0 && !g_pages) XexUnloadImage(module);
     LogNotify(0xEA000003, r, g_pages != NULL);
