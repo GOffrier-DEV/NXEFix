@@ -92,6 +92,25 @@ static LONG LaunchTitle(const char* path, const char* mount, const char* argumen
     return ((LONG (*)(const char*, const char*, const char*, DWORD))0x816A0D70)(path, mount, arguments, flags);
 }
 
+// A music CD (xam 816C8E88): the dash asks for it to be played, and xam starts "the dash" again for that (flags 10, from a game 12), as
+// 9199's did. Without a path that is the one of 17559. Flag 2 would take the path away again
+bool GuideDashFull(char* to)                 // its \Device path, without a drive: a title's threads have other links than the Guide's. 340 characters
+{
+    if (!g_dash[0]) return false;
+    strcat(strcpy(to, g_dashFolder), g_dash + 6);                   // behind "PrsmD:"
+    return true;
+}
+static LONG LaunchForCd(const char* path, const char* mount, const char* arguments, DWORD flags)
+{
+    char full[340];
+    if (!path && (flags & 0x10) && GuideDashFull(full)) {
+        path = full;
+        flags = 0x10;
+        LogNotify(0xE9000055, 0, 0);
+    }
+    return ((LONG (*)(const char*, const char*, const char*, DWORD))0x816A0D70)(path, mount, arguments, flags);
+}
+
 // 660, Friends: joins a session in another game that is installed (9010BB68, flags 8000). As LaunchContent() for the game folders
 static int LaunchContentEx(BYTE* item, const char* file, DWORD flags)
 {

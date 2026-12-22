@@ -798,6 +798,7 @@ static const struct { DWORD at, original; void* to; DWORD call; } kHooks[] = {
     { 0x817E1CF0, 0x7D8802A6, (void*)PrefixHook, 0 }, { 0x817C4A58, 0x7CC83378, (void*)SceneCreate, 0 },
     { 0x816CE4A0, 0x4BFC5969, (void*)OpeningHook, 1 }, { 0x816CE3B4, 0x4BFFB705, (void*)ClosedHook, 1 },
     { 0x816CE5E8, 0x4BFD45A9, (void*)ShowingHook, 1 }, { 0x816A13FC, 0x4BFFF975, (void*)LaunchTitle, 1 },
+    { 0x816C8F14, 0x4BFD7E5D, (void*)LaunchForCd, 1 },
     { 0x816AA664, 0x4803658D, (void*)ToastText, 1 }, { 0x816AA6A4, 0x4803654D, (void*)ToastText, 1 },
     { 0x816AA784, 0x4803646D, (void*)ToastText, 1 }, { 0x816923FC, 0x48036835, (void*)IconLocator, 1 },
     { 0x816BCD70, 0x48138AA9, (void*)SizeHook, 1 }, { 0x816BCDC8, 0x483B54ED, (void*)LoadHook, 1 },

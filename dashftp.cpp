@@ -723,6 +723,7 @@ static DWORD WINAPI Watch(LPVOID)
                 if (is == kCalls[i].original) Put(kCalls[i]);
                 else LogNotify(0xE6000003, kCalls[i].at, is);
             }
+            CdRipDash();
             for (int i = 0; i < PATCHES; ++i) Put(kPatches[i]);
             for (int i = 0; i < WORDS; ++i) Poke(kWords[i].at, kWords[i].value);
         }

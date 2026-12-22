@@ -192,6 +192,25 @@ static void Info(Src& s, U32 size, Tags& t)         // LIST chunk of a WAV
     }
 }
 
+static void AlbumArtist(Src& s, U32 size, Tags& t)  // ID3 chunk of a WAV: INFO has no field for it. 2.3 as the ripper writes it
+{
+    U8 b[3 + 78];
+    if (size < 10 || !s.Get(b, 10) || memcmp(b, "ID3", 3) || b[3] != 3 || b[5]) return;
+    size -= 10;
+    while (size >= 10 && s.Get(b, 10) && b[0]) {
+        U32 n = ((U32)b[4] << 24) | B24(b + 5);
+        size -= 10;
+        if (n > size) return;
+        size -= n;
+        if (memcmp(b, "TPE2", 4)) { if (!s.Get(NULL, n)) return; continue; }
+        U32 k = n < sizeof(b) ? n : sizeof(b), i = 0;
+        if (!s.Get(b, k) || b[0] != 1 || b[1] != 0xFF) return;
+        for (; i < 39 && 4 + 2 * i < k; i++) t.albumArtist[i] = (U16)L16(b + 3 + 2 * i);
+        t.albumArtist[i] = 0;
+        return;
+    }
+}
+
 static bool Chunks(Src& s, Wav& w, Tags* t, bool toData)
 {
     U8 b[40];
@@ -218,6 +237,7 @@ static bool Chunks(Src& s, Wav& w, Tags* t, bool toData)
             if (!w.channels || w.channels > 8 || w.rate < 4000 || w.rate > 384000) return false;
             w.frame = w.channels * w.bits / 8;
         } else if (t && !memcmp(b, "LIST", 4)) Info(s, size, *t);
+        else if (t && !memcmp(b, "ID3 ", 4)) AlbumArtist(s, size, *t);
         if (!s.Go(start + size + (size & 1))) return false;
     }
     return false;

@@ -59,19 +59,19 @@ static void Close(SOCKET& s)
     s = INVALID_SOCKET;
 }
 
-static bool Prepare(SOCKET s)
+static bool Prepare(SOCKET s, bool local = true)       // 5802 keeps to the local network: a server outside is "unreachable" with it
 {
     BOOL on = TRUE;
     u_long nonblocking = 1;
-    setsockopt(s, SOL_SOCKET, 0x5802, (const char*)&on, sizeof(on));
+    if (local) setsockopt(s, SOL_SOCKET, 0x5802, (const char*)&on, sizeof(on));
     setsockopt(s, SOL_SOCKET, 0x5801, (const char*)&on, sizeof(on));
     return ioctlsocket(s, FIONBIO, &nonblocking) == 0;
 }
 
-static SOCKET MakeSocket()
+SOCKET NetSocket(bool local)                // these three also for cdinfo.cpp
 {
     SOCKET s = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
-    if (s != INVALID_SOCKET && !Prepare(s)) Close(s);
+    if (s != INVALID_SOCKET && !Prepare(s, local)) Close(s);
     return s;
 }
 
@@ -242,7 +242,7 @@ static bool OpenData(Session& s)
 {
     Close(s.data);
     if (s.active) {
-        s.data = MakeSocket();
+        s.data = NetSocket(true);
         if (s.data == INVALID_SOCKET) return false;
         if (connect(s.data, (sockaddr*)&s.port, sizeof(s.port)) != 0 && WSAGetLastError() != WSAEWOULDBLOCK) return false;
         if (!Wait(s.data, true, IO_MS)) return false;
@@ -298,7 +298,7 @@ static void Passive(Session& s, bool extended)
 {
     Close(s.pasv);
     s.active = false;
-    s.pasv = MakeSocket();
+    s.pasv = NetSocket(true);
     sockaddr_in a;
     memset(&a, 0, sizeof(a));
     a.sin_family = AF_INET;
@@ -663,6 +663,34 @@ static void Drives(bool mount)
     }
 }
 
+bool NetStart(char* ip)                     // ip is "-" without a network. false: nothing to end
+{
+    strcpy(ip, "-");
+    XNetStartupParams params;
+    memset(&params, 0, sizeof(params));
+    params.cfgSizeOfStruct = sizeof(params);
+    params.cfgFlags = XNET_STARTUP_BYPASS_SECURITY;
+    WSADATA wsa;
+    if (XNetStartup(&params)) return false;
+    if (WSAStartup(MAKEWORD(2, 2), &wsa)) { XNetCleanup(); return false; }
+    XNADDR address;
+    DWORD flags;
+    for (int i = 0; ; ++i) {
+        memset(&address, 0, sizeof(address));
+        flags = XNetGetTitleXnAddr(&address);
+        if (flags != XNET_GET_XNADDR_PENDING || i == 30) break;
+        Sleep(100);
+    }
+    const BYTE* b = (const BYTE*)&address.ina.s_addr;
+    if (address.ina.s_addr) Fmt(ip, 16, "%u.%u.%u.%u", b[0], b[1], b[2], b[3]);
+    return true;
+}
+void NetEnd()
+{
+    WSACleanup();
+    XNetCleanup();
+}
+
 const char* FtpStart(char* ip)
 {
     // FtpStop clears these. Still set, they belong to a dash that ended with the screen open: its handles are gone,
@@ -675,30 +703,13 @@ const char* FtpStart(char* ip)
     g_stop = 0;
     g_xferN = 0;
     g_clients = 0;
-    strcpy(ip, "-");
-    XNetStartupParams params;
-    memset(&params, 0, sizeof(params));
-    params.cfgSizeOfStruct = sizeof(params);
-    params.cfgFlags = XNET_STARTUP_BYPASS_SECURITY;
-    WSADATA wsa;
-    if (XNetStartup(&params)) return "NETWORK ERROR";
-    if (WSAStartup(MAKEWORD(2, 2), &wsa)) { XNetCleanup(); return "NETWORK ERROR"; }
+    if (!NetStart(ip)) return "NETWORK ERROR";
     g_net = true;
-    XNADDR address;
-    DWORD flags;
-    for (int i = 0; ; ++i) {
-        memset(&address, 0, sizeof(address));
-        flags = XNetGetTitleXnAddr(&address);
-        if (flags != XNET_GET_XNADDR_PENDING || i == 30) break;
-        Sleep(100);
-    }
-    const BYTE* b = (const BYTE*)&address.ina.s_addr;
-    if (!address.ina.s_addr) return "NO NETWORK";
-    Fmt(g_ip, sizeof(g_ip), "%u.%u.%u.%u", b[0], b[1], b[2], b[3]);
-    strcpy(ip, g_ip);
+    if (*ip == '-') return "NO NETWORK";
+    strcpy(g_ip, ip);
 
     Drives(true);
-    g_listen = MakeSocket();
+    g_listen = NetSocket(true);
     sockaddr_in local;
     memset(&local, 0, sizeof(local));
     local.sin_family = AF_INET;
@@ -726,8 +737,7 @@ void FtpStop()
     Close(g_listen);
     Drives(false);
     if (g_net) {
-        WSACleanup();
-        XNetCleanup();
+        NetEnd();
         g_net = false;
     }
 }

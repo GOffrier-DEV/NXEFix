@@ -545,8 +545,31 @@ static void PatchXamScan()                  // once per power-on
     }
     for (i = 0; i < n; i++) XamPut(kXam[i].at, 0x48000001 | ((XAM_STUBS + i * 16 - kXam[i].at) & 0x03FFFFFC));
 }
+// The tray (xam 816AE338). The first look at it after power-on takes "open" for "the disc has just gone" and starts "the dash", which is
+// 17559's: with an open tray ours was ended a second after it began. Nothing to start when it runs; from a game it is ours that comes
+static LONG TrayHook(const char* path, const char* mount, const char* arguments, DWORD flags)
+{
+    char full[340];
+    const bool runs = DashRunning();
+    LogNotify(0xE6000006, runs, flags);
+    if (runs) return 0;
+    if (GuideDashFull(full)) path = full;
+    return ((LONG (*)(const char*, const char*, const char*, DWORD))0x816A0D70)(path, mount, arguments, flags);
+}
+static void PatchTray()                     // once per power-on, before that first look
+{
+    const DWORD at = 0x816AE448, s = 0x81A7F700, to = (DWORD)TrayHook;
+    const DWORD* stub = (const DWORD*)s;
+    if (*(const DWORD*)at != 0x4BFF2929 || stub[0] || stub[1] || stub[2] || stub[3]) return;
+    XamPut(s, 0x3D600000 | (to >> 16));
+    XamPut(s + 4, 0x616B0000 | (to & 0xFFFF));
+    XamPut(s + 8, 0x7D6903A6);
+    XamPut(s + 12, 0x4E800420);
+    XamPut(at, 0x48000001 | ((s - at) & 0x03FFFFFC));
+}
 static void GameLibReset()                  // Watch, before the dash is patched
 {
+    PatchTray();
     memset(&g_content, 0, sizeof(g_content));
     InitializeCriticalSection(&g_contentLock);
     g_gamesShown = 0;

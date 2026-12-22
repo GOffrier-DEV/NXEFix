@@ -106,7 +106,20 @@ static int AvatarHook()
     return r < 0 ? ((int (*)(DWORD, DWORD, const WCHAR*))0x816E2ED0)(((DWORD (*)())0x921F7260)(), 0, NULL) : r;
 }
 
+// A disc went in and is played at once (921F68C0): the dash has xam start "what is in the drive" (flags 12). For a music CD that is a dash
+// again, and 17559's xam takes its own. What the dash's tray tile does with a music CD instead: Now Playing, without a new start
+static int DiscHook(DWORD a, DWORD b, DWORD c, DWORD flags, DWORD e)
+{
+    DWORD media = 0, title = 0;
+    if (flags == 0x12) ((void (*)(DWORD*, DWORD*))0x8169CF20)(&media, &title);          // XamLoaderGetMediaInfo
+    if (media != 7) return ((int (*)(DWORD, DWORD, DWORD, DWORD, DWORD))0x921F66D8)(a, b, c, flags, e);
+    LogNotify(0xE6000005, 0, 0);
+    ((void (*)())0x922E15A8)();                             // TraySlot_Activate
+    return 0;
+}
+
 #define DASH_CALLS \
+    { 0x921F691C, 0x4BFFFDBD, (void*)DiscHook }, \
     { 0x921421A4, 0x480024FD, (void*)LivePackHook }, \
     { 0x92143F54, 0x485FD011, (void*)FindPackageHook }, { 0x921446C8, 0x485FC89D, (void*)FindPackageHook }, \
     { 0x922E7D98, 0x484591CD, (void*)FindPackageHook }, { 0x922E8BFC, 0x48458369, (void*)FindPackageHook }, \
