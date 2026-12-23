@@ -380,11 +380,11 @@ const WCHAR* GameIcon(DWORD id)                         // the dash's thread
     __lwsync();                         // the picture and its locator were written before
     return s.url;
 }
-// Games that come by FTP while the dash runs: once nothing has arrived for some seconds the folders are looked through again. Known games
+// Games that come or go by FTP while the dash runs: once nothing has happened for some seconds the folders are looked through again. Known games
 // aren't opened for that. Also when a game that was to be started has gone
 static volatile LONG g_scans;                           // a scan is on its way
 static volatile bool g_rescan, g_scanning;
-static struct { DWORD sum, since; bool wait; } g_ftp;
+static struct { DWORD sum, gone, since; bool wait; } g_ftp;
 static bool RunThread(LPTHREAD_START_ROUTINE run, int core);
 static DWORD WINAPI RescanThread(LPVOID);
 static void WatchGames()                                // every 2 s; memory only
@@ -397,6 +397,8 @@ static void WatchGames()                                // every 2 s; memory onl
         sum = Sum(sum + x[i].done, &x[i].bytes, sizeof(x[i].bytes));
     }
     if (sum != g_ftp.sum) { if (sum) g_ftp.wait = true; g_ftp.sum = sum; g_ftp.since = now; }     // 0: downloads took the places of the uploads
+    const DWORD gone = FtpGone();
+    if (gone != g_ftp.gone) { g_ftp.gone = gone; g_ftp.since = now; g_ftp.wait = true; }
     if (g_ftp.wait && now - g_ftp.since > 5000) { g_ftp.wait = false; g_rescan = true; }
     // the packages once for many uploads, and after home. If the title ends before that, the next dash does it
     if (g_packsOld && g_index && g_home && !g_making && !g_scanning && !g_rescan && !g_ftp.wait && now - g_ftp.since > 15000) RunThread(MakePackages, 5);

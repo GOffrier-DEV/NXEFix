@@ -8,6 +8,7 @@ struct FtpXfer { char name[43]; bool store; volatile bool live, done; LONG numbe
 #define FTP_RECENT 4
 int FtpRecent(FtpXfer* out);        // the transfers that run, then the latest that are done, newest first
 int FtpClients();                   // clients connected right now
+DWORD FtpGone();                    // counts files and folders that were deleted or renamed
 DWORD FtpBytes();                   // data moved so far (wraps)
 void DashStartPatcher();
 void NotifyLogStart();

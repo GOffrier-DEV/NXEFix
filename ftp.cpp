@@ -32,6 +32,8 @@ static char g_ip[16];
 static DWORD g_mounted;
 static volatile DWORD g_bytes;     // data moved so far, for the screen's transfer rate
 DWORD FtpBytes() { return g_bytes; }
+static volatile LONG g_gone;       // deleted and renamed: a game may be gone
+DWORD FtpGone() { return g_gone; }
 static volatile LONG g_clients;    // control connections open right now
 int FtpClients() { return g_clients; }
 static bool g_net;
@@ -724,10 +726,15 @@ static void Serve(Session& s)
             bool ok = false;
             SetLastError(0);
             if (Target(s, arg, path)) do ok = DeleteFileA(path) != 0; while (!ok && Again(path, start));
+            if (ok) InterlockedIncrement(&g_gone);
             Reply(s, ok ? "250 Deleted" : Refused());
         }
         else if (Is(c, "MKD")) { SetLastError(0); Reply(s, Target(s, arg, path) && CreateDirectoryA(path, NULL) ? "257 Created" : Refused()); }
-        else if (Is(c, "RMD")) Reply(s, Target(s, arg, path) && RemoveDirectoryA(path) ? "250 Removed" : "550 Failed");
+        else if (Is(c, "RMD")) {
+            const bool ok = Target(s, arg, path) && RemoveDirectoryA(path);
+            if (ok) InterlockedIncrement(&g_gone);
+            Reply(s, ok ? "250 Removed" : "550 Failed");
+        }
         else if (Is(c, "RNFR")) {
             if (Target(s, arg, s.from) && GetFileAttributesA(s.from) != INVALID_FILE_ATTRIBUTES) Reply(s, "350 Ready for RNTO");
             else { s.from[0] = 0; Reply(s, "550 Not found"); }
@@ -740,6 +747,7 @@ static void Serve(Session& s)
             SetLastError(0);
             if (n && Target(s, arg, path) && !((int)strlen(path) > n && path[n] == '\\' && Same(path, s.from, n)))
                 do ok = MoveFileA(s.from, path) != 0; while (!ok && Again(s.from, start));
+            if (ok) InterlockedIncrement(&g_gone);
             Reply(s, ok ? "250 Renamed" : Refused());
             s.from[0] = 0;
         }
