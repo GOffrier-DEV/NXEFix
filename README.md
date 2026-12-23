@@ -39,6 +39,22 @@ the look stayed Microsoft's, and most of the work behind it was written again.
 - **Installed games gain too,** because the slow parts were replaced for everything in the library.
 - **Quick Launch** in the Guide has your 96 newest games, so you can go straight from one game to the next.
 
+### Using another games folder
+
+Your games don't have to be in `HDD:\Games`. If you already have them somewhere else on the hard drive, leave them there and tell the plugin where to
+look:
+
+1. Make a text file called `nxefix.ini` in `HDD:\NXEfix`.
+2. Put this one line in it, with your own folder:
+
+       Games=HDD:\Xbox360\MyGames
+
+3. Restart the dash. It looks through the new folder and fills the library from there.
+
+Start the line at the very left, without spaces in front. It has to be a folder on the internal hard drive (`HDD:\`), and it's one folder that is used
+*instead of* `HDD:\Games`, not in addition to it. Inside, it works the same: one folder for each game, or groups with the games in them. To go
+back, delete the line.
+
 ### When a game folder is gone
 
 You don't have to clean up after yourself. Delete, move or rename a game's folder and its entry goes away on its own:
@@ -73,8 +89,8 @@ example `HDD:\Games\A-F\<game>`.
 
 Then, if you like:
 
-- **Games** go in `HDD:\Games`, one folder each with its `default.xex`. If yours are somewhere else, make a text file `HDD:\NXEfix\nxefix.ini` with the
-  line `Games=HDD:\YourFolder`.
+- **Games** go in `HDD:\Games`, one folder each with its `default.xex`. Yours are somewhere else? See
+  [Using another games folder](#using-another-games-folder).
 - **Music** goes in `HDD:\Music`.
 - **CD ripping** needs `cdrip.xex` and `ripcd.xex` in `HDD:\NXEfix`.
 - **FTP** only runs while its screen is open. User and password are both `xbox`.
