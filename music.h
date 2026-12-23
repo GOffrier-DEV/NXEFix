@@ -1,8 +1,8 @@
 // music.cpp: xam's player and our file types; library.cpp: HDD:\Music in the Hard Drive entry
 #pragma once
 #include <xtl.h>
-// Delete in the dash deletes files of HDD:\Music. Off until the owner of this console says yes
-//#define DELETE_FILES
+// Delete in the dash deletes files of HDD:\Music, after its own question. Without this line it does nothing to them
+#define DELETE_FILES
 int MusicType(const WCHAR* name);                           // by extension: 4 MP3 and ours, 8 WMA, others
 int MusicInfo(const WCHAR* path, BYTE* song);               // fills xam's song record; path relative to HDD:\Music
 struct TagFile { HANDLE h; DWORD pos, at, have, chunk; BYTE buf[16384]; };
@@ -11,6 +11,7 @@ DWORD MusicTags(const char* file, const WCHAR* path, TagFile& f, BYTE* song);  /
 int MusicOpen(const WCHAR* path, int type, void** stream);
 void MusicScanLink();                                       // makes PrsmM: for the calling title
 void XamPut(DWORD at, DWORD value);                         // writes a word of code or data in a system module
+extern volatile bool g_musicDeleted;                        // the library is to be looked through again
 bool DashRunning();                                         // our 9199 dash is the title in memory
 
 bool LibraryInstall();

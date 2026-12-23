@@ -5,7 +5,8 @@ It contains the following parts. Their licences are in the folder "licenses".
 lib360disc          https://github.com/GOffrier-DEV/lib360disc
                     the CD parts only: CdRip, CdLookup, CdDiscId, Disc360CdExtract, Disc360CdLookup, Disc360Drive,
                     XboxOpticalDrive. None of its GPL dependencies (libdvdread, libdvdnav, libdvdcss) is in here.
-                    GNU General Public License 2 or later, as its repository says.
+                    GNU General Public License 2 or later, as its repository says. Changed for NXEfix in 2026 (Opus, the lookup,
+                    reading damaged discs and more); lib360disc.patch has the changes and belongs to the source.
 
 FFmpeg 9.1          https://github.com/FFmpeg/FFmpeg, revision 74e4393595cf2b5857f0da925c4e0dd74ea306e5
                     libavformat, libavcodec, libavutil, libswresample
@@ -33,7 +34,7 @@ Parts of Microsoft's Xbox 360 XDK (xapilib, xnet, libcmt) are linked in as in ev
 
 Source and relinking
 --------------------
-The complete source is NXEfix's plugin/cdrip and plugin/codec/elf2coff.py, lib360disc and the versions above of FFmpeg,
+The complete source is NXEfix's plugin/cdrip and plugin/codec/elf2coff.py, lib360disc with lib360disc.patch and the versions above of FFmpeg,
 libopus and BearSSL.
 plugin/cdrip/README.md says how cdrip.xex is built from it. To use a changed FFmpeg, change it in lib360disc/deps/ffmpeg or in its build
 folder and run build.cmd; or use the object files in cdrip-objects.zip of the same release, with the link step at the end of build.py.

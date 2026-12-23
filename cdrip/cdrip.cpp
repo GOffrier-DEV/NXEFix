@@ -7,9 +7,12 @@
 #include <stdlib.h>
 #include <string.h>
 #include "names.h"
+#ifndef DISC360_THREAD
+#define DISC360_THREAD(name) ((void)0)              // build.py --timing: stacks.h
+#endif
 
 enum { READ_THREAD = 5, ENCODE_THREAD = 4, OPUS_THREADS = 1 << 2 | 1 << 3 | 1 << 4 };      // hardware threads: the dash draws on core 0
-enum { MOST = 64, ASK = -2, NOBODY = -1, SMALL = 0, LARGE = 1 };
+enum { MOST = 64, ASK = -2, NOBODY = -1, SMALL = 0, LARGE = 1, STACK = 64 * 1024 };      // the deepest way, through TLS and xam, is about 40 KB
 
 struct CdRip {
     CRITICAL_SECTION lock;
@@ -154,12 +157,14 @@ static LONG Find(CdRip* r, const char* id)          // under the lock
     for (DWORD i = 0; i < r->state.editions; i++) if (!strcmp(r->editions[i].release_id, id)) return i;
     return -1;
 }
-static void AddEdition(CdRip* r, const disc360_musicbrainz_edition_details& d)      // or what is new about it. Under the lock
+static LONG AddEdition(CdRip* r, const disc360_musicbrainz_edition_details& d)      // or what is new about it. Under the lock
 {
-    const LONG at = Find(r, d.release_id);
+    LONG at = Find(r, d.release_id);
+    if (at < 0 && r->state.editions < MOST) at = r->state.editions++;
     if (at >= 0) r->editions[at] = d;
-    else if (r->state.editions < MOST) r->editions[r->state.editions++] = d;
+    return at;
 }
+static bool Similar(CdRip* r, LONG index) { return index >= 0 && !strcmp(r->editions[index].disambiguation, "similar disc"); }     // under the lock
 static bool Keep(CdRip* r, const disc360_musicbrainz_metadata* found)     // it goes with the lookup
 {
     auto* album = (disc360_musicbrainz_metadata*)malloc(sizeof(disc360_musicbrainz_metadata));
@@ -205,13 +210,20 @@ static CdRipLookup AskFor(CdRip* r, LONG wanted, bool more = false, DWORD began 
     uint32_t services = DISC360_LOOKUP_MUSICBRAINZ | DISC360_LOOKUP_KEEP;
     if (!more) services |= DISC360_LOOKUP_NO_PEOPLE;
     if (!more || strcmp(r->album->metadata_source, "MusicBrainz")) services |= DISC360_LOOKUP_CTDB;
+    bool similar;
+    {
+        Lock lock(r);
+        similar = !more && Similar(r, wanted);
+    }
+    if (similar) services |= DISC360_LOOKUP_SIMILAR;    // MusicBrainz may know the disc by now, and would leave out what was chosen
     if (!OpenLookup(r, services)) return CDRIP_OFFLINE;
+    ULONGLONG listed = 0;                           // the editions this lookup has
     const DWORD started = GetTickCount();
     disc360_cd_lookup_state s = {};
     for (bool told = false;;) {
         WaitForSingleObject(r->wake, 50);
         Lock lock(r);
-        if (r->again && !told && !more && r->wanted >= 0) {
+        if (r->again && !told && !more && r->wanted >= 0 && ((listed >> r->wanted & 1) || Similar(r, r->wanted) == similar)) {
             wanted = r->wanted;                     // the answer this lookup is waiting for
             r->again = false;
             if (!r->quit) ResetEvent(r->stop);      // that came with it: the cover would be given up at once
@@ -223,7 +235,8 @@ static CdRipLookup AskFor(CdRip* r, LONG wanted, bool more = false, DWORD began 
         for (DWORD i = 0; i < s.edition_count; i++) {       // it still learns about them after the choice
             disc360_musicbrainz_edition_details d;
             if (disc360_cd_lookup_get_edition_details(r->lookup, i, &d) != S_OK) continue;
-            AddEdition(r, d);
+            const LONG at = AddEdition(r, d);
+            if (at >= 0) listed |= 1ull << at;
             if (choose && wanted >= 0 && !told && !strcmp(d.release_id, r->editions[wanted].release_id))
                 told = disc360_cd_lookup_choose_edition(r->lookup, i) == S_OK;
         }
@@ -282,6 +295,7 @@ static void Complete(CdRip* r, DWORD began)         // MusicBrainz is often busy
             png = r->album->cover_is_png;
             r->album->cover = NULL;
         }
+        CloseLookup(r);                             // the rip before this one has left AccurateRip's
         if (index >= 0) AskFor(r, index, true, began);
         CloseLookup(r);
         Lock lock(r);
@@ -310,6 +324,7 @@ static bool ShownCover(CdRip* r)                    // the one the popup has of 
 static DWORD WINAPI BestCover(void* context)        // for the files, while the user still looks at the names. Only Prepare() lets it run
 {
     CdRip* r = (CdRip*)context;
+    DISC360_THREAD("cover for files");
     static const uint32_t kPixels[] = { 1200, 500, 250 };   // the originals can have many megabytes, and every track gets it
     do {
         int missing = 0;
@@ -333,7 +348,7 @@ static void Prepare(CdRip* r)                       // what the files still need
     if (album && album->release_id[0] && !album->cover && album->cover_is_png != 2 && !Late(r, began, COVER)) {
         memset(&r->best, 0, sizeof(r->best));
         strcpy(r->best.id, album->release_id);
-        thread = CreateThread(NULL, 256 * 1024, BestCover, r, CREATE_SUSPENDED, NULL);
+        thread = CreateThread(NULL, STACK, BestCover, r, CREATE_SUSPENDED, NULL);
         if (thread) {
             XSetThreadProcessor(thread, READ_THREAD);
             ResumeThread(thread);
@@ -361,6 +376,7 @@ static DWORD WINAPI Covers(void* context)
     auto* f = (CdRip::Fetcher*)context;
     CdRip* r = f->r;
     const bool large = f == &r->fetch[LARGE];
+    DISC360_THREAD(large ? "large covers" : "small covers");
     int tries = 0;
     for (;;) {
         char id[37];
@@ -411,7 +427,7 @@ static HRESULT Cover(CdRip* r, int kind, DWORD index, void* data, DWORD room, DW
             if (!f.wake) f.wake = CreateEvent(NULL, FALSE, FALSE, NULL);
             if (!f.stop) f.stop = CreateEvent(NULL, TRUE, FALSE, NULL);
             f.r = r;
-            if (f.wake && f.stop) f.thread = CreateThread(NULL, 256 * 1024, Covers, &f, CREATE_SUSPENDED, NULL);
+            if (f.wake && f.stop) f.thread = CreateThread(NULL, STACK, Covers, &f, CREATE_SUSPENDED, NULL);
             if (!f.thread) return E_OUTOFMEMORY;
             XSetThreadProcessor(f.thread, READ_THREAD);
             ResumeThread(f.thread);
@@ -573,6 +589,7 @@ static HRESULT Rip(CdRip* r, Plan& p)
 static DWORD WINAPI Work(void* context)
 {
     CdRip* r = (CdRip*)context;
+    DISC360_THREAD("Work");
     HRESULT hr = S_OK;
     for (int i = 0; !r->quit && !r->cancel; i++) {  // a disc that was just put in needs a moment
         hr = ReadDisc(r);
@@ -606,6 +623,9 @@ static DWORD WINAPI Work(void* context)
             auto* plan = (Plan*)calloc(1, sizeof(Plan));
             hr = plan ? Rip(r, *plan) : E_OUTOFMEMORY;
             free(plan);
+#ifdef CDRIP_TIMING
+            StacksMost();
+#endif
             Status(r, hr == S_OK ? CDRIP_DONE : hr == S_FALSE ? CDRIP_CANCELLED : CDRIP_FAILED, hr == S_FALSE ? S_OK : hr);
         }
         Verify(r);
@@ -613,7 +633,7 @@ static DWORD WINAPI Work(void* context)
         DWORD wait;
         {
             Lock lock(r);
-            wait = r->quit || r->start || r->again ? 0 : r->checked < r->reports ? 250 : INFINITE;
+            wait = r->quit || r->start || r->again ? 0 : r->lookup && r->checked < r->reports ? 250 : INFINITE;
         }
         if (wait) WaitForSingleObject(r->wake, wait);
     }
@@ -655,7 +675,7 @@ static HRESULT Open(CdRip** out)
     r->editions = (disc360_musicbrainz_edition_details*)calloc(MOST, sizeof(*r->editions));
     r->stop = CreateEvent(NULL, TRUE, FALSE, NULL);
     if (r->editions && r->stop) r->wake = CreateEvent(NULL, FALSE, FALSE, NULL);
-    if (r->wake) r->thread = CreateThread(NULL, 256 * 1024, Work, r, CREATE_SUSPENDED, NULL);
+    if (r->wake) r->thread = CreateThread(NULL, STACK, Work, r, CREATE_SUSPENDED, NULL);
     if (!r->thread) { Free(r); return E_OUTOFMEMORY; }
     XSetThreadProcessor(r->thread, READ_THREAD);
     ResumeThread(r->thread);
@@ -812,6 +832,9 @@ static void Close(CdRip* r)
     SetEvent(r->wake);
     for (auto& f : r->fetch) if (f.thread) WaitForSingleObject(f.thread, INFINITE);
     WaitForSingleObject(r->thread, INFINITE);
+#ifdef CDRIP_TIMING
+    StacksMost();
+#endif
     Free(r);
 }
 

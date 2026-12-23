@@ -389,6 +389,7 @@ static bool RunThread(LPTHREAD_START_ROUTINE run, int core);
 static DWORD WINAPI RescanThread(LPVOID);
 static void WatchGames()                                // every 2 s; memory only
 {
+    if (g_musicDeleted) { g_musicDeleted = false; LibraryScan(); }     // confirms and saves what Delete did to the index
     FtpXfer x[FTP_RECENT];
     DWORD sum = 0, now = GetTickCount();
     for (int i = 0, n = FtpRecent(x); i < n; i++) if (x[i].store) {

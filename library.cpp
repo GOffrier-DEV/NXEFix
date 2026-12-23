@@ -57,6 +57,7 @@ struct Group {
     DWORD stock;                            // record id of the same thing in the database, or NONE
     int parent;                             // albums: artist group, -1 none
     int genre;
+    DWORD gone;                             // albums: what SongsOf loses with the songs that were deleted here
 };
 struct Song {
     Text folder, name;                      // UTF-8: "Artist\\Album\\" relative to Music; "file.mp3", 0, the title, 0. A title that is in the
@@ -95,6 +96,8 @@ static Index* volatile g_index;
 static volatile LONG g_lock, g_scanning, g_scanAgain;    // again: files came while a scan was on its way, maybe behind it
 static volatile DWORD g_scanTick;
 static volatile bool g_databaseChanged;
+volatile bool g_musicDeleted;                // by a thread that can't scan: WatchGames does it within 2 s
+static volatile bool g_unsaved;             // Delete changed the index: the next scan saves it
 static bool g_kept;                         // g_index is in the system's pages
 static volatile DWORD g_dashes;             // counts LibraryReset
 static Index* volatile g_held[4];           // references of the title's threads, for LibraryReset: starting a game ends them. The rest goes with its memory
@@ -723,6 +726,7 @@ static Index* Load()
                 g.stock = NONE;
                 g.parent = up[0];
                 g.genre = up[1];
+                g.gone = 0;
                 x->groupCount[k]++;
             }
         for (i = 0; ok && i < (int)head[1]; i++) {
@@ -765,22 +769,25 @@ static Index* Load()
     return x;
 }
 
-static void Publish(Index* x)
+static bool Publish(Index* x, Index* was)   // false: it was made from an index that isn't the current one any more. Takes the reference to x
 {
     KeEnterCriticalRegion();                // or the old one stays for good
     Lock();
-    Index* old = g_index;
-    g_index = x;
-    g_kept = x->pages;
+    const bool ok = g_index == was;
+    if (ok) {
+        g_index = x;
+        g_kept = x->pages;
+    }
     Unlock();
-    Put(old);
+    Put(ok ? was : x);
     KeLeaveCriticalRegion();
+    return ok;
 }
 static bool ToPages()                       // the index for games; false: too big
 {
     KeEnterCriticalRegion();
     Index *x = Grab(), *p = NULL;
-    if (x && !x->pages && (p = Pack(x)) != NULL) Publish(p);
+    if (x && !x->pages && (p = Pack(x)) != NULL) Publish(p, x);     // not if Delete was faster: its index is in the pages too
     bool ok = p || (x && x->pages);
     Put(x);
     KeLeaveCriticalRegion();
@@ -796,7 +803,7 @@ static DWORD WINAPI ScanThread(LPVOID)
         Index* x = Load();
         LogNotify(0xE8000001, x ? x->count : 0, GetTickCount() - start);
         if (x) {
-            Publish(x);
+            Publish(x, NULL);
             LogNotify(0xE8000004, ToPages(), 0);        // 0: not in games
             Changed();
         }
@@ -820,16 +827,23 @@ static DWORD WINAPI ScanThread(LPVOID)
             LogNotify(0xE8000000, s->x->count, GetTickCount() - start);     // songs, ms
             if (!s->failed && Arrange(s->x)) {
                 InterlockedIncrement(&s->x->refs);
-                Publish(s->x);
-                Changed();
-                Release(s->old);            // makes room for the new one
-                s->old = NULL;
-                Save(s->x);                 // first: what is in the pages counts as saved
-                LogNotify(0xE8000004, ToPages(), 0);
+                if (Publish(s->x, s->old)) {
+                    Changed();
+                    Release(s->old);        // makes room for the new one
+                    s->old = NULL;
+                    Save(s->x);             // first: what is in the pages counts as saved
+                    LogNotify(0xE8000004, ToPages(), 0);
+                } else g_scanAgain = 1;     // songs were deleted meanwhile, and this one may still have them
             } else LogNotify(0xE8000002, 0, 0);     // no memory: the old index stays
         } else {
             LogNotify(0xE8000003, s->seen, GetTickCount() - start);     // nothing changed
             ToPages();                      // there may be more room than the last time
+            if (g_unsaved) {
+                g_unsaved = false;
+                Index* x = Hold();          // may be newer than s->old
+                if (x && !Save(x)) g_unsaved = true;
+                Release(x);
+            }
         }
         Release(s->old);
         Put(s->x);
@@ -923,11 +937,14 @@ static int GroupOf(const Index* x, int kind, const DWORD* d)        // d: an ite
     return with;
 }
 #ifdef DELETE_FILES
-static DWORD SongsOf(const Index* x, int album)     // other when a song comes, goes or changes
+#define SongSum(x, s, path) (PathHash(PathOf(x, s, path)) * ((s).stamp | 1))
+// Other when a song comes, goes or changes. Not when Delete takes one: the page the user goes back to has the album's item from before,
+// and "Delete Album" there means what is left
+static DWORD SongsOf(const Index* x, int album)
 {
-    DWORD sum = 0;
+    DWORD sum = x->groups[ALBUM][album].gone;
     char path[300];
-    for (int i = 0; i < x->count; i++) if (x->songs[i].in[ALBUM] == album) sum += PathHash(PathOf(x, x->songs[i], path)) * (x->songs[i].stamp | 1);
+    for (int i = 0; i < x->count; i++) if (x->songs[i].in[ALBUM] == album) sum += SongSum(x, x->songs[i], path);
     return sum | 1;
 }
 #endif
@@ -1324,6 +1341,51 @@ static int Find(const Index* x, const DWORD* item, bool group, int* list)   // t
     }
     return group || n == 1 ? n : 0;
 }
+// The index without these songs (in rising order) and without the groups that nothing is in any more. xam sends 8A000006 as soon as Delete is
+// back; the dash reads its list again when the user is on the page before (9223D648), and that is long before a scan is done.
+// false: a scan has put another index there. No memory: the scan does it
+static __forceinline bool Without(Index* x, const int* list, int n)
+{
+    bool ok = true;
+    KeEnterCriticalRegion();
+    Index* p = Pack(x);
+    if (p) {
+        for (int m = 0; m < n; m++) {
+            const int at = list[m] - m;
+            const Song s = p->songs[at];
+            char path[300];
+            p->count--;
+            memmove(p->songs + at, p->songs + at + 1, (p->count - at) * sizeof(Song));
+            if (s.in[ALBUM] != NOGROUP) {
+                Group& a = p->groups[ALBUM][s.in[ALBUM]];
+                a.gone += SongSum(p, s, path);
+                if (a.genre == s.in[GENRE]) a.genre = -1;       // found again below
+            }
+            for (int k = 0; k < KINDS; k++) {
+                const int g = s.in[k];
+                int i = 0;
+                if (g == NOGROUP) continue;
+                while (i < p->count && p->songs[i].in[k] != g) i++;
+                if (i < p->count) continue;
+                p->groupCount[k]--;
+                memmove(p->groups[k] + g, p->groups[k] + g + 1, (p->groupCount[k] - g) * sizeof(Group));
+                for (i = 0; i < p->count; i++) if (p->songs[i].in[k] != NOGROUP && p->songs[i].in[k] > g) p->songs[i].in[k]--;
+                for (i = 0; k != ALBUM && i < p->groupCount[ALBUM]; i++) {
+                    int& up = k == ARTIST ? p->groups[ALBUM][i].parent : p->groups[ALBUM][i].genre;
+                    if (up >= g) up--;
+                }
+            }
+            for (int i = 0; i < p->count; i++) {
+                const Song& t = p->songs[i];
+                if (t.in[ALBUM] != NOGROUP && t.in[GENRE] != NOGROUP && p->groups[ALBUM][t.in[ALBUM]].genre < 0) p->groups[ALBUM][t.in[ALBUM]].genre = t.in[GENRE];
+            }
+        }
+        ok = Publish(p, x);
+        if (ok) g_unsaved = true;
+    }
+    KeLeaveCriticalRegion();
+    return ok;
+}
 // In place of sub_81861948 (a song or a playlist's song) and sub_81861960 (an album, artist, genre or playlist)
 static int Delete(const DWORD* item, bool group)
 {
@@ -1333,18 +1395,22 @@ static int Delete(const DWORD* item, bool group)
     int r = E_ARG;
     if (group && item[11] != 3) return r;
     const bool title = KeGetCurrentProcessType() == 1;
-    Index* x = Hold();
-    // on a thread of the system the title can end meanwhile, and an index in its memory with it
-    int* list = x && (title || Kept(x)) ? (int*)malloc((x->count + 1) * 4) : NULL;
-    if (list) {
-        const int n = Find(x, item, group, list);
-        if (n) r = DeleteSongs(x, list, n);
-        free(list);
+    for (bool gone = false, again = true; again; ) {        // again: with the index that a scan has made meanwhile
+        again = false;
+        Index* x = Hold();
+        // on a thread of the system the title can end meanwhile, and an index in its memory with it
+        int* list = x && (title || Kept(x)) ? (int*)malloc((x->count + 1) * 4) : NULL;
+        if (list) {
+            const int n = Find(x, item, group, list);
+            if (n && !gone) gone = (r = DeleteSongs(x, list, n)) >= 0;
+            if (n && gone) again = !Without(x, list, n);
+            free(list);
+        }
+        Release(x);
     }
-    Release(x);
     // also after an error: some may be gone, or the index is old
     if (title && DashRunning()) LibraryScan();
-    else g_scanTick = GetTickCount() - 30001;       // the next look at the albums
+    else g_musicDeleted = true;
     return r;
 }
 int LibraryDeleteSong(const DWORD* item)  { return Delete(item, false); }

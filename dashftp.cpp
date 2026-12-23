@@ -729,6 +729,7 @@ static DWORD WINAPI Watch(LPVOID)
             GameLibReset();
             LibraryReset();
             LogNotify(0xE2000000, 0, 0);
+            g_dashStarts++;
             AddTile();
             g_liveSync = true;
             g_tries = 0;

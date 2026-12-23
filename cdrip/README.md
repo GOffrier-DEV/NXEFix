@@ -10,15 +10,15 @@ NXEfix loads it only while it is needed; `cdrip.h` is the interface. The work is
 
 - RXDK-360 in `C:\Program Files\RXDK-360` (or `RXDK360`), Python 3
 - lib360disc beside Prism, as Prism itself; `Lib360DiscRoot` or `--lib360disc DIR` for another place. With its submodules `deps/ffmpeg` and
-  `deps/bearssl`, and with Opus (`lib360disc.patch`, or a newer revision)
+  `deps/bearssl`, and with NXEfix's changes (`lib360disc.patch`: Opus, the lookup, reading damaged discs)
 - once, for FFmpeg: Ubuntu in WSL with `gcc make git python3`. The first run calls lib360disc's `tools/configure-ffmpeg-rxdk.sh --cd-extract`,
   which leaves `build/ffmpeg-rxdk-cd` in lib360disc. Delete that folder to build it again
 - once, for libopus: the internet. The first run downloads `opus-1.6.1.tar.gz` from downloads.xiph.org into `opus\`, checks its SHA-256 and
   unpacks it there; a package already in that folder is taken instead. None of its scripts is run
 
 Options: `--rebuild`; `--package` puts everything a release needs into `build\release`; `--timing` makes a module for a test that writes the
-times of every track to `HDD:\cdrip.log`, in `build\timing`. Before its first rip it tries the drive for about two minutes
-(`measure.h`: speeds, C2).
+times of every track and what each thread used of its stack (`stacks.h`) to `HDD:\cdrip.log`, in `build\timing`. Before its first rip it
+tries the drive for about two minutes (`measure.h`: speeds, C2).
 
 The build stops when the image has a path or user name of this machine, C stdio, or GPL code of RXDK's runtime in it.
 

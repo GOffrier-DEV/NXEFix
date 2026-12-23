@@ -53,6 +53,7 @@ static void LivePackCall(DWORD site, DWORD call, DWORD stub, void* to)
         s[2] != 0x7D6903A6 || s[3] != 0x4E800420) { LogNotify(0xE6000004, site, 0); return; }
     XamJump(stub, to);
 }
+static int g_dashStarts;                                    // 9199 dashes since power-on
 static DWORD g_dashThread;                                  // its UI thread
 static int LivePackHook()                                   // 921446A0, once while the dash starts
 {
@@ -109,11 +110,29 @@ static int AvatarHook()
 }
 
 // A disc went in and is played at once (921F68C0): the dash has xam start "what is in the drive" (flags 12). For a music CD that is a dash
-// again, and 17559's xam takes its own. What the dash's tray tile does with a music CD instead: Now Playing, without a new start
+// again, and 17559's xam takes its own. What the dash's tray tile does with a music CD instead: Now Playing, without a new start.
+// A film: a new dash as in 9199, ours, with the order to play it. 9199's player is all in dash.xex and calls nothing of xam or the kernel that
+// 17559 lacks or changed. If FilmEnd isn't in place this is another dash than the one it was written for, and 17559's own plays the film
+#define FILMS (*(const DWORD*)0x92315EFC != 0x4842B369)
+// The film is over, stopped, or out of the drive (92315E38): the player empties the launch data and has xam start "the dash". 17559 marks what a
+// dash hands over as a command (10000000, 8169E2C8), and with a command it could be the one in flash
+static int FilmEnd(const char*, const char*, const char*, DWORD flags)
+{
+    char full[340];
+    bool ours = GuideDashFull(full);
+    if (!ours) { GuideDashPath(); ours = GuideDashFull(full); }     // a film right after power-on: there was no home page yet
+    LogNotify(0xE600000B, ours, GetTickCount());
+    return ((int (*)(const char*, const char*, const char*, DWORD))0x816A0D70)(ours ? full : NULL, NULL, NULL, flags);
+}
 static int DiscHook(DWORD a, DWORD b, DWORD c, DWORD flags, DWORD e)
 {
     DWORD media = 0;
     if (flags == 0x12) ((void (*)(DWORD*, DWORD*))0x8169CF20)(&media, NULL);            // XamLoaderGetMediaInfo
+    char full[1020];
+    if (media == 5 && FILMS && GuideDiscOrder(5, full)) {
+        LogNotify(0xE600000A, 0, GetTickCount());
+        return ((int (*)(const char*, DWORD, DWORD, DWORD, DWORD))0x921F66D8)(full, 0, 0, 0x10, e);     // fades out, then xam
+    }
     if (media != 7) return ((int (*)(DWORD, DWORD, DWORD, DWORD, DWORD))0x921F66D8)(a, b, c, flags, e);
     // While a video plays full screen, another thread looks after the disc (92141980). It can't open pages; the UI thread hears of the
     // disc too, after the video
@@ -133,12 +152,12 @@ static int DiscHook(DWORD a, DWORD b, DWORD c, DWORD flags, DWORD e)
 // Console switched on with a music CD in the tray, "start the disc" set: xam starts the dash with the order to play it, launch data with command 6 and
 // a 1 (8169F680; 9199's 818FB26C). Whether that comes along when another program starts our dash in place of xam's isn't known. If it hasn't, it is
 // given here, where the dash looks at it for the first time that matters to command 6: its first page opens (921433E8). Without a CD nothing changes,
-// nor when a game or another program was there first: then nobody has just switched the console on
+// nor when a game or another program was there first: then nobody has just switched the console on. A film is over before any page opens, if its
+// order came along; if not, it takes a new start of the dash
 static int FirstPageHook(DWORD a, DWORD b, DWORD c)
 {
-    static bool before;                                     // the plugin outlives the dash: once per power-on
     DWORD* order = (DWORD*)0x92800F80;                      // the launch data
-    if (!before && GetTickCount() < 120000) {
+    if (g_dashStarts == 1 && GetTickCount() < 120000) {         // the plugin outlives the dash: once per power-on
         DWORD flags = 0;
         DWORD media = (*(const DWORD**)0x81A9F850)[168];    // the title before this one, 0 for the first since power-on: xam's own test (816AECF0). Or a dash: seen on the console
         WORD size;
@@ -147,15 +166,20 @@ static int FirstPageHook(DWORD a, DWORD b, DWORD c)
             ((void (*)(DWORD*, DWORD*))0x8169CF20)(&media, NULL);
         LogNotify(0xE6000009, order[1], media);             // the order that came along; what is in the drive, or the title before
         if (media == 7) { order[1] = 6; order[2] = 255; ((BYTE*)order)[12] = 1; }
+        g_dashStarts = 2;
+        char full[1020];
+        if (media == 5 && FILMS && GuideDiscOrder(5, full)) {
+            LogNotify(0xE600000A, 1, GetTickCount());
+            ((int (*)(const char*, const char*, const char*, DWORD))0x816A0D70)(full, NULL, NULL, 0x10);
+        }
     }
-    before = true;
     return ((int (*)(DWORD, DWORD, DWORD))0x921433E8)(a, b, c);
 }
 
 #define DASH_CALLS \
     { 0x921436A8, 0x4BFFFD41, (void*)FirstPageHook }, \
     { 0x921FEB28, 0x4854281D, (void*)OldLocale }, \
-    { 0x921F691C, 0x4BFFFDBD, (void*)DiscHook }, \
+    { 0x921F691C, 0x4BFFFDBD, (void*)DiscHook }, { 0x92315EFC, 0x4842B369, (void*)FilmEnd }, \
     { 0x921421A4, 0x480024FD, (void*)LivePackHook }, \
     { 0x92143F54, 0x485FD011, (void*)FindPackageHook }, { 0x921446C8, 0x485FC89D, (void*)FindPackageHook }, \
     { 0x922E7D98, 0x484591CD, (void*)FindPackageHook }, { 0x922E8BFC, 0x48458369, (void*)FindPackageHook }, \

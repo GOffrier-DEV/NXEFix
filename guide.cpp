@@ -82,11 +82,11 @@ static void SkinDrop()
     LogNotify(0xE9000018, r, 0);
     g_skinModule = NULL;
 }
-static void SkinGone(void*)                 // three seconds after the last closing: the closing sound is from it
+static void SkinGone(void*)                 // 30 seconds after the last closing, so that it opens faster again. In a game three: the closing sound is from it
 {
     for (;;) {
         SkinLock();
-        if (g_skinWanted || GetTickCount() - g_skinClosed >= 3000) break;
+        if (g_skinWanted || GetTickCount() - g_skinClosed >= (DashRunning() ? 30000u : 3000u)) break;
         SkinUnlock();
         Sleep(250);
     }
@@ -875,7 +875,8 @@ void GuideStart()
         if (GetFileAttributesA(path) != (DWORD)-1) g_there[i / 2] = true;
     }
     g_jk = GetFileAttributesA("PrsmM:\\NXEfix\\XenonJKLatin.xtt") != (DWORD)-1 && GetFileAttributesA("PrsmM:\\NXEfix\\XenonJKLatin.xttp1") != (DWORD)-1;
-    if (!g_there[0]) return;
     ReadSettings();
+    if (!g_films) g_films = '1';
+    if (!g_there[0]) return;
     Task(Load);
 }

@@ -1,6 +1,6 @@
 # Builds cdrip.xex from the user's checkout of lib360disc. See README.md.
 # build.py [--lib360disc DIR] [--rebuild] [--timing]
-#   --timing: for a test, not for a release: HDD:\cdrip.log gets the times of every track
+#   --timing: for a test, not for a release: HDD:\cdrip.log gets the times of every track, the drive's speeds and the threads' use of their stacks
 #   DIR: also from Lib360DiscRoot; default: lib360disc beside Prism
 import glob, hashlib, os, re, shutil, struct, subprocess, sys, tarfile, urllib.request, zipfile
 from concurrent.futures import ThreadPoolExecutor
@@ -29,10 +29,15 @@ def run(args, **more):
 def newest(paths): return max(os.path.getmtime(p) for p in paths)
 
 if not os.path.exists(ROOT + r'\include\lib360disc\cd_extract.h'): sys.exit('lib360disc not found: ' + ROOT)
-if not os.path.exists(ROOT + r'\port\xbox360\opus\config.h'):
-    sys.exit('This lib360disc has no Opus yet: apply lib360disc.patch to ' + ROOT)
+if not os.path.exists(ROOT + r'\port\xbox360\opus\config.h') or 'DISC360_LOOKUP_SIMILAR' not in open(ROOT + r'\include\lib360disc\cd_lookup.h').read():
+    sys.exit("This lib360disc hasn't all of NXEfix's changes yet: apply lib360disc.patch to " + ROOT)
 if '--rebuild' in sys.argv: shutil.rmtree(OUT, ignore_errors=True)
 os.makedirs(OUT + r'\obj', exist_ok=True)
+# The objects go by the times of their sources. Those of another checkout can be older than the objects made from the last one
+FROM = OUT + r'\obj\from.txt'
+if not os.path.exists(FROM) or open(FROM, encoding='utf-8').read() != ROOT:
+    for o in glob.glob(OUT + r'\obj\*.o'): os.remove(o)
+    open(FROM, 'w', encoding='utf-8').write(ROOT)
 
 # FFmpeg: its own small configuration, once, in WSL
 FFMPEG = ROOT + r'\build\ffmpeg-rxdk-cd'

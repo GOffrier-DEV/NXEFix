@@ -15,10 +15,16 @@ static HANDLE g_heap;
 static void* volatile g_reserve;       // for the small strings of C++, which can't say that there is no memory
 enum { RESERVE = 64 * 1024 };
 extern "C" BOOL CdRipOpen();
+#ifdef CDRIP_TIMING
+#include "stacks.h"
+#endif
 
 extern "C" BOOL WINAPI CdRipMain(HANDLE, DWORD reason, void*)
 {
     if (reason == DLL_PROCESS_ATTACH) {
+#ifdef CDRIP_TIMING
+        InitializeCriticalSection(&g_stacks);
+#endif
         g_heap = HeapCreate(0, 0, 0);
         if (g_heap) g_reserve = HeapAlloc(g_heap, 0, RESERVE);
         return g_heap != NULL;
@@ -118,10 +124,9 @@ struct tm* gmtime_r(const time_t*, struct tm*) { return NULL; }
 struct tm* localtime_r(const time_t*, struct tm*) { return NULL; }
 }
 
-#ifdef CDRIP_TIMING                             // build.py --timing: the times of every track, for a test
-void LogCdDiagnostic(const char* text, HRESULT)
+#ifdef CDRIP_TIMING                             // build.py --timing: a log, for a test. LogCdDiagnostic() of stacks.h is the only one that calls this
+static void Append(const char* text)
 {
-    if (strncmp(text, "CD rip track", 12) && strncmp(text, "CD drive", 8)) return;
     HANDLE file = CreateFileA("PrsmM:\\cdrip.log", GENERIC_WRITE, FILE_SHARE_READ, NULL, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
     if (file == INVALID_HANDLE_VALUE) return;
     DWORD written;

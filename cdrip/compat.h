@@ -25,3 +25,16 @@
 #define __try if (0)
 #define __except(e) else
 #define __finally
+#if defined(CDRIP_TIMING) && defined(__cplusplus)       // build.py --timing: every thread says at its end what it took of its stack, see stacks.h
+struct StackUse {
+    const char* name;
+    unsigned char *low, *high, *top;                // top: up to there it was filled
+    unsigned long most;
+    explicit StackUse(const char* thread);
+    ~StackUse();
+    void Fill();
+    void Count();
+};
+void StacksMost();
+#define DISC360_THREAD(name) StackUse stackUse(name)
+#endif

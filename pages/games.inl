@@ -1,5 +1,5 @@
 // The Guide and the pages while a game is running. Included by guide.cpp behind kPages.
-// The one switch is the line InGames=1 in HDD:\NXEfix\nxefix.ini, read once per power-on (GuideStart). Without it 17559's
+// The switch is the line InGames=1 in HDD:\NXEfix\nxefix.ini, read once per power-on (GuideStart). Without it 17559's
 // Guide opens in games and nothing in here does anything. g_memory.inGames is the setting (pages/memory.inl).
 
 // ---- is there room ----
@@ -85,10 +85,20 @@ static bool DashLink()
     LogNotify(0xE9000054, r, 0);
     return r >= 0;
 }
+static __forceinline bool DashKnown()       // a film right after power-on plays before the dash has a home page
+{
+    if (!g_dash[0] && DashRunning()) GuideDashPath();
+    return g_dash[0] != 0;
+}
+static LONG LaunchForCd(const char*, const char*, const char*, DWORD flags);
 static LONG LaunchTitle(const char* path, const char* mount, const char* arguments, DWORD flags)
 {
+    if (!path && (flags & 2)) return LaunchForCd(NULL, NULL, NULL, flags);      // the disc in Quick Launch (913F828C)
     // 2: whatever is in the drive; 1000: the right trigger is held, xam's way to the dash in flash
-    if (!path && !(flags & 0x1002) && g_dash[0] && g_memory.inGames && !DashRunning() && ((int (*)())0x81A721C4)() == 2 && DashLink()) path = g_dash;
+    // The dash gets its commands as a message, but not while it plays a film (context 5): then it is started again with them (913EA898, 816A1330)
+    const bool dash = DashRunning();
+    if (!path && !(flags & 0x1002) && (dash ? ((DWORD (*)())0x816E16E0)() == 5 : g_memory.inGames != 0) && DashKnown() &&
+        ((int (*)())0x81A721C4)() == 2 && DashLink()) path = g_dash;
     return ((LONG (*)(const char*, const char*, const char*, DWORD))0x816A0D70)(path, mount, arguments, flags);
 }
 
@@ -98,10 +108,27 @@ bool GuideDashFull(char* to)                 // its \Device path, without a driv
     strcat(strcpy(to, g_dashFolder), g_dash + 6);                   // behind "PrsmD:"
     return true;
 }
+// A film or a music CD is played by a new dash: xam starts one with command 7 or 6 (8169F680), its own. The same order for ours. A dash reads it
+// at 921401F0 and plays a film before it has any page (92142C44). All of the player is in dash.xex: no other file is needed
+static volatile char g_films;               // '0', the line Films=0: 17559's dash plays films; 0: the settings haven't been read yet
+bool GuideDiscOrder(DWORD media, char* full)
+{
+    if (media == 5) {
+        for (int i = 0; i < 200 && !g_films; i++) Sleep(10);    // only a film in the drive at power-on can be that early
+        if (g_films != '1') return false;
+    }
+    if (!DashKnown()) return false;
+    memset(full, 0, 1020);
+    ((DWORD*)full)[1] = media == 5 ? 7 : 6;
+    ((DWORD*)full)[2] = 255;
+    full[12] = media == 7;
+    ((int (*)(const void*, DWORD))0x8169F4A8)(full, 1020);      // XamLoaderSetLaunchData
+    return GuideDashFull(full);
+}
 // xam 816C8E88, event 7 of the kernel's video part (800F01F4, VdpEDIDDiscovery): another screen was plugged in. A dash starts again (flags 10),
 // from a game what is in the drive (12): a game or a film, or else the dash, for a music CD with the order to play it (8169F680, 9199's 818FB26C:
-// command 6 with a 1). With a path xam neither gives that order nor takes the launch data of the game away, so both are done here. A CD that is
-// put in during a game starts nothing, in 9199 neither. The event comes when the screen's EDID is another one than the last, in the first three
+// command 6 with a 1, for a film 7). With a path xam neither gives that order nor takes the launch data of the game away, so both are done here. A disc
+// that is put in during a game starts nothing, in 9199 neither. The event comes when the screen's EDID is another one than the last, in the first three
 // minutes only (800F00E8, 800F0184): the same screen off and on is none, so it can't go round in circles
 static LONG LaunchForCd(const char*, const char*, const char*, DWORD flags)        // always NULL, NULL, NULL
 {
@@ -110,17 +137,9 @@ static LONG LaunchForCd(const char*, const char*, const char*, DWORD flags)     
     DWORD media = 0;
     const bool game = (flags & 2) != 0;
     if (game && ((int (*)())0x816E3510)()) ((void (*)(DWORD*, DWORD*))0x8169CF20)(&media, NULL);     // the console has been set up: until then xam starts the dash only (8169D448); XamLoaderGetMediaInfo
-    if ((flags & 0x10) && media != 1 && media != 2 && media != 5 && g_dash[0]) {
-        flags = game ? 0x20010 : 0x10;      // 20000: no launch data
-        if (media == 7) {
-            memset(full, 0, sizeof(full));
-            ((DWORD*)full)[1] = 6;
-            ((DWORD*)full)[2] = 255;
-            full[12] = 1;
-            ((int (*)(const void*, DWORD))0x8169F4A8)(full, sizeof(full));      // XamLoaderSetLaunchData
-            flags = 0x10;
-        }
-        GuideDashFull(full);
+    const bool disc = media == 7 || media == 5;
+    if ((flags & 0x10) && media != 1 && media != 2 && (disc ? GuideDiscOrder(media, full) : GuideDashFull(full))) {
+        flags = game && !disc ? 0x20010 : 0x10;     // 20000: no launch data
         path = full;
         LogNotify(0xE9000055, media, flags);
     }
@@ -134,7 +153,7 @@ static int LaunchContentEx(BYTE* item, const char* file, DWORD flags)
     return ((int (*)(BYTE*, const char*, DWORD))0x816F00E8)(item, file, flags);
 }
 
-// ---- the switch ----
+// ---- the switches ----
 static void ReadSettings()                  // on a thread that can do file I/O
 {
     char text[1024];
@@ -146,6 +165,7 @@ static void ReadSettings()                  // on a thread that can do file I/O
     text[got] = 0;
     for (char* line = text; line; ) {
         if (!_strnicmp(line, "InGames=", 8)) g_memory.inGames = line[8] == '1';
+        if (!_strnicmp(line, "Films=0", 7)) g_films = '0';
         line = strchr(line, '\n');
         if (line) line++;
     }

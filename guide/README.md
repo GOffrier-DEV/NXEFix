@@ -29,7 +29,7 @@ What changed between 9199 and 17559 and is handled: `XUIClass` (two members), `A
 `HDD:\NXEfix\name.xex`: same address, no imports, pages in 17559's format, the word patches from `patches\NAME.py`. The loader in
 `..\guide.cpp` gives them to xam in place of 17559's programs (`..\guide_pages.inl`), with each page's changed calls in
 `..\pages\`. `patches\NAME.md` has how a page is opened in both versions. A missing or failing file means 17559's page.
-`mkpage.py skin` and `mkpage.py toast` build `skin.xex` (visuals, frame, sounds; loaded while something of 9199's is open and three seconds longer, not compressed: it loads faster) and
+`mkpage.py skin` and `mkpage.py toast` build `skin.xex` (visuals, frame, sounds; loaded while something of 9199's is open and 30 seconds longer in the dash, three in a game; not compressed: it loads faster) and
 `toast.xex` (pop-ups and message box icons; the only one that is always in memory, 36 KB).
 
 `mkpage.py NAME lang` also builds one file per language into `<locale>\`, with that language's texts only (`..\pages\files.inl`).

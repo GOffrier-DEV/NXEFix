@@ -22,7 +22,8 @@ what it was written for.
 - Games: `HDD:\Games\<game>\default.xex`, or one level deeper in a group. The folders are only read. "Delete" in the library hides a game until the
   dash starts again. Quick Launch has the 96 folders with the latest dates, first level only: for those the plugin writes small packages named
   `PRISM_<number>` into `HDD:\Content\0000000000000000`, and deletes the ones it no longer needs.
-- Music: the folder is looked through each time home comes up and after a rip.
+- Music: the folder is looked through each time home comes up and after a rip. "Delete Song" and "Delete Album" delete the files, after the dash has
+  asked; folders and covers stay.
 
 ## On the console
 
@@ -41,6 +42,7 @@ Everything is in `HDD:\NXEfix`. Only the plugin itself is needed; without one of
 `nxefix.ini` has one setting in a line, without spaces in front. The file is read when the console or the dash starts.
 
     Games=HDD:\Folder     another folder than HDD:\Games
+    Films=0               a film on DVD opens 17559's dash, which plays it. Otherwise it plays in the 9199 dash, with that one's own player
     InGames=1             9199's Guide and pages in games too, while there is enough memory. Otherwise 17559's open there
 
 ## Building
