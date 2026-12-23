@@ -1,6 +1,7 @@
 // The index of the game folders. Included by packages.cpp, whose reader for xex files it uses.
 // HDD:\Games\<game>\default.xex, or one level deeper: HDD:\Games\<any group>\<game>\default.xex (a FATX folder gets very slow above some
-// thousand entries). HDD:\NXEfix\games.idx is the index, games.icn has the pictures one after the other. Both are only a cache: whatever
+// thousand entries). Original Xbox games have a default.xbe instead; they may also be in a folder of their own, HDD:\Xbox1 or HDD:\Xbox.
+// HDD:\NXEfix\games.idx is the index, games.icn has the pictures one after the other. Both are only a cache: whatever
 // doesn't check out is made again. Everything here is the dash's memory; nothing of it is left while a game runs. The game folders are only read.
 #include "games.h"
 #include "music.h"                          // DashRunning
@@ -16,6 +17,7 @@ struct GamesHead { DWORD magic, count, textSize, iconEnd, root, sum; };
 struct IconHead { DWORD magic, id, length, sum; };       // sum: begins with the stamp of the default.xex it is from
 
 static char g_gamesRoot[80];                // PrsmP:\Games. Outlives the dash: a launch in a game needs it
+static char g_xboxRoot[80];                 // the folder for original Xbox games, or empty
 static GameIndex* volatile g_index;
 static volatile LONG g_indexLock;
 static volatile bool g_loaded, g_home;
@@ -225,7 +227,9 @@ static __forceinline void CheckIcons(GameIndex* x)
 }
 static void GamePath(char* path, const GameIndex* x, const GameRec* g)
 {
-    Cat(Cat(Cat(Cat(path, g_gamesRoot), "\\"), x->text + g->path), "\\default.xex");
+    const char* name = x->text + g->path;
+    char* p = name[0] == '\\' ? Cat(path, g_xboxRoot) : Cat(Cat(path, g_gamesRoot), "\\");
+    Cat(Cat(p, name), g->disc == ORIGINAL ? "\\default.xbe" : "\\default.xex");
 }
 // out of the xex into games.icn; icon: THUMB_MAX bytes, zeroed behind the picture. length: of what is there, also when it can't be saved
 static bool AddIcon(GameIndex* x, GameRec* g, BYTE* icon, DWORD* length)
@@ -560,22 +564,28 @@ static __forceinline int FindGame(const GameScan& s, const char* path, DWORD has
         if (!strcmp(s.old->text + s.old->games[s.table[at] - 1].path, path)) return s.table[at] - 1;
     return -1;
 }
-// full: g_gamesRoot\path, end: behind it. False: no default.xex in it
+// full: g_gamesRoot\path, end: behind it. False: neither a default.xex nor a default.xbe in it
 static bool AddGame(GameScan& s, char* full, const char* path, char* end, const FILETIME& created)
 {
     ULONGLONG when = ((ULONGLONG)created.dwHighDateTime << 32) | created.dwLowDateTime;
     DWORD hash = Fnv(path), id;
     int was = s.old ? FindGame(s, path, hash) : -1;
     if (was >= 0 && (s.seen[was] || s.old->games[was].created == when)) { if (!s.seen[was]) { s.seen[was] = 1; s.kept++; } return true; }
-    Cat(end, "\\default.xex");
     Xex x;
     FILETIME t;
-    bool ok = OpenXex(full, x);             // one search through the folder for both; FATX has one source for times and sizes (800D23A0)
-    DWORD error = GetLastError(), stamp = x.file != INVALID_HANDLE_VALUE && GetFileTime(x.file, NULL, NULL, &t) ? Stamp(GetFileSize(x.file, NULL), t) : 0;
+    bool ok;
+    DWORD error, stamp;
+    for (int k = 0; k < 2; k++) {
+        Cat(end, k ? "\\default.xbe" : "\\default.xex");
+        ok = OpenXex(full, x);              // one search through the folder for both; FATX has one source for times and sizes (800D23A0)
+        error = GetLastError();
+        stamp = x.file != INVALID_HANDLE_VALUE && GetFileTime(x.file, NULL, NULL, &t) ? Stamp(GetFileSize(x.file, NULL), t) : 0;
+        CloseXex(x);
+        if (!stamp && (x.file != INVALID_HANDLE_VALUE || (error != ERROR_FILE_NOT_FOUND && error != ERROR_PATH_NOT_FOUND))) { stamp = Stamp(full); error = GetLastError(); }
+        if (stamp || (error != ERROR_FILE_NOT_FOUND && error != ERROR_PATH_NOT_FOUND)) break;
+    }
     DWORD title = x.titleId, media = x.mediaId;
     BYTE disc = x.disc;
-    CloseXex(x);
-    if (!stamp && (x.file != INVALID_HANDLE_VALUE || (error != ERROR_FILE_NOT_FOUND && error != ERROR_PATH_NOT_FOUND))) { stamp = Stamp(full); error = GetLastError(); }
     if (!stamp) {
         if (error != ERROR_FILE_NOT_FOUND && error != ERROR_PATH_NOT_FOUND) s.broken = true;
         *end = 0;
@@ -652,6 +662,10 @@ static bool ScanGames()                     // true: something changed
         }
         char* end = Cat(Cat(full, g_gamesRoot), "\\");
         ScanFolder(s, full, end, end, true);
+        if (g_xboxRoot[0] && _stricmp(g_xboxRoot, g_gamesRoot)) {
+            end = Cat(Cat(full, g_xboxRoot), "\\");
+            ScanFolder(s, full, end - 1, end, true);        // the \ belongs to the paths
+        }
         if (s.failed) s.broken = true;
         changed = s.count || (!s.broken && (!s.old || s.kept != s.old->count));     // also that there are none: the packages of before go
         if (changed) Checkpoint(s, true);
@@ -702,11 +716,23 @@ static void TendGames()
     GamesPut(x);
     if (changed) ScanGames();
 }
-static void GamesSettings()                 // Games=HDD:\folder in HDD:\NXEfix\nxefix.ini
+static bool FolderLine(const char* line, const char* key, char* root)      // key: "Games=HDD:\\"
 {
-    char text[1024], root[80];
+    int n = (int)strlen(key);
+    if (_strnicmp(line, key, n)) return false;
+    char to[80], *start = Cat(to, ROOT), *p = start;
+    for (line += n; (BYTE)*line >= ' ' && p < to + 80 - 1; ) *p++ = *line++;
+    while (p > start && (p[-1] == '\\' || p[-1] == ' ')) p--;
+    *p = 0;
+    if (p > start) Cat(root, to);
+    return p > start;
+}
+static void GamesSettings()                 // Games=HDD:\folder and Xbox=HDD:\folder in HDD:\NXEfix\nxefix.ini
+{
+    char text[1024], root[80], xbox[80];
     DWORD got = 0;
     Cat(root, GAMES_ROOT);
+    xbox[0] = 0;
     HANDLE f = CreateFileA(GAMES_FILES "nxefix.ini", GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, 0, NULL);
     if (f != INVALID_HANDLE_VALUE) {
         ReadFile(f, text, sizeof(text) - 1, &got, NULL);
@@ -714,17 +740,13 @@ static void GamesSettings()                 // Games=HDD:\folder in HDD:\NXEfix\
     }
     text[got] = 0;
     for (char* line = text; line; ) {
-        if (!_strnicmp(line, "Games=HDD:\\", 11)) {
-            char* p = Cat(root, ROOT);
-            for (line += 11; (BYTE)*line >= ' ' && p < root + 80 - 1; ) *p++ = *line++;
-            while (p > root + sizeof(ROOT) - 1 && (p[-1] == '\\' || p[-1] == ' ')) p--;
-            *p = 0;
-            if (p == root + sizeof(ROOT) - 1) Cat(root, GAMES_ROOT);
-        }
+        if (!FolderLine(line, "Games=HDD:\\", root)) FolderLine(line, "Xbox=HDD:\\", xbox);
         line = strchr(line, '\n');
         if (line) line++;
     }
+    if (!xbox[0] && !Exists(Cat(xbox, ROOT "Xbox1") - sizeof(ROOT "Xbox1") + 1)) xbox[sizeof(ROOT "Xbox") - 1] = 0;      // or HDD:\Xbox
     if (strcmp(root, g_gamesRoot)) Cat(g_gamesRoot, root);     // a launch can be reading it
+    if (strcmp(xbox, g_xboxRoot)) Cat(g_xboxRoot, xbox);
 }
 static DWORD WINAPI GamesThread(LPVOID)
 {

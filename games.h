@@ -4,13 +4,15 @@ struct GameRec {
     DWORD id;                               // hash of the folder's path: the PRISM_ name's number
     DWORD title;                            // title id
     ULONGLONG created;                      // of the folder
-    DWORD media, stamp;                     // media id; size and time of default.xex
+    DWORD media, stamp;                     // media id; size and time of default.xex or .xbe
     volatile DWORD icon;                    // where its picture is in games.icn. 0: not looked for yet, 1: it has none
     WORD iconLength;
     volatile BYTE hidden;                   // deleted in the dash: gone until the dash starts again
-    BYTE disc;                              // 1, 2, .. of a game with several
-    DWORD path;                             // place in GameIndex::text: Game or Group\Game
+    BYTE disc;                              // 1, 2, .. of a game with several; ORIGINAL
+    DWORD path;                             // place in GameIndex::text: Game or Group\Game. With a \ in front it is in the folder for original Xbox games
 };
+#define ORIGINAL 255                        // GameRec::disc of an original Xbox game: default.xbe
+static __forceinline DWORD GameType(const GameRec* g) { return g->disc == ORIGINAL ? 0x5000 : 0x7000; }        // the dash's and xam's type of content
 struct GameIndex {
     volatile LONG refs;
     int count;                              // sorted by title id and id, as the dash's own list of content is

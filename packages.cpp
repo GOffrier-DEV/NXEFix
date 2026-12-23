@@ -31,6 +31,7 @@ extern "C" {
 #define MAX_GAMES 96
 #define PREFIX    "PRISM_"
 #define THUMB_MAX 0x4000
+#include "games.h"
 
 static const BYTE kDevKey[16] = { 0 };
 static const BYTE kRetailKey[16] = { 0x20, 0xB1, 0x85, 0xA5, 0x9D, 0x28, 0xFD, 0xC3, 0x40, 0x58, 0x3F, 0xBB, 0x08, 0x96, 0xBF, 0x91 };
@@ -320,9 +321,10 @@ static int ReadIcon(Xex& x, BYTE* out)
     return TitleIcon(x, out, &wrong);
 }
 
+#include "xbe.inl"
 // "no" also when the file is too much for them. CloseXex in any case
-static bool OpenXex(const char* path, Xex& x) { return Guarded((Reader)ReadXex, (void*)path, &x) != 0; }
-static DWORD TitleIcon(Xex& x, BYTE* out)     { return Guarded((Reader)ReadIcon, &x, out); }
+static bool OpenXex(const char* path, Xex& x) { return Guarded((Reader)(strstr(path, "\\default.xbe") ? ReadXbe : ReadXex), (void*)path, &x) != 0; }
+static DWORD TitleIcon(Xex& x, BYTE* out)     { return Guarded(x.disc == ORIGINAL ? (Reader)XbeIcon : (Reader)ReadIcon, &x, out); }
 
 // ---- writing the package ----
 void GameTitle(WCHAR* to, const char* s)            // 64 characters. A folder's name is UTF-8, as FTP sends it, or Latin-1 when it isn't
@@ -363,17 +365,17 @@ static DWORD Marked(const char* name, DWORD v)      // names with other letters 
     while (*name && (BYTE)*name < 0x80) name++;
     return *name ? v ^ 0x55544638 : v;
 }
-static __forceinline void BuildPackage(BYTE* t, const char* name, DWORD titleId, DWORD mediaId, const BYTE* icon, DWORD iconLen, DWORD stamp)
+static __forceinline void BuildPackage(BYTE* t, const char* name, const GameRec* g, const BYTE* icon, DWORD iconLen, DWORD stamp)
 {
     memset(t, 0, PKG_SIZE);
     memcpy(t, "LIVE", 4);
     memset(t + 0x22C, 0xFF, 8);                     // license: unrestricted
     P32(t + 0x340, 0xAD0E);
-    P32(t + 0x344, 0x7000);                         // content type
+    P32(t + 0x344, GameType(g));                    // content type
     P32(t + 0x348, 2);
     P32(t + 0x350, 0x2000);
-    P32(t + 0x354, mediaId);
-    P32(t + 0x360, titleId);
+    P32(t + 0x354, g->media);
+    P32(t + 0x360, g->title);
     t[0x379] = 0x24;                                // volume descriptor: one file table block
     t[0x37B] = 1;
     t[0x37C] = 1;
@@ -388,8 +390,8 @@ static __forceinline void BuildPackage(BYTE* t, const char* name, DWORD titleId,
         memcpy(t + 0x171A, icon, iconLen);
         memcpy(t + 0x571A, icon, iconLen);
     }
-    BYTE* f = t + 0xC000;                           // file table: default.xex, one empty block
-    memcpy(f, "default.xex", 11);
+    BYTE* f = t + 0xC000;                           // file table: default.xex or .xbe, one empty block
+    memcpy(f, g->disc == ORIGINAL ? "default.xbe" : "default.xex", 11);
     f[0x28] = 0x40 | 11;
     f[0x29] = 1; f[0x2C] = 1; f[0x2F] = 1;          // allocated, used, start block (little endian)
     f[0x32] = f[0x33] = 0xFF;
@@ -422,14 +424,16 @@ static volatile bool g_packsOld = true;             // the index has changed sin
 // The games that have a package. The index is the dash's memory, and so is all of this
 struct Packs { GameIndex* x; int count; GameRec* game[MAX_GAMES]; bool have[MAX_GAMES]; };
 
-static __forceinline void Dirs(char* path, DWORD titleId)         // ROOT Content\0000000000000000\<tid>\00007000\ ; returns the end
+static __forceinline void Dirs(char* path, const GameRec* g)      // ROOT Content\0000000000000000\<tid>\00007000\ (original: 00005000); returns the end
 {
     char* p = Cat(path, ROOT "Content\\0000000000000000\\");
-    Hex8(p, titleId);
+    Hex8(p, g->title);
     p += 8;
     *p = 0;
     CreateDirectoryA(path, NULL);
-    p = Cat(p, "\\00007000");
+    *p++ = '\\';
+    Hex8(p, GameType(g));
+    p += 8;
     CreateDirectoryA(path, NULL);
     *p++ = '\\';
     *p = 0;
@@ -453,9 +457,9 @@ static bool Create(GameIndex* x, GameRec* g)
     BYTE* pkg = malloc(PKG_SIZE + THUMB_MAX);
     if (!pkg) return false;
     if (GetIcon(x, g, pkg + PKG_SIZE, &length)) {   // else it would be without its picture for ever
-        const char* name = x->text + g->path;
-        BuildPackage(pkg, name, g->title, g->media, pkg + PKG_SIZE, length, Marked(name, g->stamp));
-        Dirs(path, g->title);
+        const char* name = GameName(x, g);
+        BuildPackage(pkg, name, g, pkg + PKG_SIZE, length, Marked(name, g->stamp));
+        Dirs(path, g);
         Hex8(Cat(path + strlen(path), PREFIX), g->id);
         HANDLE f = CreateFileA(path, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, 0, NULL);
         if (f != INVALID_HANDLE_VALUE) {
@@ -487,7 +491,8 @@ static __forceinline void Sweep(Packs& p)
     if (ht == INVALID_HANDLE_VALUE) return;
     do {
         if (!(tid.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) || tid.cFileName[0] == '.') continue;
-        char* dir = Cat(Cat(Cat(pattern, ROOT "Content\\0000000000000000\\"), tid.cFileName), "\\00007000\\");
+        for (DWORD type = 0x5000; type <= 0x7000; type += 0x2000) {
+        char* dir = Cat(Cat(Cat(pattern, ROOT "Content\\0000000000000000\\"), tid.cFileName), type == 0x5000 ? "\\00005000\\" : "\\00007000\\");
         Cat(dir, "*");
         HANDLE hf = FindFirstFileA(pattern, &file);
         if (hf == INVALID_HANDLE_VALUE) continue;
@@ -500,7 +505,7 @@ static __forceinline void Sweep(Packs& p)
             Hex8(hex, hash);
             if (strcmp(hex, file.cFileName + 6)) continue;
             int i = 0;
-            while (i < p.count && p.game[i]->id != hash) i++;
+            while (i < p.count && (p.game[i]->id != hash || GameType(p.game[i]) != type)) i++;
             // a short one was cut off while it was written: Create writes it again
             memcpy(path, pattern, dir - pattern);
             Cat(path + (dir - pattern), file.cFileName);
@@ -519,6 +524,7 @@ static __forceinline void Sweep(Packs& p)
             DeleteFileA(path);
         } while (FindNextFileA(hf, &file));
         FindClose(hf);
+        }
     } while (FindNextFileA(ht, &tid));
     FindClose(ht);
 }
@@ -535,7 +541,7 @@ static DWORD WINAPI MakePackages(LPVOID)
     for (i = 0; p.x && i < p.x->count; i++) {
         GameRec* g = &p.x->games[i];
         const char* name = p.x->text + g->path;
-        if (g->hidden || g->id != Fnv(name) || strchr(name, '\\')) continue;     // in a game PackageLaunch looks for the name in the first level
+        if (g->hidden || g->id != Fnv(name) || strchr(name + 1, '\\')) continue;     // in a game PackageLaunch looks for the name in the first level
         int at = p.count;
         if (at < MAX_GAMES) p.count++;
         else {
@@ -623,24 +629,33 @@ bool PackageLaunch(const char* name, DWORD flags)       // flags: XamLoaderLaunc
     }
     GamesPut(x);
     // the index is the dash's: in a game, and before it is there, the folder itself tells which one it is
-    char path[300], game[71];
+    char path[300], folder[72] = "\\";
     WIN32_FIND_DATAA fd;
     Link();
     if (!g_gamesRoot[0]) GamesSettings();           // a game was first after power-on
-    char* end = Cat(Cat(path, g_gamesRoot), "\\");
-    Cat(end, "*");
-    HANDLE h = FindFirstFileA(path, &fd);
-    if (h == INVALID_HANDLE_VALUE) return NotStarted();
-    game[0] = 0;
-    do {
-        if ((fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) && strlen(fd.cFileName) <= 70 && Fnv(fd.cFileName) == want) Cat(game, fd.cFileName);
-    } while (!game[0] && FindNextFileA(h, &fd));
-    FindClose(h);
-    // not a \Device path: XLaunchNewImage makes xam drop any path starting with a backslash and boot the
-    // default dash instead (0x816A0E5C)
-    if (game[0]) {
-        Cat(Cat(end, game), "\\default.xex");
-        return StartGame(path, flags);
+    for (int k = 0; k < 2; k++) {                   // the second is the folder for original Xbox games: a \ goes in front, as in the index
+        char* end = Cat(Cat(path, k ? g_xboxRoot : g_gamesRoot), "\\");
+        Cat(end, "*");
+        HANDLE h = k && !g_xboxRoot[0] ? INVALID_HANDLE_VALUE : FindFirstFileA(path, &fd);
+        if (h == INVALID_HANDLE_VALUE) continue;
+        bool found = false;
+        do {
+            if (!(fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) || strlen(fd.cFileName) > 70) continue;
+            Cat(folder + 1, fd.cFileName);
+            found = Fnv(folder + 1 - k) == want;
+        } while (!found && FindNextFileA(h, &fd));
+        FindClose(h);
+        // not a \Device path: XLaunchNewImage makes xam drop any path starting with a backslash and boot the
+        // default dash instead (0x816A0E5C)
+        if (found) {
+            end = Cat(end, folder + 1);
+            Cat(end, "\\default.xex");
+            if (!Exists(path)) {
+                Cat(end, "\\default.xbe");
+                if (!Exists(path)) Cat(end, "\\default.xex");
+            }
+            return StartGame(path, flags);
+        }
     }
     return NotStarted();
 }

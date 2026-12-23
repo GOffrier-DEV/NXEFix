@@ -3,6 +3,8 @@
 Remember the Xbox 360 dashboard from 2009, with the channels, the big tiles and your avatar standing next to them? NXEfix brings it back on a
 modern RGH/JTAG console.
 
+**[Download the latest release](https://github.com/GOffrier-DEV/NXEFix/releases/latest)**
+
 It's a DashLaunch plugin. Your console stays on system version 17559, so current games and tools keep working, but you boot into the old
 **New Xbox Experience** (dashboard 2.0.9199), and the Guide button opens the Guide from that time too.
 
@@ -20,6 +22,7 @@ too little memory for it, the newer Guide opens instead.
 **And a few things it never had:**
 
 - **A Game Library for big collections:** every game folder on your hard drive, up to 20,000 of them, see below
+- **Original Xbox games** in the same library, with their icons, started like any other game
 - **FLAC, Opus and WAV** in the music player, from a simple `Music` folder with up to 25,000 songs
 - **CD ripping** to WAV, FLAC or Opus, with names and cover art from the internet
 - **An FTP server** as a tile in My Xbox
@@ -39,6 +42,16 @@ the look stayed Microsoft's, and most of the work behind it was written again.
 - **Installed games gain too,** because the slow parts were replaced for everything in the library.
 - **Quick Launch** in the Guide has your 96 newest games, so you can go straight from one game to the next.
 
+### Original Xbox games
+
+Folders with a `default.xbe` work the same way. The dashboard already knew about original Xbox games, so they get everything it has for them: the label
+"Xbox Originals Game", the "Xbox Originals" collection and the game's own icon. They are in Quick Launch too, and the old Guide opens while you play.
+
+Put them in `HDD:\Xbox1` or `HDD:\Xbox`, or simply between your other games in `HDD:\Games`.
+
+They run in Microsoft's own emulator, so two things are up to it: it has to be installed on your console (the `Compatibility` folder on the
+hard drive's system partition), and it only runs the games it supports. We tested with Halo: Combat Evolved.
+
 ### Using another games folder
 
 Your games don't have to be in `HDD:\Games`. If you already have them somewhere else on the hard drive, leave them there and tell the plugin where to
@@ -55,6 +68,8 @@ Start the line at the very left, without spaces in front. It has to be a folder 
 *instead of* `HDD:\Games`, not in addition to it. Inside, it works the same: one folder for each game, or groups with the games in them. To go
 back, delete the line.
 
+For original Xbox games there is a second line of the same kind: `Xbox=HDD:\YourFolder`, used instead of `HDD:\Xbox1` or `HDD:\Xbox`.
+
 ### When a game folder is gone
 
 You don't have to clean up after yourself. Delete, move or rename a game's folder and its entry goes away on its own:
@@ -64,7 +79,7 @@ You don't have to clean up after yourself. Delete, move or rename a game's folde
 - **If you delete, rename or upload over the plugin's own FTP server,** the list is checked again as soon as nothing has happened for about 5 seconds. No
   restart needed.
 - **If you start a game that has just gone,** you get the normal "Can't Play Game" message, and the list is checked again right away.
-- **If the folder is still there but its `default.xex` isn't,** that is noticed too. It looks at 500 games per start, so in a very large collection
+- **If the folder is still there but its `default.xex` or `default.xbe` isn't,** that is noticed too. It looks at 500 games per start, so in a very large collection
   this can take a few starts.
 
 Only the plugin's own shortcuts are ever deleted, never a game or anything you installed. And if the hard drive can't be read properly, nothing
@@ -83,18 +98,29 @@ example `HDD:\Games\A-F\<game>`.
 
 ## Setting it up
 
-1. Build the plugin (see below) and copy `NXEfix.xex` to the root of your hard drive.
-2. Add it as a plugin in DashLaunch's `launch.ini`, and set your 9199 `dash.xex` as the default dashboard.
-3. For the old Guide, make its files from your 9199 system files as described in [`guide/README.md`](guide/README.md), and put them in `HDD:\NXEfix`.
+1. Download the [latest release](https://github.com/GOffrier-DEV/NXEFix/releases/latest) and copy what is in its `HDD` folder to the root of your hard
+   drive: `NXEfix.xex` and the folder `NXEfix`.
+2. Copy your 9199 `dash.xex`, with the files that belong to it, into a folder on the hard drive, for example `HDD:\NXE`.
+3. Open DashLaunch's `launch.ini`. Add the plugin, and **set the 9199 `dash.xex` as the default**. Without that the console keeps starting the newer
+   dashboard, and the plugin has nothing to do:
+
+       [Paths]
+       Default = Hdd:\NXE\dash.xex
+
+       [Plugins]
+       plugin1 = Hdd:\NXEfix.xex
+
+   If `plugin1` is taken, use the next free number.
+4. For the old Guide, make its files from your 9199 system files as described in [`guide/README.md`](guide/README.md), and put them in `HDD:\NXEfix`.
    Without them you still get the dashboard, with the newer Guide.
-4. Restart.
+5. Restart.
 
 Then, if you like:
 
 - **Games** go in `HDD:\Games`, one folder each with its `default.xex`. Yours are somewhere else? See
   [Using another games folder](#using-another-games-folder).
 - **Music** goes in `HDD:\Music`.
-- **CD ripping** needs `cdrip.xex` and `ripcd.xex` in `HDD:\NXEfix`.
+- **CD ripping** needs `cdrip.xex` and `ripcd.xex` in `HDD:\NXEfix`. They are in the release.
 - **FTP** only runs while its screen is open. User and password are both `xbox`.
 
 ## Good to know
@@ -105,7 +131,7 @@ Then, if you like:
 - Pages whose servers are gone, such as Zune, stay gone.
 - It has been tested on one console so far. If something breaks on yours, please open an issue and say which page or game it was.
 
-## Building
+## Building it yourself
 
 You need Microsoft's Xbox 360 SDK, with `XEDK` set by its setup.
 

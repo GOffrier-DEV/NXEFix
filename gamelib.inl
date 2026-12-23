@@ -34,7 +34,7 @@ extern "C" {
 #define ONLY            0x4F4E4C00
 #define LATER           1
 
-static bool OurItem(const BYTE* item) { return *(const DWORD*)(item + 4) == 0x7000 && !memcmp(item + 264, "PRISM_", 6); }
+static bool OurItem(const BYTE* item) { return (*(const DWORD*)(item + 4) | 0x2000) == 0x7000 && !memcmp(item + 264, "PRISM_", 6); }        // 5000: original Xbox
 static DWORD ItemId(const BYTE* item)
 {
     DWORD v = 0;
@@ -45,7 +45,7 @@ static void MakeItem(BYTE* item, DWORD device, const GameIndex* x, const GameRec
 {
     memset(item, 0, ITEM);
     *(DWORD*)item = device;
-    *(DWORD*)(item + 4) = 0x7000;
+    *(DWORD*)(item + 4) = GameType(g);
     GameTitle((WCHAR*)(item + 8), GameName(x, g));
     memcpy(item + 344, item + 8, 128);
     memcpy(item + 264, "PRISM_", 6);
@@ -53,7 +53,7 @@ static void MakeItem(BYTE* item, DWORD device, const GameIndex* x, const GameRec
     *(DWORD*)(item + 320) = g->title;
     *(ULONGLONG*)(item + 328) = PACKAGE;
     *(ULONGLONG*)(item + 336) = g->created;
-    if (g->disc > 1) NOTE(item) = LATER;
+    if (g->disc > 1 && g->disc != ORIGINAL) NOTE(item) = LATER;
 }
 
 // ---- 1. the list of content ----
@@ -393,7 +393,7 @@ static int LoadHook(DWORD* task, char* changed, DWORD c)
 }
 static void PutHead(BYTE* to, const BYTE* item)             // the first 40 bytes of a package's head
 {
-    *(DWORD*)to = 0x7000;
+    *(DWORD*)to = *(const DWORD*)(item + 4);
     *(DWORD*)(to + 4) = 2;
     *(ULONGLONG*)(to + 8) = PACKAGE;
     *(DWORD*)(to + 28) = *(const DWORD*)(item + 320);
@@ -443,13 +443,15 @@ static int MetaHook(const BYTE* item, BYTE* to, void* overlapped)       // XamCo
     }
     return 0;
 }
-static const WCHAR* PictureHook(DWORD title)                // 92282DE8, asked for the rows on screen
+static __forceinline const WCHAR* Picture(DWORD title, DWORD stock)
 {
     const BYTE* object = TitleContent(title);
-    if (!object) return (const WCHAR*)(title + 8658);
+    if (!object) return (const WCHAR*)(title + stock);
     const WCHAR* url = GameIcon(ItemId(object));
     return url ? url : NO_PICTURE;
 }
+static const WCHAR* PictureHook(DWORD title) { return Picture(title, 8658); }       // 92282DE8, asked for the rows on screen
+static const WCHAR* XboxPictureHook(DWORD title) { return Picture(title, 9474); }   // 92282288, the same of an original Xbox title
 static int MountHook(char* name, const BYTE* item, DWORD* license)      // 92280D48 in 9227EEB0: has the licence changed with the profile?
 {
     return OurItem(item) ? 1 : ((int (*)(char*, const BYTE*, DWORD*))0x92280D48)(name, item, license);
@@ -495,14 +497,15 @@ static int DeleteTextHook(DWORD box, const WCHAR* text, const WCHAR* name)      
 static int RemoveHook(DWORD library, const BYTE* item)      // 922769F0 in 92277538
 {
     DWORD titles = library + 68, id = *(const DWORD*)(item + 320);
-    BYTE* title = *(const DWORD*)(item + 4) == 0x7000 ? (BYTE*)DASH_TITLE(titles, &id) : NULL;
+    const DWORD type = *(const DWORD*)(item + 4);
+    BYTE* title = type == 0x7000 || type == 0x5000 ? (BYTE*)DASH_TITLE(titles, &id) : NULL;
     if (!title) return DASH_REMOVE(library, item);
     int others = 0;
     bool ours = OurItem(item);
     BYTE **at = NULL, *node;
     for (BYTE** p = (BYTE**)(title + 40); (node = *p) != NULL; p = (BYTE**)(node + 4)) {
         const BYTE* o = *(BYTE**)node;
-        if (*(const DWORD*)o == *(const DWORD*)item && *(const DWORD*)(o + 4) == 0x7000 && !strncmp((const char*)o + 264, (const char*)item + 264, 42)) at = p;
+        if (*(const DWORD*)o == *(const DWORD*)item && *(const DWORD*)(o + 4) == type && !strncmp((const char*)o + 264, (const char*)item + 264, 42)) at = p;
         else { others++; ours |= OurItem(o); }
     }
     if (!ours || !others) return DASH_REMOVE(library, item);
@@ -620,7 +623,7 @@ static void GameLibReset()                  // Watch, before the dash is patched
     { 0x9227A7B4, 0x484C6FB1, (void*)AttributesHook }, { 0x922C87F8, 0x48478F6D, (void*)AttributesHook }, \
     { 0x922C8958, 0x48478E0D, (void*)AttributesHook }, \
     { 0x922A35CC, 0x4849E1C9, (void*)MetaHook }, { 0x922C89A0, 0x48478DF5, (void*)MetaHook }, \
-    { 0x92282DE8, 0x386321D2, (void*)PictureHook }, \
+    { 0x92282DE8, 0x386321D2, (void*)PictureHook }, { 0x92282288, 0x38632502, (void*)XboxPictureHook }, \
     { 0x9227EF1C, 0x48001E2D, (void*)MountHook }, \
     { 0x92276660, 0x4BFFE691, (void*)AchievementsHook }, { 0x92277CA8, 0x4BFFD049, (void*)AchievementsHook }, \
     { 0x92275340, 0x7D8802A6, (void*)VisibleHook }, \
