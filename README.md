@@ -1,61 +1,77 @@
 # NXEfix
 
-A DashLaunch plugin that runs the dashboard of 2.0.9199 (NXE) on a console with system 2.0.17559, with that version's Guide and some things
-neither had. It changes nothing on the disk of the system: every patch is made in memory and is gone after power-off.
-With another kernel than 17559 it doesn't load. A dash that isn't 9199's is left alone, and each patch looks first whether the code there is
-what it was written for.
+Remember the Xbox 360 dashboard from 2009, with the channels, the big tiles and your avatar standing next to them? NXEfix brings it back on a
+modern RGH/JTAG console.
 
-## What it does
+It's a DashLaunch plugin. Your console stays on system version 17559, so current games and tools keep working, but you boot into the old
+**New Xbox Experience** (dashboard 2.0.9199), and the Guide button opens the Guide from that time too.
 
-| Part | Files |
-|---|---|
-| Start, hooks into xam, a guard for files that crash their reader | `nxefix.cpp`, `plugin.h`, `barrier.h` |
-| The dash: found when it starts and patched; no wait for Xbox LIVE at boot, signing in again when the network came late; calls 17559 no longer has | `dashftp.cpp`, `pages/dashcalls.inl` |
-| "FTP Server" in My Xbox, after the settings. It runs only while its screen is open: port 21, user `xbox`, password `xbox` | `ftp.cpp`, `dashftp.cpp`, `ftpicon.h` |
-| Game folders in the game library and in the Guide's Quick Launch | `packages.cpp`, `gameindex.inl`, `gamelib.inl`, `lzx.cpp` |
-| WAV, FLAC and Opus in the player, and `HDD:\Music` in the music library | `music.cpp`, `library.cpp`, `tags.cpp`, `tagedit.cpp`, `pace.h`, [`codec`](codec/README.md) |
-| Names for the CD that plays (CUETools, MusicBrainz) | `cdinfo.cpp` |
-| Rip CD to WAV, FLAC or Opus | `cdrip.cpp`, `ripcd.cpp`, [`cdrip`](cdrip/README.md) |
-| 9199's Guide, system pages and pop-ups, in games too while there is enough memory (17559's open there otherwise) | `guide.cpp`, `guide_pages.inl`, `pages`, [`guide`](guide/README.md) |
-| A log in memory | `notifylog.cpp` |
+No system file is touched. All changes to the dashboard are made in memory while the console runs: take the plugin out of `launch.ini` and
+everything is as before. On the hard drive it only keeps its own folder, and small shortcuts for your games so that Quick Launch can show them.
 
-- Games: `HDD:\Games\<game>\default.xex`, or one level deeper in a group. The folders are only read. "Delete" in the library hides a game until the
-  dash starts again. Quick Launch has the 96 folders with the latest dates, first level only: for those the plugin writes small packages named
-  `PRISM_<number>` into `HDD:\Content\0000000000000000`, and deletes the ones it no longer needs.
-- Music: the folder is looked through each time home comes up and after a rip. "Delete Song" and "Delete Album" delete the files, after the dash has
-  asked; folders and covers stay. "Edit Song Info" and "Edit Album Info" write into the tags of FLAC and MP3 files that have padding for it, without
-  moving the audio. For all others, and for a song that is playing, the names go into `music.edt`: the console shows them, a PC doesn't.
+## What you get
 
-## On the console
+**The real thing, working again.** This is Microsoft's own 9199 dashboard, not a skin that looks like it. The plugin repairs what broke when the
+system underneath moved on, so signing in to Xbox LIVE, friends, messages, avatars, achievements and themes all work.
 
-Everything is in `HDD:\NXEfix`. Only the plugin itself is needed; without one of the others that part is Microsoft's own again.
+**The old Guide, in the dash and in games.** With its pages: friends, chat, profile, sign-in, keyboard, redeem code and pop-ups. If a game leaves
+too little memory for it, the newer Guide opens instead.
 
-| File | |
-|---|---|
-| `NXEfix.xex` | the plugin, a line in DashLaunch's `launch.ini` |
-| `cdrip.xex`, `ripcd.xex` | Rip CD. Both belong together: copy them, and the plugin, from the same build |
-| `guide.xex`, `skin.xex`, `toast.xex`, `friends.xex`, .. | made from Microsoft's files, see `guide\README.md`; or one set for a language in `<locale>\` |
-| `XenonCLatin.xtt`, `.xttp1` | 9199's typeface; `XenonJKLatin` as well for Japanese, Korean and more signs |
-| `FFFE07DF00000001`, `..6`, `..7` | 9199's own update packages: membership pictures, Friends channel and themes, the welcome video |
-| `nxefix.ini` | the folder of the games, below; not needed for `HDD:\Games` |
-| `music.edt` | names given to songs on the console that are not in the files themselves. Deleting it, or changing such a file, brings the file's own names back |
-| `music.und` | only while tags are written: the old bytes, put back by the next look through the folder if the power went |
-| `games.idx`, `games.icn`, `music.idx`, `cdinfo.dat`, `cdrip.ini` | written by the plugin: indexes, pictures, names of the last CDs, the last format. They may be deleted |
+**And a few things it never had:**
 
-`nxefix.ini` has one setting, without spaces in front. The file is read when the dash starts.
+- **Your games on the hard drive** show up in the Game Library and in Quick Launch, with their icons
+- **FLAC, Opus and WAV** in the music player, from a simple `Music` folder. You can fix song and album names on the console
+- **CD ripping** to WAV, FLAC or Opus, with names and cover art from the internet
+- **An FTP server** as a tile in My Xbox
+- **A faster start:** the dash no longer waits for Xbox LIVE before it lets you in
 
-    Games=HDD:\Folder     another folder than HDD:\Games
+## What you need
+
+- A console that runs DashLaunch, on system version **17559**. With another version the plugin simply doesn't load
+- The files of dashboard **2.0.9199**, from your own copy. They belong to Microsoft, so they're not in here
+
+## Setting it up
+
+1. Build the plugin (see below) and copy `NXEfix.xex` to the root of your hard drive.
+2. Add it as a plugin in DashLaunch's `launch.ini`, and set your 9199 `dash.xex` as the default dashboard.
+3. For the old Guide, make its files from your 9199 system files as described in [`guide/README.md`](guide/README.md), and put them in `HDD:\NXEfix`.
+   Without them you still get the dashboard, with the newer Guide.
+4. Restart.
+
+Then, if you like:
+
+- **Games** go in `HDD:\Games`, one folder each with its `default.xex`. If yours are somewhere else, make a text file `HDD:\NXEfix\nxefix.ini` with the
+  line `Games=HDD:\YourFolder`.
+- **Music** goes in `HDD:\Music`.
+- **CD ripping** needs `cdrip.xex` and `ripcd.xex` in `HDD:\NXEfix`.
+- **FTP** only runs while its screen is open. User and password are both `xbox`.
+
+## Good to know
+
+- "Delete" on one of your own games only hides it until the dash starts again. "Delete" on a song in the `Music` folder really deletes the file.
+- Creating or recovering an Xbox LIVE account, the avatar editor and the avatar marketplace still open the newer versions. The old ones either
+  can't be had any more or could harm newer avatar items.
+- Pages whose servers are gone, such as Zune, stay gone.
+- It has been tested on one console so far. If something breaks on yours, please open an issue and say which page or game it was.
 
 ## Building
 
-`build.cmd` makes `build\NXEfix.xex` and `build\ripcd.xex`. It needs Microsoft's Xbox 360 SDK (`XEDK` is set by its setup). The decoders in
-`codec\obj` are there already. The CD ripper uses [lib360disc](https://github.com/GOffrier-DEV/lib360disc), a submodule in
-`deps\lib360disc`: `git submodule update --init deps/lib360disc` (its own submodules are in `cdrip\README.md`). `cdrip.xex` and the Guide's files have builds of their own, see the two READMEs.
+You need Microsoft's Xbox 360 SDK, with `XEDK` set by its setup.
 
-The plugin is always in memory, 78 pages of 4 KB (with its section for relocations): `build\NXEfix.map` tells what a change costs.
+    git clone https://github.com/GOffrier-DEV/NXEFix.git
+    cd NXEFix
+    build.cmd
 
-## The log
+That makes `build\NXEfix.xex` and `build\ripcd.xex`. The CD ripper is built separately and uses
+[lib360disc](https://github.com/GOffrier-DEV/lib360disc), which is included as a submodule: see [`cdrip/README.md`](cdrip/README.md).
 
-The last 224 entries (the first 64 stay) can be read over XBDM: look for `NXELOG1` in the plugin's data (`notifylog.cpp`). Each has time, id, a
-value and the caller. Besides xam's own notifications: `E1` games and packages, `E2` the dash was found, `E4` and `E5` home and signing in,
-`E6` calls of the dash and crashes in files, `E7` player, `E8` music library, `E9` Guide, `EA` Rip CD, `EB` names of a CD.
+Curious how it works inside, or want to change something? Start with [`docs/internals.md`](docs/internals.md).
+
+## Thanks to
+
+[FFmpeg](https://ffmpeg.org), [Opus](https://opus-codec.org), [BearSSL](https://www.bearssl.org) and
+[picolibc](https://github.com/picolibc/picolibc) for the audio and network parts, and [MusicBrainz](https://musicbrainz.org),
+[CUETools](http://cue.tools), the [Cover Art Archive](https://coverartarchive.org) and AccurateRip for everything it knows about your CDs. Their
+licences are in [`cdrip/licenses`](cdrip/licenses) and [`codec/licenses`](codec/licenses).
+
+NXEfix is a hobby project. It has nothing to do with Microsoft.
