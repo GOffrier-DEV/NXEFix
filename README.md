@@ -39,6 +39,19 @@ the look stayed Microsoft's, and most of the work behind it was written again.
 - **Installed games gain too,** because the slow parts were replaced for everything in the library.
 - **Quick Launch** in the Guide has your 96 newest games, so you can go straight from one game to the next.
 
+### When a game folder is gone
+
+You don't have to clean up after yourself. Delete, move or rename a game's folder and its entry goes away on its own:
+
+- **Each time the dash starts,** it compares your games folder with its list in the background. A game whose folder is no longer there drops out of the
+  Game Library, and its shortcut for Quick Launch is deleted. A folder that was moved or renamed comes back as a new entry.
+- **If you start a game that has just gone,** you get the normal "Can't Play Game" message, and the list is checked again right away.
+- **If the folder is still there but its `default.xex` isn't,** that is noticed too. It looks at 500 games per start, so in a very large collection
+  this can take a few starts.
+
+Only the plugin's own shortcuts are ever deleted, never a game or anything you installed. And if the hard drive can't be read properly, nothing
+is removed: a disk that is slow to wake up won't empty your library.
+
 Music works the same way: the songs in `HDD:\Music` are sorted into the albums, artists and genres you already have, and the index is saved, so only new
 files are read the next time.
 
