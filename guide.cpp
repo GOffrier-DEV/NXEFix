@@ -252,7 +252,37 @@ static const Shim kOurs[] = {                               // for every module
     { 1400, (void*)NotFound }, { 1403, (void*)NotFound }, { 1404, (void*)NotFound },
     { 1801, (void*)LiveSetting }, { 1900, (void*)DepartmentList }, { 1901, (void*)Failed },
 };
-static const Shim kGuide[] = { { 587, (void*)RegisterSysApp }, { 588, (void*)UnregisterSysApp } };
+// Signing out waits in xam's queue behind a logon that is still running, 25 s after power-on. The Guide button closes the "Signing out" box and
+// cancels the request: xam then clears the profile at once and the logon signs it in again. So the sign-out itself goes in without a way
+// to cancel it, and the box waits for a second task behind it (as 544 XamUserFlushLogonQueue makes it); a cancelled task runs at once.
+static void* g_outTask;
+static XOVERLAPPED* g_out;
+static int GuideLogon(const ULONGLONG* xuids, DWORD flags, XOVERLAPPED* overlapped)         // 523
+{
+    int (*logon)(const ULONGLONG*, DWORD, void*) = (int (*)(const ULONGLONG*, DWORD, void*))0x816D7D38;
+    if (flags != 0x28 || !overlapped) return logon(xuids, flags, overlapped);
+    if (g_outTask) ((void (*)(void*))0x816B7B80)(g_outTask);        // XamTaskCloseHandle
+    g_outTask = NULL;
+    g_out = NULL;
+    int r = logon(xuids, flags | 0x40, NULL);                       // 40: doesn't wait
+    if (r < 0) return r;
+    memset(overlapped, 0, 12);
+    overlapped->dwExtendedError = 0;
+    overlapped->InternalLow = ERROR_IO_PENDING;
+    const DWORD queue[2] = { 0x10000000, *(const DWORD*)0x81AA3E90 };
+    r = ((int (*)(DWORD, void*, const DWORD*, void**))0x816BA440)(0x816D9178, overlapped, queue, &g_outTask);       // XamTaskSchedule
+    if (r < 0) { g_outTask = NULL; overlapped->InternalLow = 0; return 0; }      // it is on its way all the same
+    g_out = overlapped;
+    return 0;
+}
+static int GuideCancel(XOVERLAPPED* overlapped, BOOL wait)          // 504
+{
+    if (overlapped == g_out && g_outTask && overlapped->InternalLow == ERROR_IO_PENDING) ((void (*)(void*))0x816BA658)(g_outTask);     // XamTaskCancel
+    return ((int (*)(void*, BOOL))0x816A26F8)(overlapped, wait);
+}
+static const Shim kGuide[] = {
+    { 587, (void*)RegisterSysApp }, { 588, (void*)UnregisterSysApp }, { 523, (void*)GuideLogon }, { 504, (void*)GuideCancel },
+};
 static int PageRegister(HANDLE, DWORD, Proc, DWORD);
 static const Shim kPage[] = { { 587, (void*)PageRegister } };           // 588: xam's
 
