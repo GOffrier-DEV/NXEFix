@@ -20,7 +20,7 @@ too little memory for it, the newer Guide opens instead.
 **And a few things it never had:**
 
 - **Your games on the hard drive** show up in the Game Library and in Quick Launch, with their icons
-- **FLAC, Opus and WAV** in the music player, from a simple `Music` folder. You can fix song and album names on the console
+- **FLAC, Opus and WAV** in the music player, from a simple `Music` folder.
 - **CD ripping** to WAV, FLAC or Opus, with names and cover art from the internet
 - **An FTP server** as a tile in My Xbox
 - **A faster start:** the dash no longer waits for Xbox LIVE before it lets you in
