@@ -1,0 +1,14 @@
+# build output
+/build/
+/cdrip/build/
+*.pdb
+*.ilk
+*.exe
+*.xex
+
+# Python
+__pycache__/
+
+# OS noise
+Thumbs.db
+.DS_Store

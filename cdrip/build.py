@@ -1,7 +1,7 @@
 # Builds cdrip.xex from the user's checkout of lib360disc. See README.md.
 # build.py [--lib360disc DIR] [--rebuild] [--timing]
 #   --timing: for a test, not for a release: HDD:\cdrip.log gets the times of every track, the drive's speeds and the threads' use of their stacks
-#   DIR: also from Lib360DiscRoot; default: lib360disc beside Prism
+#   DIR: also from Lib360DiscRoot; default: lib360disc beside NXEFix
 import glob, hashlib, os, re, shutil, struct, subprocess, sys, tarfile, urllib.request, zipfile
 from concurrent.futures import ThreadPoolExecutor
 VERSION = '1.0'                 # in the User-Agent: NXEfix/VERSION
@@ -17,7 +17,7 @@ INC = RXDK + r'\bin\clang\include' + '\\'
 
 def option(name):
     return sys.argv[sys.argv.index(name) + 1] if name in sys.argv else None
-ROOT = os.path.abspath(option('--lib360disc') or os.environ.get('Lib360DiscRoot') or os.path.join(HERE, '..', '..', '..', 'lib360disc'))
+ROOT = os.path.abspath(option('--lib360disc') or os.environ.get('Lib360DiscRoot') or os.path.join(HERE, '..', '..', 'lib360disc'))
 
 def run(args, **more):
     r = subprocess.run(args, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, errors='replace', **more)
