@@ -19,11 +19,31 @@ too little memory for it, the newer Guide opens instead.
 
 **And a few things it never had:**
 
-- **Your games on the hard drive** show up in the Game Library and in Quick Launch, with their icons
-- **FLAC, Opus and WAV** in the music player, from a simple `Music` folder.
+- **A Game Library for big collections:** every game folder on your hard drive, up to 20,000 of them, see below
+- **FLAC, Opus and WAV** in the music player, from a simple `Music` folder with up to 25,000 songs
 - **CD ripping** to WAV, FLAC or Opus, with names and cover art from the internet
 - **An FTP server** as a tile in My Xbox
 - **A faster start:** the dash no longer waits for Xbox LIVE before it lets you in
+
+## The new library
+
+The original Game Library was made for the handful of games people had installed in 2009. With thousands of them it crawls and runs out of memory. So
+the look stayed Microsoft's, and most of the work behind it was written again.
+
+- **Just copy your games.** Put them in `HDD:\Games`, one folder each, and they appear with name and icon next to the games you installed the normal way.
+  No shortcuts to make, nothing to convert, and your game folders are only ever read.
+- **It scales.** We tested it with tens of thousands of made-up games. The library shows up to 20,000, and with that many it opens in about 11 seconds.
+- **It remembers.** The first scan of 50,000 folders took 65 seconds, checking them again only 4.5. The list is kept in a small file, so after that
+  only what's new or changed is read.
+- **It uses far less memory:** under 1 KB for each of your games where the original needs 38 KB.
+- **Installed games gain too,** because the slow parts were replaced for everything in the library.
+- **Quick Launch** in the Guide has your 96 newest games, so you can go straight from one game to the next.
+
+Music works the same way: the songs in `HDD:\Music` are sorted into the albums, artists and genres you already have, and the index is saved, so only new
+files are read the next time.
+
+Tip: the console's file system gets very slow with more than about 3,500 folders in one place. Split a huge collection into groups, for
+example `HDD:\Games\A-F\<game>`.
 
 ## What you need
 
