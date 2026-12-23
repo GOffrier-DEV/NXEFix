@@ -1,5 +1,6 @@
 cdrip.xex, the CD ripping module of NXEfix
 ==========================================
+cdrip.xex is under the GNU General Public License 2 or later, as NXEfix itself: https://github.com/GOffrier-DEV/NXEFix
 It contains the following parts. Their licences are in the folder "licenses".
 
 lib360disc          https://github.com/GOffrier-DEV/lib360disc

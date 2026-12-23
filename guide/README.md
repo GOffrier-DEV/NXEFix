@@ -13,7 +13,7 @@ It is unloaded when the Guide closes. Without the file the stock Guide stays.
 |---|---|
 | unpack and patch a XEX | `xexp.py`, `pg1.py` (also lists the xam calls 17559 no longer has) |
 | unpack a system update | `stfs.py` |
-| XUR5 pages to XUR8 | XUIHelper with `xuihelper.patch` and `9199-XuiElements.xml`, run by `all.py`, `cl8.py` |
+| XUR5 pages to XUR8 | [XUIHelper](https://github.com/SGCSam/XUIHelper) (GPL-3.0, and so are these two files) with `xuihelper.patch` and `9199-XuiElements.xml`, run by `all.py`, `cl8.py` |
 | xam's frame with 9199's animations (`HalfToFullNew` belongs to `..\pages\app.inl`: build and copy `skin.xex` with it) | `frame.py` |
 | shared images, archives | `pack4.py`, then `check_fixed.py` (translation keys, shape sizes, unused styles; follows xam's loader exactly) |
 | move the code to 0x91A00000, word patches | `mkmod.py`, then `imagexex /config:xex.xml` |

@@ -151,4 +151,9 @@ Curious how it works inside, or want to change something? Start with [`docs/inte
 [CUETools](http://cue.tools), the [Cover Art Archive](https://coverartarchive.org) and AccurateRip for everything it knows about your CDs. Their
 licences are in [`cdrip/licenses`](cdrip/licenses) and [`codec/licenses`](codec/licenses).
 
+## Licence
+
+GPL-2.0-or-later: use it, change it and pass it on, as long as your version stays open too. The parts by others have their own licences, listed in
+[`COPYING.md`](COPYING.md).
+
 NXEfix is a hobby project. It has nothing to do with Microsoft.
