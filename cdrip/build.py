@@ -1,7 +1,7 @@
-# Builds cdrip.xex from the user's checkout of lib360disc. See README.md.
+# Builds cdrip.xex from lib360disc. See README.md.
 # build.py [--lib360disc DIR] [--rebuild] [--timing]
 #   --timing: for a test, not for a release: HDD:\cdrip.log gets the times of every track, the drive's speeds and the threads' use of their stacks
-#   DIR: also from Lib360DiscRoot; default: lib360disc beside NXEFix
+#   DIR: also from Lib360DiscRoot; default: the submodule deps/lib360disc
 import glob, hashlib, os, re, shutil, struct, subprocess, sys, tarfile, urllib.request, zipfile
 from concurrent.futures import ThreadPoolExecutor
 VERSION = '1.0'                 # in the User-Agent: NXEfix/VERSION
@@ -17,7 +17,7 @@ INC = RXDK + r'\bin\clang\include' + '\\'
 
 def option(name):
     return sys.argv[sys.argv.index(name) + 1] if name in sys.argv else None
-ROOT = os.path.abspath(option('--lib360disc') or os.environ.get('Lib360DiscRoot') or os.path.join(HERE, '..', '..', 'lib360disc'))
+ROOT = os.path.abspath(option('--lib360disc') or os.environ.get('Lib360DiscRoot') or os.path.join(HERE, '..', 'deps', 'lib360disc'))
 
 def run(args, **more):
     r = subprocess.run(args, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, errors='replace', **more)
@@ -28,9 +28,9 @@ def run(args, **more):
 
 def newest(paths): return max(os.path.getmtime(p) for p in paths)
 
-if not os.path.exists(ROOT + r'\include\lib360disc\cd_extract.h'): sys.exit('lib360disc not found: ' + ROOT)
+if not os.path.exists(ROOT + r'\include\lib360disc\cd_extract.h'): sys.exit('lib360disc not found, git submodule update --init: ' + ROOT)
 if not os.path.exists(ROOT + r'\port\xbox360\opus\config.h') or 'DISC360_LOOKUP_SIMILAR' not in open(ROOT + r'\include\lib360disc\cd_lookup.h').read():
-    sys.exit("This lib360disc hasn't all of NXEfix's changes yet: apply lib360disc.patch to " + ROOT)
+    sys.exit('This lib360disc is too old for NXEfix: ' + ROOT)
 if '--rebuild' in sys.argv: shutil.rmtree(OUT, ignore_errors=True)
 os.makedirs(OUT + r'\obj', exist_ok=True)
 # The objects go by the times of their sources. Those of another checkout can be older than the objects made from the last one

@@ -14,7 +14,6 @@ struct MemoryNote {
 #define NOTES 32
 static struct {
     char mark[8];                           // to find it over XBDM
-    volatile DWORD inGames;                 // the switch, see pages/games.inl
     DWORD count, page;
     MemoryNote note[NOTES];                 // the latest ones, in a ring
 } g_memory = { "NXEMEM1" };

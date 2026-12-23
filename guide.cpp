@@ -906,8 +906,6 @@ void GuideStart()
         if (GetFileAttributesA(path) != (DWORD)-1) g_there[i / 2] = true;
     }
     g_jk = GetFileAttributesA("PrsmM:\\NXEfix\\XenonJKLatin.xtt") != (DWORD)-1 && GetFileAttributesA("PrsmM:\\NXEfix\\XenonJKLatin.xttp1") != (DWORD)-1;
-    ReadSettings();
-    if (!g_films) g_films = '1';
     if (!g_there[0]) return;
     Task(Load);
 }

@@ -16,7 +16,7 @@ what it was written for.
 | WAV, FLAC and Opus in the player, and `HDD:\Music` in the music library | `music.cpp`, `library.cpp`, `tags.cpp`, `tagedit.cpp`, `pace.h`, [`codec`](codec/README.md) |
 | Names for the CD that plays (CUETools, MusicBrainz) | `cdinfo.cpp` |
 | Rip CD to WAV, FLAC or Opus | `cdrip.cpp`, `ripcd.cpp`, [`cdrip`](cdrip/README.md) |
-| 9199's Guide, system pages and pop-ups | `guide.cpp`, `guide_pages.inl`, `pages`, [`guide`](guide/README.md) |
+| 9199's Guide, system pages and pop-ups, in games too while there is enough memory (17559's open there otherwise) | `guide.cpp`, `guide_pages.inl`, `pages`, [`guide`](guide/README.md) |
 | A log in memory | `notifylog.cpp` |
 
 - Games: `HDD:\Games\<game>\default.xex`, or one level deeper in a group. The folders are only read. "Delete" in the library hides a game until the
@@ -37,21 +37,20 @@ Everything is in `HDD:\NXEfix`. Only the plugin itself is needed; without one of
 | `guide.xex`, `skin.xex`, `toast.xex`, `friends.xex`, .. | made from Microsoft's files, see `guide\README.md`; or one set for a language in `<locale>\` |
 | `XenonCLatin.xtt`, `.xttp1` | 9199's typeface; `XenonJKLatin` as well for Japanese, Korean and more signs |
 | `FFFE07DF00000001`, `..6`, `..7` | 9199's own update packages: membership pictures, Friends channel and themes, the welcome video |
-| `nxefix.ini` | settings, below |
+| `nxefix.ini` | the folder of the games, below; not needed for `HDD:\Games` |
 | `music.edt` | names given to songs on the console that are not in the files themselves. Deleting it, or changing such a file, brings the file's own names back |
 | `music.und` | only while tags are written: the old bytes, put back by the next look through the folder if the power went |
 | `games.idx`, `games.icn`, `music.idx`, `cdinfo.dat`, `cdrip.ini` | written by the plugin: indexes, pictures, names of the last CDs, the last format. They may be deleted |
 
-`nxefix.ini` has one setting in a line, without spaces in front. The file is read when the console or the dash starts.
+`nxefix.ini` has one setting, without spaces in front. The file is read when the dash starts.
 
     Games=HDD:\Folder     another folder than HDD:\Games
-    Films=0               a film on DVD opens 17559's dash, which plays it. Otherwise it plays in the 9199 dash, with that one's own player
-    InGames=1             9199's Guide and pages in games too, while there is enough memory. Otherwise 17559's open there
 
 ## Building
 
 `build.cmd` makes `build\NXEfix.xex` and `build\ripcd.xex`. It needs Microsoft's Xbox 360 SDK (`XEDK` is set by its setup). The decoders in
-`codec\obj` are there already. `cdrip.xex` and the Guide's files have builds of their own, see the two READMEs.
+`codec\obj` are there already. The CD ripper uses [lib360disc](https://github.com/GOffrier-DEV/lib360disc), a submodule in
+`deps\lib360disc`: `git submodule update --init deps/lib360disc` (its own submodules are in `cdrip\README.md`). `cdrip.xex` and the Guide's files have builds of their own, see the two READMEs.
 
 The plugin is always in memory, 78 pages of 4 KB (with its section for relocations): `build\NXEfix.map` tells what a change costs.
 

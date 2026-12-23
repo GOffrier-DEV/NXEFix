@@ -38,6 +38,6 @@ pt-br, pl-pl, ru-ru); the files without a folder are taken for what isn't there.
 Party and XMsgr are services, not pages: 17559 runs its own party service, `..\pages\messenger.inl` answers for the messenger.
 
 ## In games
-Off (17559's Guide opens there) unless `HDD:\NXEfix\nxefix.ini` has the line `InGames=1` (read once per power-on). `..\pages\games.inl` checks the free memory before
+`..\pages\games.inl` checks the free memory before
 opening and leaves the Guide to 17559 when there is too little; it also sends the rows that start the dash to the 9199 dash, by its path.
 `..\pages\memory.inl` keeps the last 32 measurements in memory, behind the marker `NXEMEM1`.

@@ -1,6 +1,5 @@
 // The Guide and the pages while a game is running. Included by guide.cpp behind kPages.
-// The switch is the line InGames=1 in HDD:\NXEfix\nxefix.ini, read once per power-on (GuideStart). Without it 17559's
-// Guide opens in games and nothing in here does anything. g_memory.inGames is the setting (pages/memory.inl).
+// 17559's Guide opens where there isn't enough memory for them.
 
 // ---- is there room ----
 // The game can't take the system's memory, but what xam does for a game (voice, party, music, downloads) comes from the same pool.
@@ -45,7 +44,6 @@ static bool Enough(const Page* page)
 static bool Allowed()                       // for pop-ups too
 {
     if (DashRunning()) return true;
-    if (!g_memory.inGames) return false;
     DWORD s[26] = { sizeof(s) };
     return MmQueryStatistics(s) >= 0 && s[14] >= SPARE;
 }
@@ -72,7 +70,7 @@ void GuideDashPath()                        // from dashftp.cpp when the 9199 da
     memcpy(g_dashFolder, name, file - name - 1);
     g_dashFolder[file - name - 1] = 0;
     strcat(strcpy(g_dash, "PrsmD:\\"), file);
-    LogNotify(0xE9000053, 0, g_memory.inGames);
+    LogNotify(0xE9000053, 0, 0);
 }
 // On the Guide's thread, a system one: the kernel takes every object a title's thread made out of the whole name space when the
 // title ends (8008A818), also out of \System??. xam turns the path into a \Device one during the call (816A0FD4).
@@ -98,7 +96,7 @@ static LONG LaunchTitle(const char* path, const char* mount, const char* argumen
     // 2: whatever is in the drive; 1000: the right trigger is held, xam's way to the dash in flash
     // The dash gets its commands as a message, but not while it plays a film (context 5): then it is started again with them (913EA898, 816A1330)
     const bool dash = DashRunning();
-    if (!path && !(flags & 0x1002) && (dash ? ((DWORD (*)())0x816E16E0)() == 5 : g_memory.inGames != 0) && DashKnown() &&
+    if (!path && !(flags & 0x1002) && (!dash || ((DWORD (*)())0x816E16E0)() == 5) && DashKnown() &&
         ((int (*)())0x81A721C4)() == 2 && DashLink()) path = g_dash;
     return ((LONG (*)(const char*, const char*, const char*, DWORD))0x816A0D70)(path, mount, arguments, flags);
 }
@@ -111,13 +109,8 @@ bool GuideDashFull(char* to)                 // its \Device path, without a driv
 }
 // A film or a music CD is played by a new dash: xam starts one with command 7 or 6 (8169F680), its own. The same order for ours. A dash reads it
 // at 921401F0 and plays a film before it has any page (92142C44). All of the player is in dash.xex: no other file is needed
-static volatile char g_films;               // '0', the line Films=0: 17559's dash plays films; 0: the settings haven't been read yet
 bool GuideDiscOrder(DWORD media, char* full)
 {
-    if (media == 5) {
-        for (int i = 0; i < 200 && !g_films; i++) Sleep(10);    // only a film in the drive at power-on can be that early
-        if (g_films != '1') return false;
-    }
     if (!DashKnown()) return false;
     memset(full, 0, 1020);
     ((DWORD*)full)[1] = media == 5 ? 7 : 6;
@@ -155,22 +148,4 @@ static int LaunchContent(DWORD app, const char* path, BYTE* item, DWORD size, co
 {
     if (KeGetCurrentProcessType() == 2 && item && !memcmp(item + 264, "PRISM_", 6)) return PackageLaunch((const char*)item + 264, flags) ? 0 : 2;       // 2: its own error message
     return ((int (*)(DWORD, const char*, BYTE*, DWORD, const char*, void*, DWORD))0x816EFED0)(app, path, item, size, file, data, flags);
-}
-
-// ---- the switches ----
-static void ReadSettings()                  // on a thread that can do file I/O
-{
-    char text[1024];
-    DWORD got = 0;
-    HANDLE f = CreateFileA("PrsmM:\\NXEfix\\nxefix.ini", GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, 0, NULL);
-    if (f == INVALID_HANDLE_VALUE) return;
-    ReadFile(f, text, sizeof(text) - 1, &got, NULL);
-    CloseHandle(f);
-    text[got] = 0;
-    for (char* line = text; line; ) {
-        if (!_strnicmp(line, "InGames=", 8)) g_memory.inGames = line[8] == '1';
-        if (!_strnicmp(line, "Films=0", 7)) g_films = '0';
-        line = strchr(line, '\n');
-        if (line) line++;
-    }
 }

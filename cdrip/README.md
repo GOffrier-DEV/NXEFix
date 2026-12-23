@@ -9,8 +9,9 @@ NXEfix loads it only while it is needed; `cdrip.h` is the interface. The work is
 `build.cmd` makes `build\cdrip.xex`. It needs, besides what NXEfix needs (the XDK, `XEDK`):
 
 - RXDK-360 in `C:\Program Files\RXDK-360` (or `RXDK360`), Python 3
-- lib360disc beside this repository; `Lib360DiscRoot` or `--lib360disc DIR` for another place. With its submodules `deps/ffmpeg` and
-  `deps/bearssl`, and with NXEfix's changes (`lib360disc.patch`: Opus, the lookup, reading damaged discs)
+- lib360disc, the submodule `deps/lib360disc`, with two of its own:
+  `git submodule update --init deps/lib360disc`, then in there `git submodule update --init deps/ffmpeg deps/bearssl`.
+  `Lib360DiscRoot` or `--lib360disc DIR` for another checkout
 - once, for FFmpeg: Ubuntu in WSL with `gcc make git python3`. The first run calls lib360disc's `tools/configure-ffmpeg-rxdk.sh --cd-extract`,
   which leaves `build/ffmpeg-rxdk-cd` in lib360disc. Delete that folder to build it again
 - once, for libopus: the internet. The first run downloads `opus-1.6.1.tar.gz` from downloads.xiph.org into `opus\`, checks its SHA-256 and

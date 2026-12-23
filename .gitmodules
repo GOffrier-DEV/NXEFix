@@ -1,0 +1,4 @@
+[submodule "deps/lib360disc"]
+	path = deps/lib360disc
+	url = https://github.com/GOffrier-DEV/lib360disc.git
+	branch = main

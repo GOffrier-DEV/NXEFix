@@ -52,7 +52,7 @@ deviceselector.xex itself; pages\marketplace.inl hands it 17559's block, the key
 - Class names: none of its 56 is in xam 17559 or guide.xex; its AsyncTaskManager takes a free number.
 ## Size
 9199: 1108 KB. All parts and languages 896 KB; with the nine scenes that are opened and without the age ratings 704 KB, with one language at most 468 KB
-(code and data 376 KB, texts of one language about 60 KB). g_inGames stays off for it.
+(code and data 376 KB, texts of one language about 60 KB).
 ## The Guide's store rows
 | row | 9199 | here |
 |---|---|---|
