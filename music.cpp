@@ -429,6 +429,8 @@ static const XamHook kHooks[] = {
 #ifdef DELETE_FILES
     { 0x81700758, 0x481611F1, (void*)LibraryDeleteSong },
     { 0x817007C8, 0x48161199, (void*)LibraryDeleteGroup },
+    { 0x81700678, 0x481612A1, (void*)LibraryEditAlbum },
+    { 0x817006E8, 0x48161249, (void*)LibraryEditSong },
 #endif
 };
 #define HOOKS (sizeof(kHooks) / sizeof(kHooks[0]))

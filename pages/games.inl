@@ -5,12 +5,13 @@
 // ---- is there room ----
 // The game can't take the system's memory, but what xam does for a game (voice, party, music, downloads) comes from the same pool.
 // Pages of 4 KB: the program, and every picture in its file as a texture (32 aligned, 4 bytes a pixel). Nothing shows all of
-// them at once, so this is more than is ever used: opening the Guide takes 295 pages on the console, skin included.
+// them at once, so this is more than is ever used: opening the Guide takes 335 pages on the console, skin included. Without the
+// Guide's largest one, 52 pages: only the page that offers Xbox LIVE has it, and SPARE is enough for that.
 static const struct { const char* file; WORD program, pictures; } kSizes[] = {
-    { "guide", 96, 105 },
+    { "guide", 96, 53 },
     { "friends", 153, 255 }, { "quickchat", 70, 98 }, { "voicemail", 59, 27 }, { "feedback", 53, 24 }, { "gamerprofile", 74, 34 },
     { "signin", 40, 0 }, { "createprofile", 32, 57 }, { "deviceselector", 15, 20 }, { "vk", 32, 16 }, { "minimediaplayer", 33, 11 },
-    { "marketplace", 170, 46 },
+    { "marketplace", 176, 46 },
 };
 #define SKIN_PROGRAM  56
 #define SKIN_PICTURES 132
@@ -146,11 +147,14 @@ static LONG LaunchForCd(const char*, const char*, const char*, DWORD flags)     
     return ((LONG (*)(const char*, const char*, const char*, DWORD))0x816A0D70)(path, NULL, NULL, flags);
 }
 
-// 660, Friends: joins a session in another game that is installed (9010BB68, flags 8000). As LaunchContent() for the game folders
-static int LaunchContentEx(BYTE* item, const char* file, DWORD flags)
+// In xam itself, at the end of 627 (816F00C8) and 660 (816F00E8), so for 17559's Guide too: it opens in a game without room for ours, and its Quick
+// Launch (913F71EC) shows the same packages. 627 starts everything that isn't a disc: the three Quick Launch lists (913F8224) and the Games tab
+// (913F9D40); 660 joins a session in another game (Friends 9010BB68, flags 8000). item: XCONTENT_DATA of 512 bytes, file name at +264.
+// The Guide closes itself when 0 comes back. Only for threads of the system (2): the dash has LaunchHook in front of it
+static int LaunchContent(DWORD app, const char* path, BYTE* item, DWORD size, const char* file, void* data, DWORD flags)
 {
-    if (!memcmp(item + 264, "PRISM_", 6)) return PackageLaunch((const char*)item + 264, flags) ? 0 : 2;
-    return ((int (*)(BYTE*, const char*, DWORD))0x816F00E8)(item, file, flags);
+    if (KeGetCurrentProcessType() == 2 && item && !memcmp(item + 264, "PRISM_", 6)) return PackageLaunch((const char*)item + 264, flags) ? 0 : 2;       // 2: its own error message
+    return ((int (*)(DWORD, const char*, BYTE*, DWORD, const char*, void*, DWORD))0x816EFED0)(app, path, item, size, file, data, flags);
 }
 
 // ---- the switches ----

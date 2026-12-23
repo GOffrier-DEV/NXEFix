@@ -1,7 +1,7 @@
 // music.cpp: xam's player and our file types; library.cpp: HDD:\Music in the Hard Drive entry
 #pragma once
 #include <xtl.h>
-// Delete in the dash deletes files of HDD:\Music, after its own question. Without this line it does nothing to them
+// Delete in the dash deletes files of HDD:\Music, after its own question, and Edit Info changes their names. Without this line both do nothing to them
 #define DELETE_FILES
 int MusicType(const WCHAR* name);                           // by extension: 4 MP3 and ours, 8 WMA, others
 int MusicInfo(const WCHAR* path, BYTE* song);               // fills xam's song record; path relative to HDD:\Music
@@ -18,3 +18,5 @@ bool LibraryInstall();
 int LibrarySavePlaylistSong(void* self, void* playlist, const DWORD* song);
 int LibraryDeleteSong(const DWORD* item);
 int LibraryDeleteGroup(const DWORD* item);
+int LibraryEditSong(const DWORD* edit);
+int LibraryEditAlbum(const DWORD* edit);

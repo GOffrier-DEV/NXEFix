@@ -5,6 +5,7 @@
 // a type and a record id.
 #include "plugin.h"
 #include "music.h"
+#include "tagedit.h"
 #include <ppcintrinsics.h>
 #include <string.h>
 
@@ -64,10 +65,12 @@ struct Song {
                                             // file's name is INNAME, where in it, how long
     Text performer;
     DWORD stamp, ms;
-    U16 track, format;                      // track: TrackOf
+    U16 track, format;                      // track: TrackOf; format: xam's, and EDITED
     U16 in[KINDS];                          // groups, NOGROUP none
 };
 #define NOGROUP 0xFFFF
+#define EDITED 0x8000                       // other names than in the file's tags: the user's, see Edit
+#define CHOSEN 0x4000                       // while Edit is at it
 #define INNAME ((char)0xFF)                 // never in UTF-8
 // Discs of one album go one after the other: the disc's number less one is in the upper 6 bits of Song::track
 static U16 TrackOf(DWORD track, DWORD disc)
@@ -95,6 +98,7 @@ struct Index {
 static Index* volatile g_index;
 static volatile LONG g_lock, g_scanning, g_scanAgain;    // again: files came while a scan was on its way, maybe behind it
 static volatile DWORD g_scanTick;
+static volatile LONG g_tagLock;             // somebody is at UNDO
 static volatile bool g_databaseChanged;
 volatile bool g_musicDeleted;                // by a thread that can't scan: WatchGames does it within 2 s
 static volatile bool g_unsaved;             // Delete changed the index: the next scan saves it
@@ -321,6 +325,7 @@ static DWORD StampOf(const WIN32_FIND_DATAA& fd)     // to see that a file chang
 
 struct Scan {
     Index *x, *old;                         // x NULL: only looks whether old still holds
+    Index* edits;                           // the songs with names of the user's
     int* table;                             // old's songs by path hash: index + 1, 0 free
     DWORD tableMask;
     int seen;
@@ -364,7 +369,7 @@ static const Song* FindOld(const Scan& s, DWORD stamp, const char* path)        
 // The first scan of a big library takes minutes, and a game ends it: the next one goes on from here. Not when the old index knows more
 #define SAVE_PAUSE 60000
 static bool Arrange(Index* x);
-static bool Save(const Index* x);
+static bool Save(const Index* x, int file = 0);
 static void SaveSoFar(Scan& s)
 {
     const DWORD now = GetTickCount();
@@ -375,65 +380,54 @@ static void SaveSoFar(Scan& s)
     LogNotify(0xE8000005, s.x->count, s.saved - now);
 }
 
-static void AddFile(Scan& s, const WIN32_FIND_DATAA& fd)
+// The texts of a song in the order of xam's record: title, performer, album, album's artist, genre
+enum { TITLE, PERFORMER, OFALBUM, ALBUMARTIST, OFGENRE, TEXTS };
+#define TextsIn(s) ((U16 (*)[40])((s).song + 572))
+static void TextsOf(const Index* x, const Song& s, U16 (*t)[40])
 {
-    Index* x = s.x;
-    const char* rel = s.path + SCAN_SKIP;
-    if (fd.nFileSizeHigh || !ToWide(rel, s.wide, 260)) return;
+    memset(t, 0, TEXTS * 80);
+    TitleOf(x, s, t[TITLE]);
+    CopyText(t[PERFORMER], x, s.performer);
+    if (s.in[ALBUM] != NOGROUP) {
+        const Group& g = x->groups[ALBUM][s.in[ALBUM]];
+        CopyText(t[OFALBUM], x, g.name);
+        CopyText(t[ALBUMARTIST], x, g.artist);
+    } else if (s.in[ARTIST] != NOGROUP) CopyText(t[ALBUMARTIST], x, x->groups[ARTIST][s.in[ARTIST]].name);
+    if (s.in[GENRE] != NOGROUP) CopyText(t[OFGENRE], x, x->groups[GENRE][s.in[GENRE]].name);
+}
+static DWORD ReadSong(Scan& s)              // the file s.path, s.wide is its place in Music: its record into s.song. As MusicTags
+{
+    U16 (*t)[40] = TextsIn(s);
     const WCHAR* name = s.wide;
     for (const WCHAR* p = s.wide; *p; p++) if (*p == '\\') name = p + 1;
-    if (!(MusicType(name) & 0xC)) return;                   // MP3, WMA and ours
-    Song n;
-    memset(&n, 0, sizeof(n));
-    n.stamp = StampOf(fd);
-    const Song* same = FindOld(s, n.stamp, rel);
-    if (++s.seen > MOST) return;
-    if (!x) { if (!same) s.changed = true; return; }
-
-    U16 *title = (U16*)(s.song + 572), *performer = (U16*)(s.song + 652), *album = (U16*)(s.song + 732),
-        *albumArtist = (U16*)(s.song + 812), *genre = (U16*)(s.song + 892);
     memset(s.song, 0, sizeof(s.song));
-    if (!Grow((void**)&x->songs, &x->room, x->count, sizeof(Song))) { s.failed = true; return; }
-    if (same) {                             // unchanged: the tags are known
-        n.ms = same->ms;
-        n.track = same->track;
-        n.format = same->format;
-        TitleOf(s.old, *same, title);
-        CopyText(performer, s.old, same->performer);
-        if (same->in[ALBUM] != NOGROUP) {
-            const Group& g = s.old->groups[ALBUM][same->in[ALBUM]];
-            CopyText(album, s.old, g.name);
-            CopyText(albumArtist, s.old, g.artist);
-        } else if (same->in[ARTIST] != NOGROUP) CopyText(albumArtist, s.old, s.old->groups[ARTIST][same->in[ARTIST]].name);
-        if (same->in[GENRE] != NOGROUP) CopyText(genre, s.old, s.old->groups[GENRE][same->in[GENRE]].name);
-    } else {
-        const DWORD disc = MusicTags(s.path, s.wide, s.file, s.song);
-        n.ms = *(DWORD*)(s.song + 976);
-        n.track = TrackOf(*(DWORD*)(s.song + 972), disc);
-        n.format = (U16)*(DWORD*)(s.song + 980);
-        if (disc == NOFILE) n.stamp = ~n.stamp;     // written to just now, by FTP or the ripper: the next scan reads it again
-        if (!(n.format & 0xC)) n.format = (U16)MusicType(name);
-        title[39] = performer[39] = album[39] = albumArtist[39] = genre[39] = 0;
-        // no tags: Artist\Album\song
-        const WCHAR* end = name;            // just behind a folder's name and its backslash
-        for (int up = 0; up < 2 && end > s.wide; up++) {
-            const WCHAR* from = end - 1;
-            while (from > s.wide && from[-1] != '\\') from--;
-            U16* to = up ? performer : album;
-            int i = 0;
-            if (!to[0]) {
-                for (; i < 39 && from + i < end - 1; i++) to[i] = from[i];
-                to[i] = 0;
-            }
-            end = from;
+    const DWORD disc = MusicTags(s.path, s.wide, s.file, s.song);
+    for (int i = 0; i < TEXTS; i++) t[i][39] = 0;
+    // no tags: Artist\Album\song
+    const WCHAR* end = name;                // just behind a folder's name and its backslash
+    for (int up = 0; up < 2 && end > s.wide; up++) {
+        const WCHAR* from = end - 1;
+        while (from > s.wide && from[-1] != '\\') from--;
+        U16* to = t[up ? PERFORMER : OFALBUM];
+        int i = 0;
+        if (!to[0]) {
+            for (; i < 39 && from + i < end - 1; i++) to[i] = from[i];
+            to[i] = 0;
         }
-        if (!albumArtist[0]) memcpy(albumArtist, performer, 80);
-        if (!title[0]) lstrcpynW((WCHAR*)title, name, 40);
+        end = from;
     }
-    n.performer = ShareText(x, performer);
-    if (!n.performer || !KeepPath(x, n, rel, title)) { s.failed = true; return; }
-    const int artist = FindGroup(x, ARTIST, albumArtist, albumArtist), in = FindGroup(x, ALBUM, album, albumArtist), of = FindGroup(x, GENRE, genre, genre);
-    if ((artist < 0 && albumArtist[0]) || (in < 0 && album[0]) || (of < 0 && genre[0])) { s.failed = true; return; }
+    if (!t[ALBUMARTIST][0]) memcpy(t[ALBUMARTIST], t[PERFORMER], 80);
+    if (!t[TITLE][0]) lstrcpynW((WCHAR*)t[TITLE], name, 40);
+    return disc;
+}
+static bool AddSong(Index* x, Song& n, const char* path, const U16 (*t)[40])   // false: no memory
+{
+    if (!Grow((void**)&x->songs, &x->room, x->count, sizeof(Song))) return false;
+    n.performer = ShareText(x, t[PERFORMER]);
+    if (!n.performer || !KeepPath(x, n, path, t[TITLE])) return false;
+    const int artist = FindGroup(x, ARTIST, t[ALBUMARTIST], t[ALBUMARTIST]), in = FindGroup(x, ALBUM, t[OFALBUM], t[ALBUMARTIST]),
+        of = FindGroup(x, GENRE, t[OFGENRE], t[OFGENRE]);
+    if ((artist < 0 && t[ALBUMARTIST][0]) || (in < 0 && t[OFALBUM][0]) || (of < 0 && t[OFGENRE][0])) return false;
     n.in[ARTIST] = (U16)artist;             // -1: NOGROUP
     n.in[ALBUM] = (U16)in;
     n.in[GENRE] = (U16)of;
@@ -443,6 +437,47 @@ static void AddFile(Scan& s, const WIN32_FIND_DATAA& fd)
         if (g.genre < 0) g.genre = of;
     }
     x->songs[x->count++] = n;
+    return true;
+}
+
+static void AddFile(Scan& s, const WIN32_FIND_DATAA& fd)
+{
+    const char* rel = s.path + SCAN_SKIP;
+    if (fd.nFileSizeHigh || !ToWide(rel, s.wide, 260)) return;
+    if (!(MusicType(s.wide) & 0xC)) return;                 // MP3, WMA and ours
+    Song n;
+    memset(&n, 0, sizeof(n));
+    n.stamp = StampOf(fd);
+    const Index* from = s.old;
+    const Song* same = FindOld(s, n.stamp, rel);
+    if (++s.seen > MOST) return;
+    if (!s.x && !same) s.changed = true;
+    for (int i = 0; s.edits && i < s.edits->count; i++) {   // these are never older than the index: the power can go before that is saved
+        const Song& e = s.edits->songs[i];
+        char path[300];
+        if (e.stamp != n.stamp || strcmp(PathOf(s.edits, e, path), rel)) continue;
+        if (!s.x && same) {
+            U16 is[TEXTS][40], (*t)[40] = TextsIn(s);
+            TextsOf(from, *same, is);
+            TextsOf(s.edits, e, t);
+            for (int k = 0; k < TEXTS; k++) if (!Same(is[k], t[k])) s.changed = true;
+        }
+        same = &e;
+        from = s.edits;
+    }
+    if (!s.x) return;
+    if (same) {                             // unchanged: the tags are known
+        n = *same;
+        TextsOf(from, *same, TextsIn(s));
+    } else {
+        const DWORD disc = ReadSong(s);
+        n.ms = *(DWORD*)(s.song + 976);
+        n.track = TrackOf(*(DWORD*)(s.song + 972), disc);
+        n.format = (U16)*(DWORD*)(s.song + 980);
+        if (disc == NOFILE) n.stamp = ~n.stamp;     // written to just now, by FTP or the ripper: the next scan reads it again
+        if (!(n.format & 0xC)) n.format = (U16)MusicType(s.wide);
+    }
+    if (!AddSong(s.x, n, rel, TextsIn(s))) { s.failed = true; return; }
     SaveSoFar(s);
 }
 
@@ -543,6 +578,10 @@ static bool Arrange(Index* x)               // groups by name, songs by title
 #define CACHE        CACHE_FOLDER "\\music.idx"
 #define CACHE_NEW    CACHE_FOLDER "\\music.new"
 #define CACHE_MAGIC  0x504D4933             // PMI3: change it when tags are read differently
+// The same for the EDITED songs alone. Those names are nowhere else: this one must stay readable, and nobody may delete it
+#define EDITS        CACHE_FOLDER "\\music.edt"
+#define EDITS_NEW    CACHE_FOLDER "\\music.edn"
+#define EDITS_MAGIC  0x504D4531             // PME1
 struct File {
     HANDLE h;
     BYTE buf[4096];
@@ -598,16 +637,26 @@ static Text GetText(File& f, Index* x)
     return s;
 }
 
-static bool Save(const Index* x)
+static bool Finish(File& f)                 // after the last Put: the sum, and all of it on the disk. false: it isn't
 {
+    DWORD sum = f.sum, done;
+    Put(f, &sum, 4);
+    if (!WriteFile(f.h, f.buf, f.at, &done, NULL) || done != f.at || !FlushFileBuffers(f.h)) f.bad = true;
+    CloseHandle(f.h);
+    return !f.bad;
+}
+static bool Save(const Index* x, int file)  // file 1: EDITS
+{
+    const char *const to = file ? EDITS : CACHE, *const made = file ? EDITS_NEW : CACHE_NEW;
     bool ok = false;
     File* f = (File*)malloc(sizeof(File));
     if (!f) return false;
     memset(f, 0, sizeof(File));
     CreateDirectoryA(CACHE_FOLDER, NULL);
-    f->h = CreateFileA(CACHE_NEW, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, 0, NULL);
+    MoveFileA(made, to);                    // the last one got no further than to delete the old file: this is the only one. Fails otherwise
+    f->h = CreateFileA(made, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, 0, NULL);
     if (f->h != INVALID_HANDLE_VALUE) {
-        DWORD head[5] = { CACHE_MAGIC, x->count, x->groupCount[ALBUM], x->groupCount[ARTIST], x->groupCount[GENRE] };
+        DWORD head[5] = { file ? EDITS_MAGIC : CACHE_MAGIC, x->count, x->groupCount[ALBUM], x->groupCount[ARTIST], x->groupCount[GENRE] };
         int i, k;
         Put(*f, head, sizeof(head));
         for (k = 0; k < KINDS; k++)
@@ -632,14 +681,10 @@ static bool Save(const Index* x)
             Put(*f, v, sizeof(v));
             Put(*f, in, sizeof(in));
         }
-        DWORD sum = f->sum, done;
-        Put(*f, &sum, 4);
-        if (!WriteFile(f->h, f->buf, f->at, &done, NULL) || done != f->at) f->bad = true;
-        CloseHandle(f->h);
-        if (f->bad) DeleteFileA(CACHE_NEW);
+        if (!Finish(*f)) DeleteFileA(made);
         else {
-            DeleteFileA(CACHE);
-            ok = MoveFileA(CACHE_NEW, CACHE) != 0;
+            DeleteFileA(to);
+            ok = MoveFileA(made, to) != 0;
         }
     }
     free(f);
@@ -687,22 +732,22 @@ static Index* Pack(const Index* x)          // the copy in the system's pages; N
     return p;
 }
 
-static Index* Load()
+static Index* Load(int file = 0)
 {
     File* f = (File*)malloc(sizeof(File));
     Index* x = NewIndex();
     bool ok = false;
     if (f) {
         memset(f, 0, sizeof(File));
-        f->h = CreateFileA(CACHE, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, 0, NULL);
+        f->h = CreateFileA(file ? EDITS : CACHE, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, 0, NULL);
         // Save got no further than to delete the old one
-        if (f->h == INVALID_HANDLE_VALUE) f->h = CreateFileA(CACHE_NEW, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, 0, NULL);
+        if (f->h == INVALID_HANDLE_VALUE) f->h = CreateFileA(file ? EDITS_NEW : CACHE_NEW, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, 0, NULL);
     }
     if (f && f->h != INVALID_HANDLE_VALUE) {
         DWORD head[5];
         int i, k;
         Get(*f, head, sizeof(head));
-        ok = x && !f->bad && head[0] == CACHE_MAGIC && head[1] <= MOST && head[2] <= MOST && head[3] <= MOST && head[4] <= MOST;
+        ok = x && !f->bad && head[0] == (file ? EDITS_MAGIC : CACHE_MAGIC) && head[1] <= MOST && head[2] <= MOST && head[3] <= MOST && head[4] <= MOST;
         for (k = 0; ok && k < KINDS; k++) {
             x->groups[k] = (Group*)malloc((head[2 + k] + 1) * sizeof(Group));
             if (!x->groups[k]) ok = false;
@@ -795,10 +840,12 @@ static bool ToPages()                       // the index for games; false: too b
 }
 static void Changed() { ((void (*)(DWORD, DWORD))0x816A93C8)(0x8A000006, 0); }       // the library: the dash reads it again
 
+static bool TagsBack();
 static DWORD WINAPI ScanThread(LPVOID)
 {
     DWORD start = GetTickCount();
     MusicScanLink();
+    TagsBack();
     if (!g_index) {                         // first since power-on: what the last scan found, until this one is done
         Index* x = Load();
         LogNotify(0xE8000001, x ? x->count : 0, GetTickCount() - start);
@@ -814,6 +861,7 @@ static DWORD WINAPI ScanThread(LPVOID)
         memset(s, 0, sizeof(Scan));
         strcpy(s->path, SCAN_ROOT);
         s->old = Hold();
+        s->edits = Load(1);
         if (s->old && HashOld(*s)) {
             Walk(*s, s->path + SCAN_SKIP);
             if (!s->changed && (s->seen < MOST ? s->seen : MOST) != s->old->count) s->changed = true;
@@ -847,6 +895,7 @@ static DWORD WINAPI ScanThread(LPVOID)
         }
         Release(s->old);
         Put(s->x);
+        Put(s->edits);
         free(s->table);
         free(s);
     }
@@ -875,7 +924,7 @@ void LibraryScan()
 }
 void LibraryReset()                         // a new dash: the last one's threads and memory are gone, whatever they held
 {
-    g_scanning = g_scanAgain = g_lock = 0;
+    g_scanning = g_scanAgain = g_lock = g_tagLock = 0;
     g_dashes++;
     if (!g_kept) g_index = NULL;
     for (int i = 0; i < 4; i++) {
@@ -1146,7 +1195,7 @@ static void PutSong(const Index* x, const Song& s, BYTE* item, int size)
     item[566] = 1;
     TitleOf(x, s, (U16*)(item + 572));
     if (size == 664) {
-        *(DWORD*)(item + 652) = s.format;
+        *(DWORD*)(item + 652) = s.format & ~EDITED;
         *(DWORD*)(item + 656) = s.ms;
         return;
     }
@@ -1156,7 +1205,7 @@ static void PutSong(const Index* x, const Song& s, BYTE* item, int size)
     if (s.in[GENRE] != NOGROUP) CopyText(item + 892, x, x->groups[GENRE][s.in[GENRE]].name);
     *(DWORD*)(item + 972) = s.track & 1023;
     *(DWORD*)(item + 976) = s.ms;
-    *(DWORD*)(item + 980) = s.format;
+    *(DWORD*)(item + 980) = s.format & ~EDITED;
 }
 static int AlbumsIn(const Index* x, int kind, int group)    // that the database doesn't have
 {
@@ -1267,11 +1316,23 @@ static int Close(void* self, DWORD mask, DWORD* st)
 // ---- single songs: d is the record from +44 on ----
 static bool IsStock(const DWORD* d) { return d[0] == 2 || d[0] == 9; }
 
+static int SongOf(const Index* x, const WCHAR* path, int flags)     // the song at that place, with one of these flags (0: any); -1: none
+{
+    char p[300];
+    WCHAR wide[260];
+    int i = x ? x->count - 1 : -1;
+    for (; i >= 0; i--) if ((!flags || x->songs[i].format & flags) && ToWide(PathOf(x, x->songs[i], p), wide, 260) && !wcscmp(wide, path)) break;
+    return i;
+}
 static int Info(void* self, const DWORD* d, BYTE* song)
 {
     if (IsStock(d)) return ((int (*)(void*, const DWORD*, BYTE*))STOCK(0x30))(self, d, song);
     if ((const BYTE*)d != song + 44) memcpy(song + 44, d, 528);
     MusicInfo((const WCHAR*)(song + 44), song);
+    Index* x = Hold();
+    const int i = SongOf(x, (const WCHAR*)(song + 44), EDITED);
+    if (i >= 0) PutSong(x, x->songs[i], song, 984);
+    Release(x);
     return 0;                               // a file that is gone must not fail the playlist it is in
 }
 static int Stream(void* self, const DWORD* d, int type, int format, void** out)
@@ -1386,11 +1447,15 @@ static __forceinline bool Without(Index* x, const int* list, int n)
     KeLeaveCriticalRegion();
     return ok;
 }
+static bool IsTheirs(const DWORD* item, bool group)
+{
+    return item[0] || (group ? item[11] < 3 || item[11] > 5 || item[12] == NONE || !(item[12] & 0x40000000) : item[11] < 0x10000);
+}
 // In place of sub_81861948 (a song or a playlist's song) and sub_81861960 (an album, artist, genre or playlist)
 static int Delete(const DWORD* item, bool group)
 {
     typedef int (*Stock)(const DWORD*);
-    if (item[0] || (group ? item[11] < 3 || item[11] > 5 || item[12] == NONE || !(item[12] & 0x40000000) : item[11] < 0x10000))
+    if (IsTheirs(item, group))
         return group ? ((Stock)0x81861960)(item) : ((Stock)0x81861948)(item);
     int r = E_ARG;
     if (group && item[11] != 3) return r;
@@ -1415,6 +1480,275 @@ static int Delete(const DWORD* item, bool group)
 }
 int LibraryDeleteSong(const DWORD* item)  { return Delete(item, false); }
 int LibraryDeleteGroup(const DWORD* item) { return Delete(item, true); }
+
+// ---- editing ----
+// "Edit Song Info" and "Edit Album Info". The names go into the file's own tags where those have room for them (FLAC and MP3 with padding,
+// tagedit.cpp): that takes a few KB in the place where they are, and never moves the audio. Else, also when the song plays, they go into EDITS.
+// Before a byte of a song is changed its old bytes are in UNDO. That file goes when the song has been read again and is right; found by
+// a scan, it means that the power went in the middle, and they go back.
+#define UNDO       CACHE_FOLDER "\\music.und"
+#define UNDO_MAGIC 0x504D5531               // PMU1
+struct Undo { DWORD magic, from, length, size; FILETIME time; char path[SCAN_SKIP + 300]; };
+struct UndoWork { File f; Undo u; BYTE piece[4096]; };
+
+static bool PutBack()                       // false: UNDO is still there
+{
+    UndoWork* w = (UndoWork*)malloc(sizeof(UndoWork));
+    if (!w) return false;
+    File& f = w->f;
+    const Undo& u = w->u;
+    HANDLE song = INVALID_HANDLE_VALUE;
+    f.h = CreateFileA(UNDO, GENERIC_READ, 0, NULL, OPEN_EXISTING, 0, NULL);
+    bool there = f.h != INVALID_HANDLE_VALUE, done = there || GetLastError() == ERROR_FILE_NOT_FOUND || GetLastError() == ERROR_PATH_NOT_FOUND;
+    for (int pass = 0; there && pass < 2; pass++) {
+        SetFilePointer(f.h, 0, NULL, FILE_BEGIN);
+        f.at = f.have = f.sum = 0;
+        f.bad = false;
+        Get(f, &w->u, sizeof(Undo));
+        if (u.magic != UNDO_MAGIC) break;
+        for (DWORD n, got, left = u.length; left && !f.bad && done; left -= n) {
+            n = left < sizeof(w->piece) ? left : sizeof(w->piece);
+            Get(f, w->piece, n);
+            if (pass && (!WriteFile(song, w->piece, n, &got, NULL) || got != n)) done = false;
+        }
+        if (pass) {
+            if (!SetFileTime(song, NULL, NULL, &u.time) || !FlushFileBuffers(song) || f.bad) done = false;      // the same file again, also for the stamps
+            break;
+        }
+        DWORD sum = f.sum, saved = 0;
+        Get(f, &saved, 4);
+        if (f.bad || saved != sum) break;   // it didn't get done itself: the song wasn't touched yet
+        song = CreateFileA(u.path, GENERIC_WRITE, 0, NULL, OPEN_EXISTING, 0, NULL);
+        if (song == INVALID_HANDLE_VALUE) {
+            done = GetLastError() == ERROR_FILE_NOT_FOUND || GetLastError() == ERROR_PATH_NOT_FOUND;
+            break;
+        }
+        if (GetFileSize(song, NULL) != u.size) break;       // another file
+        SetFilePointer(song, u.from, NULL, FILE_BEGIN);
+    }
+    if (song != INVALID_HANDLE_VALUE) CloseHandle(song);
+    if (there) CloseHandle(f.h);
+    free(w);
+    return done && (!there || DeleteFileA(UNDO));
+}
+static bool TagsBack()
+{
+    if (InterlockedCompareExchange(&g_tagLock, 1, 0)) return false;
+    const bool ok = PutBack();
+    g_tagLock = 0;
+    return ok;
+}
+static bool KeepOld(HANDLE song, const char* path, DWORD from, DWORD length)       // its bytes there into UNDO
+{
+    UndoWork* w = (UndoWork*)malloc(sizeof(UndoWork));
+    if (!w) return false;
+    memset(w, 0, sizeof(UndoWork));
+    w->f.h = CreateFileA(UNDO, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, 0, NULL);
+    bool ok = w->f.h != INVALID_HANDLE_VALUE;
+    if (ok) {
+        w->u.magic = UNDO_MAGIC;
+        w->u.from = from;
+        w->u.length = length;
+        w->u.size = GetFileSize(song, NULL);
+        GetFileTime(song, NULL, NULL, &w->u.time);
+        strcpy(w->u.path, path);
+        Put(w->f, &w->u, sizeof(Undo));
+        SetFilePointer(song, from, NULL, FILE_BEGIN);
+        for (DWORD n, got; length && ok; length -= n) {
+            n = length < sizeof(w->piece) ? length : sizeof(w->piece);
+            ok = ReadFile(song, w->piece, n, &got, NULL) && got == n;
+            Put(w->f, w->piece, n);
+        }
+        if (!Finish(w->f)) ok = false;
+        if (!ok) DeleteFileA(UNDO);
+    }
+    free(w);
+    return ok;
+}
+static bool SameTexts(U16 (*a)[40], const U16 (*b)[40], int* other)
+{
+    *other = 0;
+    for (int i = 0; i < TEXTS; i++) if (wcscmp((const WCHAR*)a[i], (const WCHAR*)b[i])) *other |= 1 << i;
+    return !*other;
+}
+static bool WriteTags(Scan& s, const U16 (*want)[40])       // s.path, s.wide. true: a scan reads these texts from the file
+{
+    const DWORD disc = ReadSong(s), track = *(DWORD*)(s.song + 972), ms = *(DWORD*)(s.song + 976);
+    int set, other;
+    bool put = false;
+    if (disc == NOFILE) return false;
+    if (SameTexts(TextsIn(s), want, &set)) return true;
+    for (int i = 0; i < TEXTS; i++) if (set >> i & 1 && !want[i][0]) return false;      // a scan would take the folder's name
+    if (!PutBack()) return false;
+    HANDLE h = CreateFileA(s.path, GENERIC_READ | GENERIC_WRITE, 0, NULL, OPEN_EXISTING, 0, NULL);     // alone with it: not while it plays
+    if (h == INVALID_HANDLE_VALUE) return false;
+    for (DWORD room = 0x10000; room <= 0x100000; room *= 4) {
+        BYTE* b = (BYTE*)malloc(room);
+        if (!b) break;
+        DWORD got = 0, done;
+        unsigned from, to;
+        SetFilePointer(h, 0, NULL, FILE_BEGIN);
+        const int r = ReadFile(h, b, room, &got, NULL) ? EditTags(b, got, want, set, &from, &to) : EDIT_NO;
+        if (r == EDIT_DONE && KeepOld(h, s.path, from, to - from)) {
+            put = true;
+            SetFilePointer(h, from, NULL, FILE_BEGIN);
+            WriteFile(h, b + from, to - from, &done, NULL);         // whether that went well is seen below
+            FILETIME t;                     // another stamp in any case, also right after the last change: the disk counts in 2 s
+            GetFileTime(h, NULL, NULL, &t);
+            if ((t.dwLowDateTime += 20000000) < 20000000) t.dwHighDateTime++;
+            SetFileTime(h, NULL, NULL, &t);
+            FlushFileBuffers(h);
+        }
+        free(b);
+        if (r != EDIT_MORE || got < room) break;
+    }
+    CloseHandle(h);
+    if (!put) return false;
+    if (ReadSong(s) == disc && *(DWORD*)(s.song + 972) == track && *(DWORD*)(s.song + 976) == ms && SameTexts(TextsIn(s), want, &other) && DeleteFileA(UNDO)) return true;
+    PutBack();
+    return false;
+}
+
+static DWORD StampAt(const char* path)      // 0: not there
+{
+    WIN32_FIND_DATAA fd;
+    HANDLE h = FindFirstFileA(path, &fd);
+    if (h == INVALID_HANDLE_VALUE) return 0;
+    FindClose(h);
+    return StampOf(fd);
+}
+// A new index with other names for song at, or for album at and its songs. text NULL: only the EDITED songs, as they are
+static Index* Remake(const Index* o, int at, bool album, int what, U16* const* text)
+{
+    Index* x = NewIndex();
+    for (int i = 0; x && i < o->count; i++) {
+        Song n = o->songs[i];
+        U16 t[TEXTS][40];
+        char path[300];
+        if (!text && !(n.format & EDITED)) continue;
+        TextsOf(o, n, t);
+        if (text && (album ? n.in[ALBUM] == at : i == at)) {
+            int to[3] = { TITLE, PERFORMER, OFGENRE }, set = what;
+            if (album) {                    // as 9199 has it in its database: the performer and the genre of the songs that have the album's
+                const Group& g = o->groups[ALBUM][at];
+                to[0] = OFALBUM;
+                to[1] = ALBUMARTIST;
+                if (what & 2 && Same(t[PERFORMER], Wide(o, g.artist))) memcpy(t[PERFORMER], text[1], 80);
+                if (n.in[GENRE] != (U16)g.genre) set &= ~4;
+            }
+            for (int k = 0; k < 3; k++) if (set >> k & 1) memcpy(t[to[k]], text[k], 80);
+            n.format |= CHOSEN;
+        }
+        if (!AddSong(x, n, PathOf(o, o->songs[i], path), t)) { Put(x); return NULL; }
+    }
+    if (x && !Arrange(x)) { Put(x); return NULL; }
+    return x;
+}
+static bool HasGenre(const Index* x, int album, int genre)
+{
+    int i = genre < 0 ? 0 : x->count;
+    while (--i >= 0) if (x->songs[i].in[ALBUM] == album && x->songs[i].in[GENRE] == genre) return true;
+    return false;
+}
+// In place of sub_81861918 (an album) and sub_81861930 (a song). edit: the item, what is to be changed (1 title, 2 artist, 4 genre), the three
+// texts, 40 characters each. The texts are those of the page, which goes on with them, and so is the item
+static int Edit(const DWORD* edit, bool group)
+{
+    DWORD* item = (DWORD*)edit[0];
+    if (IsTheirs(item, group)) return ((int (*)(const DWORD*))(group ? 0x81861918 : 0x81861930))(edit);
+    const int what = edit[1] & 7;
+    U16* const* text = (U16* const*)(edit + 2);
+    if (group && item[11] != 3) return E_ARG;
+    for (int i = 0; i < 3; i++) if (what >> i & 1) {
+        U16* t = text[i];
+        if (!t) return E_ARG;
+        int n = 0;
+        while (n < 39 && t[n]) n++;
+        while (n && t[n - 1] == ' ') n--;       // tags are read without them
+        memset(t + n, 0, 80 - n * 2);           // Remake copies 80 bytes
+        if (!n && !i) return E_ARG;         // 9199: a title can't be empty (81891178)
+    }
+    int r = E_OUTOFMEMORY;
+    const bool title = KeGetCurrentProcessType() == 1;
+    Index *o = Hold(), *x = NULL, *e = NULL;
+    Scan* s = o && (title || Kept(o)) ? (Scan*)malloc(sizeof(Scan)) : NULL;     // as in Delete
+    if (s) {
+        const int at = group ? GroupOf(o, ALBUM, item + 11) : SongOf(o, (const WCHAR*)(item + 11), 0);
+        if (at < 0 || (group && item[13] != GroupCheck(o, ALBUM, at))) r = CHANGED;
+        else x = Remake(o, at, group, what, text);
+        if (x) {
+            int i, j, inTags = 0;
+            r = 0;
+            for (i = 0; i < o->groupCount[ALBUM]; i++) {        // what the albums had that isn't in their songs
+                const Group& g = o->groups[ALBUM][i];
+                const bool it = group && i == at;
+                j = FindGroup(x, ALBUM, it && what & 1 ? text[0] : Wide(o, g.name), it && what & 2 ? text[1] : Wide(o, g.artist), false);
+                if (j < 0) continue;
+                Group& to = x->groups[ALBUM][j];
+                if (!it) to.gone += g.gone;
+                const int of = it && what & 4 ? FindGroup(x, GENRE, text[2], text[2], false) :
+                    g.genre < 0 ? -1 : FindGroup(x, GENRE, Wide(o, o->groups[GENRE][g.genre].name), NULL, false);
+                if (of != to.genre && HasGenre(x, j, of)) to.genre = of;
+            }
+            strcpy(s->path, SCAN_ROOT);
+            for (i = 0; i < x->count; i++) {
+                Song& n = x->songs[i];
+                if (!(n.format & CHOSEN)) continue;
+                n.format &= ~(CHOSEN | EDITED);
+                const Song was = n;
+                U16 t[TEXTS][40];
+                char path[300];
+                TextsOf(x, n, t);
+                ToWide(PathOf(x, n, s->path + SCAN_SKIP), s->wide, 260);
+                if (StampAt(s->path) != n.stamp) { if (!group) r = CHANGED; continue; }     // another file by now: the scan reads it
+                const bool free = !InterlockedCompareExchange(&g_tagLock, 1, 0);
+                if (free && WriteTags(*s, t)) inTags++;
+                else n.format |= EDITED;
+                if (free) g_tagLock = 0;
+                n.stamp = StampAt(s->path);
+                if (n.in[ALBUM] != NOGROUP) x->groups[ALBUM][n.in[ALBUM]].gone += SongSum(x, was, path) - SongSum(x, n, path);   // for the page behind
+            }
+            e = Remake(x, 0, false, 0, NULL);
+            if (!e) r = E_OUTOFMEMORY;
+            else if (!e->count) { DeleteFileA(EDITS); DeleteFileA(EDITS_NEW); }
+            else if (!Save(e, 1)) r = HRESULT_FROM_WIN32(ERROR_DISK_FULL);
+            LogNotify(0xE8000006, inTags, e ? e->count : 0);        // songs written to now; all that are in EDITS
+        }
+        if (r >= 0) {
+            KeEnterCriticalRegion();
+            Index* p = x;
+            if (title) InterlockedIncrement(&x->refs);
+            else p = Pack(x);
+            if (p) {                        // in place of any other: what a scan has found meanwhile the next one finds again
+                InterlockedIncrement(&p->refs);
+                while (!Publish(p, g_index)) InterlockedIncrement(&p->refs);
+                Put(p);
+            } else r = E_OUTOFMEMORY;
+            KeLeaveCriticalRegion();
+            if (title) ToPages();
+        }
+        if (r >= 0) {
+            if (group) {
+                const int j = FindGroup(x, ALBUM, what & 1 ? text[0] : Wide(o, o->groups[ALBUM][at].name),
+                    what & 2 ? text[1] : Wide(o, o->groups[ALBUM][at].artist), false);
+                item[12] = GroupId(x, ALBUM, j);
+                item[13] = GroupCheck(x, ALBUM, j);
+                item[14] = SongsOf(x, j);
+            }
+            Save(x);
+            g_unsaved = true;               // a scan that is just at that may save the one before behind it
+        }
+        Put(e);
+        Put(x);
+        free(s);
+    }
+    Release(o);
+    if (title && DashRunning()) LibraryScan();
+    else g_musicDeleted = true;
+    return r;
+}
+int LibraryEditSong(const DWORD* edit)  { return Edit(edit, false); }
+int LibraryEditAlbum(const DWORD* edit) { return Edit(edit, true); }
 #endif
 
 // sub_8187E868 stores a song in a saved playlist: Hard Drive's own as a record id, those of any other source as they

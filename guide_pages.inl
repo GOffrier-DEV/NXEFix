@@ -30,20 +30,12 @@ static const DWORD* OpenHud(const DWORD* p, DWORD*)
     return p + 1;
 }
 static const DWORD* OpenFeedback(const DWORD* p, DWORD*) { return p && p[4] > 2 ? No : p; }     // its table has three scenes
-// 627 starts everything that isn't a disc: the three Quick Launch lists (913F8224) and the Games tab (913F9D40).
-// item: XCONTENT_DATA of 512 bytes, file name at +264. The Guide closes itself when 0 comes back.
-static int LaunchContent(BYTE* item, const char* file)
-{
-    if (!memcmp(item + 264, "PRISM_", 6)) return PackageLaunch((const char*)item + 264) ? 0 : 2;       // 2: its own error message
-    return ((int (*)(BYTE*, const char*))0x816F00C8)(item, file);
-}
-static const Shim kHud[] = { { 627, (void*)LaunchContent }, EDITOR };
 
 // A page's own shims.cpp goes in here: #include it, and SHIMS(kNAME) in its line instead of NONE.
 // A page with a call that is neither in 17559 nor in a table is not used (0xE9000001 says which).
-// marketplace.xex: 17559 has Guide.MP.*.xex (81A825B8) with other parameters, one of them is replaced. party.xex and xmsgr.xex are resident programs, not pages.
+// marketplace.xex: 17559 has Guide.MP.*.xex (81A825B8) with other parameters, two of them are replaced (Payment: only for a code). party.xex and xmsgr.xex are resident programs, not pages.
 static const Page kPages[] = {
-    { "hud.xex", "guide", OpenHud, SHIMS(kHud) },
+    { "hud.xex", "guide", OpenHud, SHIMS(kEditor) },
     { "Guide.Friends.xex", "friends", OpenFriends, SHIMS(kFriends) },                     // 0x650 bytes in both
     { "Guide.ChatAndMessenger.xex", "quickchat", OpenQuickchat, SHIMS(kQuickchat) },
     { "Guide.Voicemail.xex", "voicemail", Same, SHIMS(kVoicemail) },                 // 0x34 bytes in both
@@ -56,4 +48,5 @@ static const Page kPages[] = {
     { "minimediaplayer.xex", "minimediaplayer", Same, NONE },           // no parameters
     { "Guide.AvatarMiniCreator.xex", "avatarminicreator", Same, SHIMS(kEditor) }, // 8 bytes in both
     { "Guide.MP.Download.xex", "marketplace", OpenMarketplace, SHIMS(kMarketplace) },
+    { "Guide.MP.Payment.xex", "marketplace", OpenMarketplace, SHIMS(kMarketplace) },
 };

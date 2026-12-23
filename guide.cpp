@@ -17,6 +17,7 @@ extern "C" {
     LONG XexUnloadImage(HANDLE module);
     LONG MmQueryStatistics(DWORD* statistics);
     LONG XexGetModuleSection(HANDLE module, const char* name, void** data, DWORD* size);
+    int KeGetCurrentProcessType();
 }
 
 #define FOLDER      "\\Device\\Harddisk0\\Partition1\\NXEfix\\"
@@ -241,14 +242,13 @@ static int ShowStore(DWORD user, DWORD tab)                 // the store picker:
 
 struct Shim { WORD ordinal; void* to; };
 static LONG LaunchTitle(const char* path, const char* mount, const char* arguments, DWORD flags);       // pages/games.inl
-static int LaunchContentEx(BYTE* item, const char* file, DWORD flags);
 #include "pages/host.inl"
 #define COUNT(table) (sizeof(table) / sizeof(table[0]))
 static const Shim kOurs[] = {                               // for every module
     { 842, (void*)RegisterClass_ }, { 798, (void*)DynamicLocator }, { 834, (void*)LoadTexts },
     { 974, (void*)OldLocale }, { 978, (void*)OldLanguage },
     { 487, (void*)FormatTime }, { 488, (void*)FormatDate }, { 500, (void*)InProcessCall }, { 503, (void*)StartRequest }, { 863, (void*)SendMessage28 },
-    { 421, (void*)LaunchTitle }, { 660, (void*)LaunchContentEx }, { 550, (void*)Zero }, { 766, (void*)ShowMessenger }, { 957, (void*)ShowStore },
+    { 421, (void*)LaunchTitle }, { 550, (void*)Zero }, { 766, (void*)ShowMessenger }, { 957, (void*)ShowStore },
     { 1400, (void*)NotFound }, { 1403, (void*)NotFound }, { 1404, (void*)NotFound },
     { 1801, (void*)LiveSetting }, { 1900, (void*)DepartmentList }, { 1901, (void*)Failed },
 };
@@ -846,6 +846,7 @@ static const XamHook kHooks[] = {
     { 0x81693F78, 0x48129E71, (void*)FrameName }, { 0x81693F9C, 0x48129E4D, (void*)FrameName },
     { 0x816C1774, 0x4801B9A5, (void*)SigninGateHook }, { 0x816CD3F4, 0x4BFDDEB5, (void*)ToastStep },
     { 0x816CE6C4 | MAKE_CALL, 0x2B0B0001, (void*)CancelledHook },
+    { 0x816F00E4, 0x4BFFFDEC, (void*)LaunchContent }, { 0x816F0104, 0x4BFFFDCC, (void*)LaunchContent },
     { 0x816BCF14, 0x483B5381, (void*)UnloadHook }, { 0x816BD010, 0x483B5285, (void*)UnloadHook },
 };
 #define HOOKS (sizeof(kHooks) / sizeof(kHooks[0]))

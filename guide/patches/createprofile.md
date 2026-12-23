@@ -11,6 +11,9 @@ Here NO word was put in front: {user +0, what +4, e-mail +10h ..} against {user 
 | 2 | recover: RecoveryIntro.xur, same end | KEEP 17559 |
 | 7..14 | unknown to 9199 (90106960 returns no scene) | KEEP 17559 |
 
+1, 2 and 3 can't be 9199's: its page only introduces. Command 1 (922BDDB0, 922BE798) opens DownloadLiveSignup.xur in the dash, which fetches the sign-up program from
+Xbox LIVE into the cache and starts it (922BE858, 922BE928). That program was never part of a system update, so it is in none of our files. 17559 fetches its successor the same way (XdfCacheItem).
+
 "Join Xbox LIVE" at the end of creating: patched to XamShowLiveSignupUI(user, 0) = what 1 = 17559's page.
 
 ## Writes (each compared instruction by instruction with 17559's page, which is the same program)
