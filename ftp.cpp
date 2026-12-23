@@ -283,7 +283,7 @@ static bool GiveUp(Session& s, DWORD start, DWORD most)     // nothing has come 
     return ms >= most || (ms >= GIVE_MS && g_place[s.place].give && (int)(GetTickCount() - g_place[s.place].give) < 2000) || CalledOff(s);
 }
 
-// The transfer rests since start, and send or recv has just failed. It goes on resting until somebody needs its file or its place.
+// The transfer rests since start, and send has just failed. It goes on resting until somebody needs its file or its place.
 // called: before the call. An error at once is no time-out: xam says WSAETIMEDOUT for a connection it has given up as well, again and again
 static bool Ended(Session& s, DWORD start, DWORD called)
 {
@@ -302,7 +302,7 @@ static bool WaitData(Session& s, SOCKET data, bool write)
     }
 }
 
-static bool OpenData(Session& s)
+static bool OpenData(Session& s, bool store = false)
 {
     Close(s.data);
     if (s.active) {
@@ -321,13 +321,13 @@ static bool OpenData(Session& s)
         Close(s.pasv);
         if (s.data == INVALID_SOCKET || from.sin_addr.s_addr != s.peer.sin_addr.s_addr || !Prepare(s.data)) return false;
     }
-    // As Prism does: blocking data IO, no select per chunk. The one-second
-    // timeouts keep FtpStop responsive.
+    // Sending is as in Prism: blocking, no select per chunk. The one-second timeout keeps FtpStop responsive.
+    // Not so receiving: when a recv of xam times out while data comes in, that data is lost, without an error. An
+    // upload that paused for a second then missed up to 180 KB in its middle. That socket stays non-blocking.
     u_long blocking = 0;
     int timeout = 1000;
-    if (ioctlsocket(s.data, FIONBIO, &blocking) ||
-        setsockopt(s.data, SOL_SOCKET, SO_RCVTIMEO, (const char*)&timeout, sizeof(timeout)) ||
-        setsockopt(s.data, SOL_SOCKET, SO_SNDTIMEO, (const char*)&timeout, sizeof(timeout)))
+    if (!store && (ioctlsocket(s.data, FIONBIO, &blocking) ||
+        setsockopt(s.data, SOL_SOCKET, SO_SNDTIMEO, (const char*)&timeout, sizeof(timeout))))
         return false;
     int bytes = 48 * 1024;
     int window = 64 * 1024;
@@ -338,7 +338,7 @@ static bool OpenData(Session& s)
     return true;
 }
 
-// send/recv on the blocking data socket
+// On the blocking data socket
 static bool SendData(Session& c, const char* p, int n)
 {
     const SOCKET s = c.data;
@@ -352,15 +352,20 @@ static bool SendData(Session& c, const char* p, int n)
     return n == 0;
 }
 
+// On the non-blocking one
 static int RecvData(Session& c, char* p, int n)
 {
-    const SOCKET s = c.data;
-    DWORD start = GetTickCount();
+    const DWORD start = GetTickCount();
     while (!g_stop) {
-        const DWORD called = GetTickCount();
-        int r = recv(s, p, n, 0);
+        const int r = recv(c.data, p, n, 0);
         if (r > 0) { g_bytes += r; g_place[c.place].idle = 0; }
-        if (r >= 0 || Ended(c, start, called)) return r;
+        if (r >= 0) return r;
+        if (WSAGetLastError() != WSAEWOULDBLOCK) return -1;
+        const DWORD called = GetTickCount();
+        if (Wait(c.data, false, 1000)) continue;
+        if (GetTickCount() - called < 500) return -1;           // an error, not the time
+        g_place[c.place].idle = start | 1;                      // it rests, until somebody needs its file or its place
+        if (g_place[c.place].leave || GiveUp(c, start, IDLE_MS)) return -1;
     }
     return -1;
 }
@@ -416,11 +421,85 @@ static __forceinline void Port(Session& s, const char* p)
     Reply(s, "200 PORT accepted");
 }
 
+static DWORD Hash(const char* path)         // never 0 for one of ours
+{
+    DWORD hash = 1;
+    while (*path) hash = hash * 33 + (*path++ | 32);
+    return hash;
+}
+
+// An upload over an existing file goes to a part next to it, ~ and a hash of the name, and takes its place when all of it
+// has come: until then the old file is whole. A part that was cut off stays, also after the screen has closed. Clients go on
+// at the size the server tells for the file, so for a file with a part that is the part's: with the old file's they would
+// send the rest of the new one behind the old one.
+#define PARTLEN    13
+static const char* Base(const char* path)
+{
+    const char* base = path;
+    for (; *path; ++path) if (*path == '\\') base = path + 1;
+    return base;
+}
+static void PartPath(const char* path, char* out)          // out: PATHLEN + PARTLEN
+{
+    const int n = (int)(Base(path) - path);
+    const DWORD hash = Hash(path + n);
+    memcpy(out, path, n);
+    out += n;
+    *out++ = '~';
+    for (int i = 28; i >= 0; i -= 4) *out++ = "0123456789abcdef"[(hash >> i) & 15];
+    strcpy(out, ".ftp");
+}
+static DWORD PartHash(const char* name)     // 0: not the name of a part
+{
+    DWORD hash = 0;
+    if ((int)strlen(name) != PARTLEN || name[0] != '~' || !Same(name + 9, ".ftp", 4)) return 0;
+    for (int i = 1; i < 9; ++i) {
+        const int c = name[i] | 32, v = c >= '0' && c <= '9' ? c - '0' : c >= 'a' && c <= 'f' ? c - 'a' + 10 : -1;
+        if (v < 0) return 0;
+        hash = hash << 4 | v;
+    }
+    return hash;
+}
+// what the client is told of a file or folder
+static bool Stat(const char* path, WIN32_FILE_ATTRIBUTE_DATA& d)
+{
+    char part[PATHLEN + PARTLEN];
+    if (!GetFileAttributesExA(path, GetFileExInfoStandard, &d)) return false;
+    if (d.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) return true;
+    WIN32_FILE_ATTRIBUTE_DATA p;
+    PartPath(path, part);
+    if (GetFileAttributesExA(part, GetFileExInfoStandard, &p)) d = p;
+    return true;
+}
+static void DropPart(const char* path)
+{
+    char part[PATHLEN + PARTLEN];
+    PartPath(path, part);
+    if (GetFileAttributesA(part) != INVALID_FILE_ATTRIBUTES) DeleteFileA(part);
+}
+
+static void Stamp(char* out, int cap, const FILETIME& time)
+{
+    SYSTEMTIME t;
+    memset(&t, 0, sizeof(t));
+    FileTimeToSystemTime(&time, &t);
+    Fmt(out, cap, "%04d%02d%02d%02d%02d%02d", t.wYear, t.wMonth, t.wDay, t.wHour, t.wMinute, t.wSecond);
+}
+
+enum { LONG_LIST, NAMES, FACTS };           // LIST, NLST, MLSD
 #define LISTLINE 400
 static ULONGLONG Ticks(const FILETIME& t) { return ((ULONGLONG)t.dwHighDateTime << 32) | t.dwLowDateTime; }
-static int ListEntry(char* line, const WIN32_FIND_DATAA& f, bool names, const FILETIME& now)     // its length
+static int Facts(char* line, DWORD attr, ULONGLONG size, const FILETIME& time, const char* name)
 {
-    if (names) return Fmt(line, LISTLINE, "%s\r\n", f.cFileName);
+    char when[16];
+    Stamp(when, sizeof(when), time);
+    if (attr & FILE_ATTRIBUTE_DIRECTORY) return Fmt(line, LISTLINE, "type=dir;modify=%s; %s\r\n", when, name);
+    return Fmt(line, LISTLINE, "type=file;size=%I64u;modify=%s; %s\r\n", size, when, name);
+}
+static int ListEntry(char* line, const WIN32_FIND_DATAA& f, int kind, const FILETIME& now)       // its length
+{
+    if (kind == FACTS) return Facts(line, f.dwFileAttributes, ((ULONGLONG)f.nFileSizeHigh << 32) | f.nFileSizeLow, f.ftLastWriteTime, f.cFileName);
+    if (kind == NAMES) return Fmt(line, LISTLINE, "%s\r\n", f.cFileName);
     SYSTEMTIME t;
     memset(&t, 0, sizeof(t));
     FileTimeToSystemTime(&f.ftLastWriteTime, &t);
@@ -434,9 +513,10 @@ static int ListEntry(char* line, const WIN32_FIND_DATAA& f, bool names, const FI
         kMonth[(t.wMonth + 11) % 12], t.wDay, when, f.cFileName);
 }
 
-static void List(Session& s, const char* arg, bool names)
+#define PARTS      8                       // of one folder, that a listing knows
+static void List(Session& s, const char* arg, int kind)
 {
-    while (*arg == '-') {
+    while (kind != FACTS && *arg == '-') {
         while (*arg && *arg != ' ') ++arg;
         while (*arg == ' ') ++arg;
     }
@@ -447,6 +527,7 @@ static void List(Session& s, const char* arg, bool names)
         Reply(s, "550 Not found");
         return;
     }
+    if (kind == FACTS && v[1] && !(attr & FILE_ATTRIBUTE_DIRECTORY)) { Reply(s, "501 Not a folder"); return; }
     Reply(s, "150 Opening data connection");
     if (!OpenData(s)) { Close(s.data); Reply(s, "425 Data connection failed"); return; }
     bool ok = true;
@@ -455,12 +536,23 @@ static void List(Session& s, const char* arg, bool names)
             char line[96];
             Fmt(line, sizeof(line), "%s\\", kDrive[i]);
             if (GetFileAttributesA(line) == INVALID_FILE_ATTRIBUTES) continue;
-            int n = Fmt(line, sizeof(line), names ? "%s\r\n" : "drwxr-xr-x 1 xbox xbox 0 Jan 01  2000 %s\r\n", kDrive[i]);
+            int n = Fmt(line, sizeof(line), kind == NAMES ? "%s\r\n" : kind == FACTS ? "type=dir; %s\r\n" : "drwxr-xr-x 1 xbox xbox 0 Jan 01  2000 %s\r\n", kDrive[i]);
             ok = SendData(s, line, n);
         }
     } else {
-        if (attr & FILE_ATTRIBUTE_DIRECTORY) strcat(path, path[strlen(path) - 1] == '\\' ? "*" : "\\*");
-        WIN32_FIND_DATAA f;
+        WIN32_FIND_DATAA f, part[PARTS];
+        int parts = 0;
+        if (attr & FILE_ATTRIBUTE_DIRECTORY) {
+            if (path[strlen(path) - 1] != '\\') strcat(path, "\\");
+            const int dir = (int)strlen(path);
+            strcpy(path + dir, "*.ftp");
+            HANDLE all = FindFirstFileA(path, &f);
+            if (all != INVALID_HANDLE_VALUE) {
+                do if (PartHash(f.cFileName) && parts < PARTS) { f.dwReserved0 = 0; part[parts++] = f; } while (FindNextFileA(all, &f));
+                FindClose(all);
+            }
+            strcpy(path + dir, "*");
+        }
         char lines[2800];           // two packets: one for each file is slow
         int n = 0;
         FILETIME now;
@@ -470,10 +562,28 @@ static void List(Session& s, const char* arg, bool names)
         if (find != INVALID_HANDLE_VALUE) {
             do {
                 if (n > (int)sizeof(lines) - LISTLINE) { ok = SendData(s, lines, n); n = 0; }
-                n += ListEntry(lines + n, f, names, now);
+                const DWORD own = PartHash(f.cFileName);
+                bool later = false;
+                if (!(f.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)) for (int i = 0; i < parts; ++i) {
+                    const DWORD hash = PartHash(part[i].cFileName);
+                    if (own == hash) later = true;
+                    else if (hash && hash == Hash(f.cFileName)) {
+                        f.nFileSizeHigh = part[i].nFileSizeHigh;
+                        f.nFileSizeLow = part[i].nFileSizeLow;
+                        f.ftLastWriteTime = part[i].ftLastWriteTime;
+                        part[i].dwReserved0 = PARTLEN;      // its file is there
+                    }
+                }
+                if (!later) n += ListEntry(lines + n, f, kind, now);
             } while (ok && FindNextFileA(find, &f));
             end = GetLastError();
             FindClose(find);
+            // a part without its file is all there is of it
+            for (int i = 0; ok && i < parts; ++i) {
+                if (part[i].dwReserved0 == PARTLEN) continue;
+                if (n > (int)sizeof(lines) - LISTLINE) { ok = SendData(s, lines, n); n = 0; }
+                n += ListEntry(lines + n, part[i], kind, now);
+            }
         }
         // a disk that went away is not the end of the folder: the client would take the rest for deleted
         if (ok) ok = SendData(s, lines, n) && (end == ERROR_NO_MORE_FILES || end == ERROR_FILE_NOT_FOUND);
@@ -530,12 +640,6 @@ static const char* Refused()                // why a name could not be opened or
         e == ERROR_SHARING_VIOLATION ? "450 The file is in use" : "550 Failed";
 }
 
-static DWORD Hash(const char* path)         // never 0 for one of ours
-{
-    DWORD hash = 1;
-    while (*path) hash = hash * 33 + (*path++ | 32);
-    return hash;
-}
 // Something with this file has failed since start. In use: often by the same client's transfer from before its network went away,
 // which waits for the rest of it. That one is asked to give it up. true: try again
 static bool Again(const char* path, DWORD start)
@@ -547,17 +651,51 @@ static bool Again(const char* path, DWORD start)
     return true;
 }
 
+// The part takes the place of the file. false: the file is still there, or, if that fails, all of the new one as the part
+static bool Replace(const char* part, const char* path)
+{
+    const DWORD start = GetTickCount();
+    bool gone;
+    do gone = DeleteFileA(path) != 0; while (!gone && Again(path, start));
+    return gone && MoveFileA(part, path);
+}
+
 static void Transfer(Session& s, const char* arg, bool store, bool append)
 {
-    char path[PATHLEN];
+    char path[PATHLEN], part[PATHLEN + PARTLEN];
+    bool replace = false;
     if (!s.buf) s.buf = (char*)VirtualAlloc(NULL, XFER, MEM_COMMIT, PAGE_READWRITE);
     if (!s.buf) { Reply(s, "451 Out of memory"); return; }
     HANDLE file = INVALID_HANDLE_VALUE;
     const DWORD how = !store || (s.rest && !append) ? OPEN_EXISTING : OPEN_ALWAYS;
     SetLastError(0);
     const DWORD start = GetTickCount();
-    if (Target(s, arg, path))
-        do file = CreateFileA(path, store ? GENERIC_WRITE : GENERIC_READ, FILE_SHARE_READ, NULL, how, 0, NULL);
+    const bool target = Target(s, arg, path);
+    if (target) PartPath(path, part);
+    // the client has been told the size of the part, and would stop there: half of the old file, and no word of it
+    if (target && !store && GetFileAttributesA(part) != INVALID_FILE_ATTRIBUTES && GetFileAttributesA(path) != INVALID_FILE_ATTRIBUTES) {
+        Reply(s, "450 A newer one was only sent in part: send it again. The old one is still in its place");
+        return;
+    }
+    if (target && store) {
+        WIN32_FILE_ATTRIBUTE_DATA d;
+        const bool old = GetFileAttributesExA(path, GetFileExInfoStandard, &d) && !(d.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) && (d.nFileSizeLow || d.nFileSizeHigh);
+        const bool begun = GetFileAttributesA(part) != INVALID_FILE_ATTRIBUTES;
+        replace = old && (begun || (!append && !s.rest));
+        if (begun && !old) DeleteFileA(part);
+        if (replace) {      // is the old one in use? Better to know now than when all has come
+            SetLastError(0);
+            do file = CreateFileA(path, GENERIC_WRITE, FILE_SHARE_READ, NULL, OPEN_EXISTING, 0, NULL);
+            while (file == INVALID_HANDLE_VALUE && Again(path, start));
+            if (file == INVALID_HANDLE_VALUE) { Reply(s, Refused()); return; }
+            CloseHandle(file);
+            file = INVALID_HANDLE_VALUE;
+        }
+        SetLastError(0);
+    }
+    const char* const name = replace ? part : path;
+    if (target)
+        do file = CreateFileA(name, store ? GENERIC_WRITE : GENERIC_READ, FILE_SHARE_READ, NULL, how, 0, NULL);
         while (file == INVALID_HANDLE_VALUE && Again(path, start));
     const bool made = how == OPEN_ALWAYS && GetLastError() != ERROR_ALREADY_EXISTS;
     if (file == INVALID_HANDLE_VALUE) { Reply(s, Refused()); return; }
@@ -577,10 +715,10 @@ static void Transfer(Session& s, const char* arg, bool store, bool append)
     SetFilePointer(file, (LONG)s.rest, &to, FILE_BEGIN);
     Reply(s, "150 Opening data connection");
     // an old file is cut only now: without a data connection it stays as it was
-    if (!OpenData(s) || (store && s.rest < size && !SetEndOfFile(file))) {
+    if (!OpenData(s, store) || (store && s.rest < size && !SetEndOfFile(file))) {
         Close(s.data);
         CloseHandle(file);
-        if (made && !size) DeleteFileA(path);       // the empty one of just now: the client would find a file when it tries again
+        if (made && !size) DeleteFileA(name);       // the empty one of just now: the client would find a file when it tries again
         Reply(s, "425 Data connection failed");
         return;
     }
@@ -658,10 +796,19 @@ static void Transfer(Session& s, const char* arg, bool store, bool append)
     if (p.empty) CloseHandle(p.empty);
     CloseHandle(file);
     Close(s.data);
+    const char* kept = NULL;
+    if (replace) {
+        if (p.failed || (!ok && !(s.rest + total))) DeleteFileA(part);      // nothing to go on with
+        else if (ok && !Replace(part, path)) {
+            kept = Refused();
+            if (GetFileAttributesA(path) != INVALID_FILE_ATTRIBUTES) DeleteFileA(part);
+            ok = false;
+        }
+    }
     x.done = ok;
     x.live = false;
     InterlockedExchange(&g_xferTaken[slot], 0);
-    if (!ok) { Reply(s, !p.failed ? "426 Transfer aborted" : !store ? "451 Cannot read the file" :
+    if (!ok) { Reply(s, kept ? kept : !p.failed ? "426 Transfer aborted" : !store ? "451 Cannot read the file" :
         (p.failed & 0xFFFF) == ERROR_DISK_FULL ? "552 Cannot write: the disk is full, or the file would be over 4 GB" : "451 Cannot write: the disk was removed or has an error"); return; }
     char line[64];
     Fmt(line, sizeof(line), "226 Done: %I64u KB in %u ms", total / 1024, GetTickCount() - began);
@@ -682,7 +829,7 @@ static void Serve(Session& s)
         else if (Is(c, "USER")) { s.user = !strcmp(arg, "xbox"); s.authed = false; Reply(s, "331 Password required"); }
         else if (Is(c, "PASS")) { s.authed = s.user && !strcmp(arg, "xbox"); Reply(s, s.authed ? "230 Logged in" : "530 Login incorrect"); }
         else if (Is(c, "SYST")) Reply(s, "215 UNIX Type: L8");
-        else if (Is(c, "FEAT")) Reply(s, "211-Features\r\n EPSV\r\n PASV\r\n SIZE\r\n MDTM\r\n REST STREAM\r\n UTF8\r\n211 End");
+        else if (Is(c, "FEAT")) Reply(s, "211-Features\r\n EPSV\r\n PASV\r\n SIZE\r\n MDTM\r\n REST STREAM\r\n UTF8\r\n MLST type*;size*;modify*;\r\n MFMT\r\n211 End");
         // names are UTF-8 for xam: without this a client sends them in the PC's own code page and the console can't open the file
         else if (Is(c, "OPTS")) Reply(s, Is(arg, "UTF8 ON") || Is(arg, "UTF8") ? "200 OK" : "501 Unknown option");
         else if (Is(c, "NOOP")) Reply(s, "200 OK");
@@ -708,32 +855,82 @@ static void Serve(Session& s)
                 Reply(s, "250 OK");
             } else Reply(s, "550 No such directory");
         }
-        else if (Is(c, "LIST") || Is(c, "NLST")) { List(s, arg, Is(c, "NLST")); s.rest = 0; }
+        else if (Is(c, "LIST") || Is(c, "NLST")) { List(s, arg, Is(c, "NLST") ? NAMES : LONG_LIST); s.rest = 0; }
+        else if (Is(c, "MLSD")) { List(s, arg, FACTS); s.rest = 0; }
         else if (Is(c, "RETR") || Is(c, "STOR") || Is(c, "APPE")) { Transfer(s, arg, !Is(c, "RETR"), Is(c, "APPE")); g_place[s.place].file = 0; s.rest = 0; }
         else if (Is(c, "SIZE") || Is(c, "MDTM")) {
             WIN32_FILE_ATTRIBUTE_DATA d;
-            if (Target(s, arg, path) && GetFileAttributesExA(path, GetFileExInfoStandard, &d) && !(d.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)) {
-                SYSTEMTIME t;
-                memset(&t, 0, sizeof(t));
-                FileTimeToSystemTime(&d.ftLastWriteTime, &t);
+            if (Target(s, arg, path) && Stat(path, d) && !(d.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)) {
+                strcpy(text, "213 ");
                 if (Is(c, "SIZE")) Fmt(text, sizeof(text), "213 %I64u", ((ULONGLONG)d.nFileSizeHigh << 32) | d.nFileSizeLow);
-                else Fmt(text, sizeof(text), "213 %04d%02d%02d%02d%02d%02d", t.wYear, t.wMonth, t.wDay, t.wHour, t.wMinute, t.wSecond);
+                else Stamp(text + 4, sizeof(text) - 4, d.ftLastWriteTime);
                 Reply(s, text);
             } else Reply(s, "550 Not a file");
+        }
+        else if (Is(c, "MLST")) {
+            WIN32_FILE_ATTRIBUTE_DATA d;
+            memset(&d, 0, sizeof(d));
+            d.dwFileAttributes = FILE_ATTRIBUTE_DIRECTORY;
+            char entry[LISTLINE];
+            if (!Resolve(s.cwd, *arg ? arg : ".", v) || (Native(v, path) && !Stat(path, d))) Reply(s, "550 Not found");
+            else {
+                if (v[1]) Facts(entry, d.dwFileAttributes, ((ULONGLONG)d.nFileSizeHigh << 32) | d.nFileSizeLow, d.ftLastWriteTime, v);
+                else strcpy(entry, "type=dir; /\r\n");
+                Reply(s, "250-Listing");
+                SendAll(s.ctl, " ", 1);
+                SendAll(s.ctl, entry, (int)strlen(entry));
+                Reply(s, "250 End");
+            }
+        }
+        else if (Is(c, "MFMT")) {               // MFMT YYYYMMDDHHMMSS name
+            WORD d[14];
+            int n = 0;
+            for (; n < 14 && arg[n] >= '0' && arg[n] <= '9'; ++n) d[n] = arg[n] - '0';
+            SYSTEMTIME t;
+            FILETIME time;
+            memset(&t, 0, sizeof(t));
+            if (n == 14 && arg[14] == ' ') {
+                t.wYear = d[0] * 1000 + d[1] * 100 + d[2] * 10 + d[3];
+                t.wMonth = d[4] * 10 + d[5];
+                t.wDay = d[6] * 10 + d[7];
+                t.wHour = d[8] * 10 + d[9];
+                t.wMinute = d[10] * 10 + d[11];
+                t.wSecond = d[12] * 10 + d[13];
+            }
+            if (t.wYear < 1980 || t.wYear > 2107 || !SystemTimeToFileTime(&t, &time)) Reply(s, "501 Not a time and a name");
+            else {
+                const DWORD start = GetTickCount();
+                HANDLE file = INVALID_HANDLE_VALUE;
+                SetLastError(0);
+                if (Target(s, arg + 15, path)) do file = CreateFileA(path, GENERIC_WRITE, FILE_SHARE_READ, NULL, OPEN_EXISTING, 0, NULL);
+                    while (file == INVALID_HANDLE_VALUE && Again(path, start));
+                const bool ok = file != INVALID_HANDLE_VALUE && SetFileTime(file, NULL, NULL, &time);
+                const char* const why = ok ? NULL : Refused();
+                if (file != INVALID_HANDLE_VALUE) CloseHandle(file);
+                if (ok) {
+                    arg[14] = 0;
+                    Fmt(text, sizeof(text), "213 Modify=%s; %s", arg, arg + 15);
+                    Reply(s, text);
+                } else Reply(s, why);
+            }
         }
         else if (Is(c, "DELE")) {
             const DWORD start = GetTickCount();
             bool ok = false;
             SetLastError(0);
             if (Target(s, arg, path)) do ok = DeleteFileA(path) != 0; while (!ok && Again(path, start));
-            if (ok) InterlockedIncrement(&g_gone);
-            Reply(s, ok ? "250 Deleted" : Refused());
+            const char* const why = Refused();
+            if (ok) { InterlockedIncrement(&g_gone); DropPart(path); }
+            Reply(s, ok ? "250 Deleted" : why);
         }
         else if (Is(c, "MKD")) { SetLastError(0); Reply(s, Target(s, arg, path) && CreateDirectoryA(path, NULL) ? "257 Created" : Refused()); }
         else if (Is(c, "RMD")) {
+            SetLastError(0);
             const bool ok = Target(s, arg, path) && RemoveDirectoryA(path);
+            const DWORD e = GetLastError();
             if (ok) InterlockedIncrement(&g_gone);
-            Reply(s, ok ? "250 Removed" : "550 Failed");
+            Reply(s, ok ? "250 Removed" : e == ERROR_DIR_NOT_EMPTY ? "550 The folder is not empty" :
+                e == ERROR_FILE_NOT_FOUND || e == ERROR_PATH_NOT_FOUND ? "550 Not found" : Refused());
         }
         else if (Is(c, "RNFR")) {
             if (Target(s, arg, s.from) && GetFileAttributesA(s.from) != INVALID_FILE_ATTRIBUTES) Reply(s, "350 Ready for RNTO");
@@ -747,8 +944,9 @@ static void Serve(Session& s)
             SetLastError(0);
             if (n && Target(s, arg, path) && !((int)strlen(path) > n && path[n] == '\\' && Same(path, s.from, n)))
                 do ok = MoveFileA(s.from, path) != 0; while (!ok && Again(s.from, start));
-            if (ok) InterlockedIncrement(&g_gone);
-            Reply(s, ok ? "250 Renamed" : Refused());
+            const char* const why = Refused();
+            if (ok) { InterlockedIncrement(&g_gone); DropPart(s.from); }
+            Reply(s, ok ? "250 Renamed" : why);
             s.from[0] = 0;
         }
         else Reply(s, "502 Not implemented");
