@@ -94,18 +94,18 @@ example `HDD:\Games\A-F\<game>`.
 ## What you need
 
 - A console that runs DashLaunch, on system version **17559**. With another version the plugin simply doesn't load
-- The files of dashboard **2.0.9199**, from your own copy. They belong to Microsoft, so they're not in here
+- `dash.xex` and `shrdres.xzp` of dashboard **2.0.9199**, from your own copy. They belong to Microsoft, so they're not in this repository
 
 ## Setting it up
 
 1. Download the [latest release](https://github.com/GOffrier-DEV/NXEFix/releases/latest) and copy what is in its `HDD` folder to the root of your hard
    drive: `NXEfix.xex` and the folder `NXEfix`.
-2. Copy your 9199 `dash.xex`, with the files that belong to it, into a folder on the hard drive, for example `HDD:\NXE`.
+2. The 9199 dashboard lives in the same folder: `dash.xex` and `shrdres.xzp` belong in `HDD:\NXEfix`.
 3. Open DashLaunch's `launch.ini`. Add the plugin, and **set the 9199 `dash.xex` as the default**. Without that the console keeps starting the newer
    dashboard, and the plugin has nothing to do:
 
        [Paths]
-       Default = Hdd:\NXE\dash.xex
+       Default = Hdd:\NXEfix\dash.xex
 
        [Plugins]
        plugin1 = Hdd:\NXEfix.xex

@@ -34,6 +34,7 @@ Everything is in `HDD:\NXEfix`. Only the plugin itself is needed; without one of
 | File | |
 |---|---|
 | `NXEfix.xex` | the plugin, a line in DashLaunch's `launch.ini` |
+| `dash.xex`, `shrdres.xzp` | the 9199 dashboard, Microsoft's own files; `Default` in `launch.ini` points to it |
 | `cdrip.xex`, `ripcd.xex` | Rip CD. Both belong together: copy them, and the plugin, from the same build |
 | `guide.xex`, `skin.xex`, `toast.xex`, `friends.xex`, .. | made from Microsoft's files, see `guide\README.md`; or one set for a language in `<locale>\` |
 | `XenonCLatin.xtt`, `.xttp1` | 9199's typeface; `XenonJKLatin` as well for Japanese, Korean and more signs |
