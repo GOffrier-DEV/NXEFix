@@ -393,8 +393,10 @@ static volatile bool g_rescan, g_scanning;
 static struct { DWORD sum, gone, since; bool wait; } g_ftp;
 static bool RunThread(LPTHREAD_START_ROUTINE run, int core);
 static DWORD WINAPI RescanThread(LPVOID);
+static void LookTick();                                 // folderwatch.inl
 static void WatchGames()                                // every 2 s; memory only
 {
+    LookTick();
     if (g_musicDeleted) { g_musicDeleted = false; LibraryScan(); }     // confirms and saves what Delete did to the index
     FtpXfer x[FTP_RECENT];
     DWORD sum = 0, now = GetTickCount();
@@ -812,6 +814,7 @@ static void TendGames()
     GamesPut(x);
     if (changed) ScanGames();
 }
+#include "folderwatch.inl"
 static bool FolderLine(const char* line, const char* key, char* root)      // key: "Games=HDD:\\"
 {
     int n = (int)strlen(key);
@@ -919,6 +922,8 @@ void GamesReset()                           // the last dash's memory and thread
     g_hb = NULL;
     g_indexLock = 0;
     g_loaded = g_home = g_rescan = g_scanning = false;
+    memset(&g_look, 0, sizeof(g_look));
+    g_looking = 0;
     g_iconWanted = NULL;
     if (g_packsLater) g_packsOld = true;
     g_packsLater = false;

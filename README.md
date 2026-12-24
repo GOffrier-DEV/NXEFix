@@ -92,8 +92,9 @@ You don't have to clean up after yourself. Delete, move or rename a game's folde
 
 - **Each time the dash starts,** it compares your games folder with its list in the background. A game whose folder is no longer there drops out of the
   Game Library, and its shortcut for Quick Launch is deleted. A folder that was moved or renamed comes back as a new entry.
-- **If you delete, rename or upload over the plugin's own FTP server,** the list is checked again as soon as nothing has happened for about 5 seconds. No
-  restart needed.
+- **While the dash is running,** it looks for changes about every 5 seconds, no matter how the files got there or went away: games, original Xbox games,
+  homebrew and music. It waits until a copy is finished, so a change shows up after about 10 seconds. No restart needed. With thousands of games it looks
+  less often, so that the dash stays quick.
 - **If you start a game that has just gone,** you get the normal "Can't Play Game" message, and the list is checked again right away.
 - **If the folder is still there but its `default.xex` or `default.xbe` isn't,** that is noticed too. It looks at 500 games per start, so in a very large collection
   this can take a few starts.

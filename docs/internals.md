@@ -34,6 +34,9 @@ alone, and each patch looks first whether the code there is what it was written 
   asked; folders and covers stay. "Edit Song Info" and "Edit Album Info" write into the tags of FLAC and MP3 files that have padding for it, without
   moving the audio. For all others, and for a song that is playing, the names go into `music.edt`: the console shows them, a PC doesn't.
 
+- `folderwatch.inl` looks into all these folders every five seconds, names, sizes and dates only, and starts the scans above when something has changed and
+  come to rest. It takes a fortieth of the time at most: a look of one second is followed by 40 seconds without.
+
 ## On the console
 
 Everything is in `HDD:\NXEfix`. Only the plugin itself is needed; without one of the others that part is Microsoft's own again.
