@@ -15,7 +15,7 @@ licence doesn't cover those libraries themselves.
 | [FFmpeg](https://ffmpeg.org) 9.1, FLAC and Opus decoders | `NXEfix.xex`; `codec/obj` | LGPL-2.1-or-later |
 | FFmpeg 9.1, FLAC encoder, writers, resampler | `cdrip.xex` | LGPL-2.1-or-later |
 | [libopus](https://opus-codec.org) 1.6.1 | `cdrip.xex` | BSD, three clauses |
-| [BearSSL](https://www.bearssl.org) | `cdrip.xex` | MIT |
+| [BearSSL](https://www.bearssl.org) | `cdrip.xex`, `unity.xex` | MIT |
 | [picolibc](https://github.com/picolibc/picolibc) | `cdrip.xex` | BSD style |
 | libc++ (LLVM), templates | `cdrip.xex` | Apache-2.0 with LLVM exceptions |
 | [XUIHelper](https://github.com/SGCSam/XUIHelper) | only `guide/xuihelper.patch` and `guide/9199-XuiElements.xml`, tools that are in no release | GPL-3.0, see `guide/XUIHelper-LICENSE.txt` |

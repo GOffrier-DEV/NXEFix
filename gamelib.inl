@@ -33,6 +33,8 @@ extern "C" {
 #define NOTE(item)      (*(DWORD*)((item) + 472))
 #define ONLY            0x4F4E4C00
 #define LATER           1
+#define HOMEMADE        2                   // homebrew
+#define SORTED          4                   // HOMEMADE is known. Not so when xam has reported a package that was written while the dash runs
 
 static bool OurItem(const BYTE* item) { return (*(const DWORD*)(item + 4) | 0x2000) == 0x7000 && !memcmp(item + 264, "PRISM_", 6); }        // 5000: original Xbox
 static DWORD ItemId(const BYTE* item)
@@ -46,14 +48,14 @@ static void MakeItem(BYTE* item, DWORD device, const GameIndex* x, const GameRec
     memset(item, 0, ITEM);
     *(DWORD*)item = device;
     *(DWORD*)(item + 4) = GameType(g);
-    GameTitle((WCHAR*)(item + 8), GameName(x, g));
+    GameShown((WCHAR*)(item + 8), x, g);
     memcpy(item + 344, item + 8, 128);
     memcpy(item + 264, "PRISM_", 6);
     for (int k = 0; k < 8; k++) item[270 + k] = "0123456789ABCDEF"[g->id >> (28 - 4 * k) & 15];
     *(DWORD*)(item + 320) = g->title;
     *(ULONGLONG*)(item + 328) = PACKAGE;
     *(ULONGLONG*)(item + 336) = g->created;
-    if (g->disc > 1 && g->disc != ORIGINAL) NOTE(item) = LATER;
+    NOTE(item) = SORTED | (g->disc == HOMEBREW ? HOMEMADE : g->disc > 1 && g->disc < MAYBE ? LATER : 0);
 }
 
 // ---- 1. the list of content ----
@@ -118,10 +120,16 @@ static int DeviceHook(DWORD* manager, DWORD* device, DWORD c, DWORD d, DWORD e, 
     if (GamesReady(3000)) MergeGames(manager + 6, device[64]);
     return r;
 }
-void GamesChanged()                         // the manager reads all content again; open scenes get to know as for any change
+static volatile bool g_changed;
+void GamesChanged() { g_changed = true; }
+// The manager reads all content again; open scenes get to know as for any change. Only on the dash's thread: from another one it waited for the
+// library that was just opening, and that one for it
+static void TellChanged()
 {
-    BYTE* manager = DashRunning() ? *(BYTE* volatile*)0x928013C0 : NULL;
-    if (manager) ((void (*)(BYTE*, int))0x922008E0)(manager + 4, 1);
+    BYTE* manager = g_changed ? *(BYTE* volatile*)0x928013C0 : NULL;
+    if (!manager) return;
+    g_changed = false;
+    ((void (*)(BYTE*, int))0x922008E0)(manager + 4, 1);
 }
 void GamesIconLate()                        // the library's lists look again when its last change is newer than they are
 {
@@ -398,7 +406,9 @@ static void PutHead(BYTE* to, const BYTE* item)             // the first 40 byte
     *(ULONGLONG*)(to + 8) = PACKAGE;
     *(DWORD*)(to + 28) = *(const DWORD*)(item + 320);
 }
-static int LoadedHook(const BYTE* item, BYTE* to, void* overlapped)     // XamContentGetMetaDataInternal on a loader thread; to: behind the item
+// XamContentGetMetaDataInternal on a loader thread; to: behind the item. The dash has one loader for each type of content: 9227AE60 for 7000,
+// 9227B050 for 5000. Any that isn't hooked writes all of a head, 38 KB, over the objects behind this one and the counts of those in front of it
+static int LoadedHook(const BYTE* item, BYTE* to, void* overlapped)
 {
     if (!OurItem(item)) return ((int (*)(const BYTE*, BYTE*, void*))0x92741794)(item, to, overlapped);
     memset(to, 0, HEAD);
@@ -474,6 +484,79 @@ static int VisibleHook(DWORD library, DWORD title, int front)           // 92275
         ((BYTE* (*)(DWORD, DWORD, const ULONGLONG*))0x92274CF0)(library, title, &none);
     }
     return ((int (*)(DWORD, const DWORD*, int))0x92274B98)(library + 488, &title, front);
+}
+
+// ---- homebrew ----
+// A label and a collection of its own. The dash's collections are numbers: 8 all games, 4 games, 5 originals, .. Number 1 has a name, "47", and a
+// place in every table, but the menu never offers it and no title is in it. The menu (92270940) has room for ten and fills eight at most.
+#define StockText ((const WCHAR* (*)(DWORD, int))0x9226ABB0)
+static bool HomebrewTitle(const DWORD* title)
+{
+    BYTE* object = (BYTE*)TitleContent((DWORD)title);
+    if (object && !(NOTE(object) & SORTED)) {
+        GameIndex* x = GamesGrab();
+        const GameRec* g = GamesFind(x, ItemId(object));
+        NOTE(object) |= g && g->disc == HOMEBREW ? SORTED | HOMEMADE : SORTED;
+        GamesPut(x);
+    }
+    return object ? (NOTE(object) & HOMEMADE) != 0 : HomebrewPackage(title[2]);
+}
+static const WCHAR* LabelHook(const DWORD* title, int text)         // in 92279278: of type 4000, 7000 and 40000; arcade; demo
+{
+    return HomebrewTitle(title) ? L"Homebrew" : StockText(*(const DWORD*)0x927F1660, text);
+}
+static const WCHAR* CollectionHook(DWORD strings, int text) { return text == 47 ? L"Homebrew" : StockText(strings, text); }
+extern "C" int InCollection(const DWORD* list, const DWORD* title)  // those the dash has no answer for, and 3, 4, 6: kWords sends them here
+{
+    const DWORD type = title[4];
+    const bool home = HomebrewTitle(title);
+    switch (list[820]) {
+    case 1: return home;
+    case 3: return !home && type == 0xD0000;
+    case 4: return !home && (type == 0x7000 || type == 0x4000 || type == 0x40000);
+    case 6: return !home && (type == 0x80000 || ((char (*)(const DWORD*))0x9226CF18)(title));
+    }
+    return 0;
+}
+static __declspec(naked) void InCollectionHook()                    // 9226ED70, behind the switch in 9226EC40: that has saved lr
+{
+    __asm {
+        bl InCollection
+        lis r12, 0x9226
+        ori r12, r12, 0xED74
+        mtctr r12
+        bctr
+    }
+}
+// Before the last entry. Asked again and again while the library loads: the index knows without a look at each title
+extern "C" int Collections(DWORD arcade, DWORD* menu)
+{
+    const DWORD* library = (const DWORD*)menu[799];
+    // demos that are all homebrew: no collection of demos. 30, 32: the demos; 54: number of trials
+    if (library[32] && !library[54]) {
+        const DWORD* const* demo = (const DWORD* const*)library[30];
+        DWORD i = 0, k;
+        while (i < library[32] && HomebrewTitle(demo[i])) i++;
+        for (k = 0; i == library[32] && k < menu[813]; k++) if (menu[803 + k] == 6) {
+            for (menu[813]--; k < menu[813]; k++) menu[803 + k] = menu[804 + k];
+        }
+    }
+    if ((library[36] || library[32] || *(const int*)(library + 22) > 0) && HomebrewThere()) menu[803 + menu[813]++] = 1;
+    return ((int (*)(DWORD))0x9226EF40)(arcade);
+}
+static __declspec(naked) void CollectionsHook()     // 92270B40: r31 is the menu
+{
+    __asm {
+        stwu r1, -0x60(r1)
+        mflr r12
+        stw r12, 0x50(r1)
+        mr r4, r31
+        bl Collections
+        lwz r12, 0x50(r1)
+        mtlr r12
+        addi r1, r1, 0x60
+        blr
+    }
 }
 
 // ---- other places ----
@@ -603,6 +686,7 @@ static void GameLibReset()                  // Watch, before the dash is patched
     memset(&g_content, 0, sizeof(g_content));
     InitializeCriticalSection(&g_contentLock);
     g_gamesShown = 0;
+    g_changed = false;
     g_loadsOurs = false;
     memset(&g_bulk, 0, sizeof(g_bulk));
     g_seen.head = NULL;                     // should the last dash have ended in between: a few KB of xam's heap at most
@@ -620,6 +704,7 @@ static void GameLibReset()                  // Watch, before the dash is patched
     { 0x9227C2FC, 0x4BFFC7B5, (void*)ContentAlloc }, { 0x92278C90, 0x4BECB410, (void*)ContentFree }, \
     { 0x9227C694, 0x4BFFF6BC, (void*)LoadHook }, \
     { 0x9227AEA0, 0x484C68F5, (void*)LoadedHook }, { 0x9227AF08, 0x484C686D, (void*)DescriptionHook }, \
+    { 0x9227B080, 0x484C6715, (void*)LoadedHook }, { 0x9227B0E8, 0x484C668D, (void*)DescriptionHook }, \
     { 0x9227A7B4, 0x484C6FB1, (void*)AttributesHook }, { 0x922C87F8, 0x48478F6D, (void*)AttributesHook }, \
     { 0x922C8958, 0x48478E0D, (void*)AttributesHook }, \
     { 0x922A35CC, 0x4849E1C9, (void*)MetaHook }, { 0x922C89A0, 0x48478DF5, (void*)MetaHook }, \
@@ -630,4 +715,7 @@ static void GameLibReset()                  // Watch, before the dash is patched
     { 0x922800E4, 0x484C14C1, (void*)DeleteHook }, { 0x922ABD6C, 0x48495839, (void*)DeleteHook }, \
     { 0x922AC1EC, 0x484953B9, (void*)DeleteHook }, \
     { 0x9226E650, 0x4BFFF059, (void*)DeleteTextHook }, \
-    { 0x922A7BD0, 0x4BF59B01, (void*)StorageHook },
+    { 0x922A7BD0, 0x4BF59B01, (void*)StorageHook }, \
+    { 0x922792B4, 0x806B1660, (void*)LabelHook }, { 0x92279380, 0x806B1660, (void*)LabelHook }, { 0x92279390, 0x806B1660, (void*)LabelHook }, \
+    { 0x92270CC4, 0x4BFF9EED, (void*)CollectionHook }, { 0x9227053C, 0x4BFFA675, (void*)CollectionHook }, \
+    { 0x9226ED70, 0x38600000, (void*)InCollectionHook }, { 0x92270B40, 0x4BFFE401, (void*)CollectionsHook },

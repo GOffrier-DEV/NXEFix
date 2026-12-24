@@ -23,6 +23,7 @@ too little memory for it, the newer Guide opens instead.
 
 - **A Game Library for big collections:** every game folder on your hard drive, up to 20,000 of them, see below
 - **Original Xbox games** in the same library, with their icons, started like any other game
+- **Homebrew** with a label and a collection of its own, names and icons from XboxUnity
 - **FLAC, Opus and WAV** in the music player, from a simple `Music` folder with up to 25,000 songs
 - **CD ripping** to WAV, FLAC or Opus, with names and cover art from the internet
 - **An FTP server** as a tile in My Xbox
@@ -52,6 +53,20 @@ Put them in `HDD:\Xbox1` or `HDD:\Xbox`, or simply between your other games in `
 They run in Microsoft's own emulator, so two things are up to it: it has to be installed on your console (the `Compatibility` folder on the
 hard drive's system partition), and it only runs the games it supports. We tested with Halo: Combat Evolved.
 
+### Homebrew
+
+Homebrew gets its own label and its own "Homebrew" collection, so it no longer sits between your games. It's in Quick Launch too.
+
+Put it in `HDD:\Homebrew`: a folder for each program, or just the `.xex` file, whatever it is called. Homebrew in your games folder and homebrew you
+installed as a package, such as XeXMenu, is recognised as well.
+
+**Names and icons** come from [XboxUnity](https://xboxunity.net) if it knows the program. If it doesn't, you see the name of the folder or file. This
+needs `unity.xex` in `HDD:\NXEfix`, and it asks once for each program. For that it sends the program's name to XboxUnity, and the same goes for a game that
+has no media ID, such as a development build. Nothing else is sent. If you don't want that, leave out `unity.xex`.
+
+**How it tells them apart:** every released game has a media ID, and homebrew doesn't. That is a good sign but not a perfect one, so now and then something
+may end up under the wrong label. It starts all the same. If homebrew shows up as a game, move it to `HDD:\Homebrew`.
+
 ### Using another games folder
 
 Your games don't have to be in `HDD:\Games`. If you already have them somewhere else on the hard drive, leave them there and tell the plugin where to
@@ -68,7 +83,8 @@ Start the line at the very left, without spaces in front. It has to be a folder 
 *instead of* `HDD:\Games`, not in addition to it. Inside, it works the same: one folder for each game, or groups with the games in them. To go
 back, delete the line.
 
-For original Xbox games there is a second line of the same kind: `Xbox=HDD:\YourFolder`, used instead of `HDD:\Xbox1` or `HDD:\Xbox`.
+For original Xbox games there is a second line of the same kind: `Xbox=HDD:\YourFolder`, used instead of `HDD:\Xbox1` or `HDD:\Xbox`. And one for
+homebrew: `Homebrew=HDD:\YourFolder`, used instead of `HDD:\Homebrew`.
 
 ### When a game folder is gone
 
@@ -119,6 +135,7 @@ Then, if you like:
 
 - **Games** go in `HDD:\Games`, one folder each with its `default.xex`. Yours are somewhere else? See
   [Using another games folder](#using-another-games-folder).
+- **Homebrew** goes in `HDD:\Homebrew`. For names and icons, `unity.xex` belongs in `HDD:\NXEfix`. It is in the release.
 - **Music** goes in `HDD:\Music`.
 - **CD ripping** needs `cdrip.xex` and `ripcd.xex` in `HDD:\NXEfix`. They are in the release.
 - **FTP** only runs while its screen is open. User and password are both `xbox`.
@@ -137,9 +154,11 @@ You need Microsoft's Xbox 360 SDK, with `XEDK` set by its setup.
 
     git clone https://github.com/GOffrier-DEV/NXEFix.git
     cd NXEFix
+    git submodule update --init deps/lib360disc
+    git -C deps/lib360disc submodule update --init deps/bearssl
     build.cmd
 
-That makes `build\NXEfix.xex` and `build\ripcd.xex`. The CD ripper is built separately and uses
+That makes `build\NXEfix.xex`, `build\ripcd.xex` and `build\unity.xex`. The CD ripper is built separately and uses
 [lib360disc](https://github.com/GOffrier-DEV/lib360disc), which is included as a submodule: see [`cdrip/README.md`](cdrip/README.md).
 
 Curious how it works inside, or want to change something? Start with [`docs/internals.md`](docs/internals.md).
@@ -148,7 +167,8 @@ Curious how it works inside, or want to change something? Start with [`docs/inte
 
 [FFmpeg](https://ffmpeg.org), [Opus](https://opus-codec.org), [BearSSL](https://www.bearssl.org) and
 [picolibc](https://github.com/picolibc/picolibc) for the audio and network parts, and [MusicBrainz](https://musicbrainz.org),
-[CUETools](http://cue.tools), the [Cover Art Archive](https://coverartarchive.org) and AccurateRip for everything it knows about your CDs. Their
+[CUETools](http://cue.tools), the [Cover Art Archive](https://coverartarchive.org) and AccurateRip for everything it knows about your CDs, and
+[XboxUnity](https://xboxunity.net) for the names and icons of homebrew. Their
 licences are in [`cdrip/licenses`](cdrip/licenses) and [`codec/licenses`](codec/licenses).
 
 ## Licence

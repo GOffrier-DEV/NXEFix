@@ -222,6 +222,11 @@ static void SetKey(Xex& x, const BYTE* key)
     x.started = false;
 }
 
+static bool Published(DWORD title)                  // its id begins with a publisher's two letters
+{
+    const BYTE a = (BYTE)(title >> 24), b = (BYTE)(title >> 16);
+    return a >= 'A' && a <= 'Z' && b >= 'A' && b <= 'Z';
+}
 static int ReadXex(const char* path, Xex& x)
 {
     memset(&x, 0, sizeof(x));
@@ -241,7 +246,7 @@ static int ReadXex(const char* path, Xex& x)
     for (DWORD i = 0; i < count; i++) {
         DWORD key = B32(x.hdr + 0x18 + i * 8), val = B32(x.hdr + 0x1C + i * 8);
         if (val > x.peoff - 0x20) continue;
-        if (key == 0x40006) { x.mediaId = B32(x.hdr + val); x.titleId = B32(x.hdr + val + 0xC); x.disc = x.hdr[val + 0x12]; }      // XEX_EXECUTION_ID
+        if (key == 0x40006) { x.mediaId = B32(x.hdr + val); x.titleId = B32(x.hdr + val + 0xC); x.disc = x.hdr[val + 0x12] < MAYBE ? x.hdr[val + 0x12] : 1; }      // XEX_EXECUTION_ID
         else if (key == 0x3FF && !x.lzWin && !x.blocks) {
             x.enc = (B32(x.hdr + val + 4) >> 16) == 1;
             x.flat = (B32(x.hdr + val + 4) & 0xFFFF) == 0;
@@ -261,7 +266,6 @@ static int ReadXex(const char* path, Xex& x)
         }
         else if (key == 0x2FF) res = val;
     }
-    if (!x.titleId) return false;
     if (x.enc) {
         x.key = x.hdr + sec + 0x150;
         SetKey(x, kRetailKey);
@@ -275,7 +279,10 @@ static int ReadXex(const char* path, Xex& x)
             if (!memcmp(e, name, 8)) { x.resVa = B32(e + 8); x.resSize = B32(e + 12); break; }
         }
     }
-    return true;
+    if (x.mediaId) return x.titleId != 0;
+    // Homebrew, see homebrew.inl. With a title's resource, for achievements, it can be a game's development build as well
+    x.disc = x.resVa && Published(x.titleId) ? MAYBE : HOMEBREW;
+    return B32(h + 4) & 1;                          // a program, not a plugin
 }
 
 static void CloseXex(Xex& x)
@@ -349,10 +356,8 @@ void GameTitle(WCHAR* to, const char* s)            // 64 characters. A folder's
     }
     to[k] = 0;
 }
-static void PutName(BYTE* at, const char* s)        // UTF-16BE, 0x80 bytes
+static void PutName(BYTE* at, const WCHAR* w)       // UTF-16BE, 0x80 bytes
 {
-    WCHAR w[64];
-    GameTitle(w, s);
     for (int i = 0; w[i]; i++) { at[i * 2] = (BYTE)(w[i] >> 8); at[i * 2 + 1] = (BYTE)w[i]; }
 }
 
@@ -365,7 +370,7 @@ static DWORD Marked(const char* name, DWORD v)      // names with other letters 
     while (*name && (BYTE)*name < 0x80) name++;
     return *name ? v ^ 0x55544638 : v;
 }
-static __forceinline void BuildPackage(BYTE* t, const char* name, const GameRec* g, const BYTE* icon, DWORD iconLen, DWORD stamp)
+static __forceinline void BuildPackage(BYTE* t, const WCHAR* name, const GameRec* g, const BYTE* icon, DWORD iconLen, DWORD stamp)
 {
     memset(t, 0, PKG_SIZE);
     memcpy(t, "LIVE", 4);
@@ -449,16 +454,23 @@ static void PutDate(const char* path, const GameRec* g)
     SetFileTime(f, &created, NULL, NULL);
     CloseHandle(f);
 }
+static DWORD PackStamp(const GameRec* g)            // of what is in a package: homebrew gets its name and picture later
+{
+    const HbName* n = g->disc == HOMEBREW ? HbFind(g) : NULL;
+    return g->stamp ^ (g->disc == HOMEBREW ? 0x40000 : 0) ^ (n ? (n->name[0] ? 0x10000 : 0) | (g->icon > 1 ? 0x20000 : 0) : 0);
+}
 static bool Create(GameIndex* x, GameRec* g)
 {
-    char path[300], dev[320];
+    char path[300];
     DWORD length, wrote;
     bool ok = false;
     BYTE* pkg = malloc(PKG_SIZE + THUMB_MAX);
     if (!pkg) return false;
-    if (GetIcon(x, g, pkg + PKG_SIZE, &length)) {   // else it would be without its picture for ever
-        const char* name = GameName(x, g);
-        BuildPackage(pkg, name, g, pkg + PKG_SIZE, length, Marked(name, g->stamp));
+    if (GetIcon(x, g, pkg + PKG_SIZE, &length) || g->disc == HOMEBREW) {        // else it would be without its picture for ever. PackStamp sees homebrew's come
+        WCHAR name[64];
+        GameShown(name, x, g);
+        if (!length && g->disc == HOMEBREW) memcpy(pkg + PKG_SIZE, kNoIcon, length = sizeof(kNoIcon));      // the dash has one of its own for that
+        BuildPackage(pkg, name, g, pkg + PKG_SIZE, length, Marked(x->text + g->path, PackStamp(g)));
         Dirs(path, g);
         Hex8(Cat(path + strlen(path), PREFIX), g->id);
         HANDLE f = CreateFileA(path, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, 0, NULL);
@@ -467,14 +479,9 @@ static bool Create(GameIndex* x, GameRec* g)
             CloseHandle(f);
             if (!ok) DeleteFileA(path);
             else {
+                // The dash isn't told (xam 81684E90): it has the game from the index. Its thread for such news holds the lock of the list of
+                // content while it asks for the library's, and a library that is just opening the other way round: both stood still for ever
                 PutDate(path, g);
-                // tell the dash's content manager (xam's change notification, event 0 = created)
-                Cat(Cat(dev, "\\Device\\Harddisk0\\Partition1\\"), path + 7);
-                // It reads the package while it holds a lock of xam's (81A8130C). Ended in there by a game that starts, this thread would never
-                // give it back, and xam takes it at every title's end (816819BC), behind the end of the title's threads: nothing would start any more
-                KeEnterCriticalRegion();
-                ((void (*)(int, const char*))0x81684E90)(0, dev);
-                KeLeaveCriticalRegion();
             }
         }
     }
@@ -513,7 +520,7 @@ static __forceinline void Sweep(Packs& p)
                 const GameRec* g = p.game[i];
                 BYTE mark[8];
                 HANDLE f = CreateFileA(path, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, 0, NULL);
-                bool good = f != INVALID_HANDLE_VALUE && file.nFileSizeLow == PKG_SIZE && ReadAt(f, MARK, mark, 8) && B32(mark) == MARK_IS && B32(mark + 4) == Marked(p.x->text + g->path, g->stamp);
+                bool good = f != INVALID_HANDLE_VALUE && file.nFileSizeLow == PKG_SIZE && ReadAt(f, MARK, mark, 8) && B32(mark) == MARK_IS && B32(mark + 4) == Marked(p.x->text + g->path, PackStamp(g));
                 if (f != INVALID_HANDLE_VALUE) CloseHandle(f);
                 if (good) {
                     p.have[i] = true;
@@ -541,7 +548,7 @@ static DWORD WINAPI MakePackages(LPVOID)
     for (i = 0; p.x && i < p.x->count; i++) {
         GameRec* g = &p.x->games[i];
         const char* name = p.x->text + g->path;
-        if (g->hidden || g->id != Fnv(name) || strchr(name + 1, '\\')) continue;     // in a game PackageLaunch looks for the name in the first level
+        if (g->hidden || g->id != Fnv(name) || (name[0] != '/' && strchr(name + 1, '\\'))) continue;     // in a game PackageLaunch looks for the name in the first level
         int at = p.count;
         if (at < MAX_GAMES) p.count++;
         else {
@@ -657,5 +664,5 @@ bool PackageLaunch(const char* name, DWORD flags)       // flags: XamLoaderLaunc
             return StartGame(path, flags);
         }
     }
-    return NotStarted();
+    return FindHomebrew(path, want) ? StartGame(path, flags) : NotStarted();
 }

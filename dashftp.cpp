@@ -350,21 +350,22 @@ static void Frame(void* title, void* body, const char* ip, const char* error, fl
                     Shadowed(dc, X, PY + 158.0f, line, Fade(0xFFFFFFFF, a), a, left - 16.0f);
                     Shadowed(dc, X, PY + 158.0f, sz, Fade(0xFF909090, a), a, -BW);
                 }
-                // earlier files
+                // the others that run at the same time, how far they are in the bar's green; then the files that are done
                 for (int i = 1; i < count && i < 3; i++)
                 {
                     const FtpXfer& f = recent[i];
                     const float y = BY + 36.0f + (i - 1) * 34.0f;
                     WCHAR line[96];
                     WCHAR* p = line;
-                    Cat(p, f.store ? L"Down  " : L"Up    ");
+                    Cat(p, f.done ? (f.store ? L"Downloaded  " : L"Uploaded  ") : f.store ? L"Downloading  " : L"Uploading  ");
                     FileName(p, f.name);
                     WCHAR sz[32];
                     WCHAR* s2 = sz;
                     SizeText(s2, f.bytes);
+                    if (!f.done && f.size) { Cat(s2, L" / "); SizeText(s2, f.size); }
                     const float left = BW - (float)(s2 - sz) * 16.0f;       // room for the size, wide enough for M and B
                     Shadowed(dc, X, y, line, Fade(0xFFD8D8D8, a), a, left - 16.0f);
-                    Shadowed(dc, X, y, sz, Fade(0xFF909090, a), a, -BW);
+                    Shadowed(dc, X, y, sz, Fade(f.done ? 0xFF909090 : 0xFF8CD84A, a), a, -BW);
                 }
                 // the login: four small columns, a grey label over a white value
                 Widen(wide, ip, 96);
@@ -611,10 +612,12 @@ static void StartLogon()                    // Watch thread: from a system threa
     if (f[0] == 0x7D8802A6 && f[1] == 0x480500BD) ((void (*)(int, int, int))f)(0, 0, 1);
 }
 
+static void TellChanged();                      // gamelib.inl
 static void ChannelTickHook(void* manager)      // the channel page's 20 ms timer
 {
     ((void (*)(void*))0x922CE690)(manager);
     RetryTick();
+    TellChanged();
     if (g_liveSync && ChannelReady) {
         g_liveSync = false;
         LibraryScan();
@@ -645,6 +648,10 @@ struct Word { DWORD at, original, value; };
 static const Word kWords[] = {
     { 0x9214287C, 0x396B0003, 0x39600003 },     // always wait for the embedded page, never for homepage.xml
     { 0x922CE63C, 0x4BE70C3D, 0x38600000 },     // the channel manager starts offline
+    { 0x92020FE0, 0xB4F0000C, 0xB4F000F0 },     // the collections arcade, games and demos are asked at InCollectionHook, too
+    { 0x92020FE4, 0x30246088, 0xF024F088 },
+    { 0x92270374, 0x419A00C0, 0x419A00BC },     // the collection "homebrew" is laid out as the others: r10 = 0 before it is stored
+    { 0x92270380, 0x480000B4, 0x480000B0 },
     { 0x92141F40, 0x485FE8A5, 0x60000000 },     // no XamUserFlushLogonQueue; its status stays 0, done. Last on purpose
 };
 #define WORDS (sizeof(kWords) / sizeof(kWords[0]))

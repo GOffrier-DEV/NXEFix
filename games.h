@@ -2,16 +2,19 @@
 #pragma once
 struct GameRec {
     DWORD id;                               // hash of the folder's path: the PRISM_ name's number
-    DWORD title;                            // title id
+    DWORD title;                            // title id; homebrew without one, or with another's: a number of its own
     ULONGLONG created;                      // of the folder
-    DWORD media, stamp;                     // media id; size and time of default.xex or .xbe
+    DWORD media, stamp;                     // media id, homebrew: its own title id or 0; size and time of default.xex or .xbe
     volatile DWORD icon;                    // where its picture is in games.icn. 0: not looked for yet, 1: it has none
     WORD iconLength;
     volatile BYTE hidden;                   // deleted in the dash: gone until the dash starts again
-    BYTE disc;                              // 1, 2, .. of a game with several; ORIGINAL
-    DWORD path;                             // place in GameIndex::text: Game or Group\Game. With a \ in front it is in the folder for original Xbox games
+    BYTE disc;                              // 1, 2, .. of a game with several; ORIGINAL; HOMEBREW; MAYBE
+    DWORD path;                             // place in GameIndex::text: Game or Group\Game. With a \ in front it is in the folder for original Xbox games,
+                                            // with a / in the one for homebrew, and then the .xex is part of it
 };
 #define ORIGINAL 255                        // GameRec::disc of an original Xbox game: default.xbe
+#define HOMEBREW 254
+#define MAYBE    253                        // a game unless xboxunity.net has it as homebrew
 static __forceinline DWORD GameType(const GameRec* g) { return g->disc == ORIGINAL ? 0x5000 : 0x7000; }        // the dash's and xam's type of content
 struct GameIndex {
     volatile LONG refs;
@@ -24,8 +27,10 @@ GameIndex* GamesGrab();                     // NULL: none (yet), or not in the d
 void GamesPut(GameIndex*);
 GameRec* GamesFind(GameIndex*, DWORD id);
 void GamesHide(DWORD id);                   // deleted in the dash
-const char* GameName(const GameIndex*, const GameRec*);
-void GameTitle(WCHAR* to, const char* name);    // as it is shown, 64 characters
+void GameTitle(WCHAR* to, const char* name);    // 64 characters
+bool HomebrewPackage(DWORD title);           // this title id is that of an installed package with homebrew in it
+bool HomebrewThere();                        // there is any homebrew
+void GameShown(WCHAR* to, const GameIndex*, const GameRec*);        // its name in the dash, 64 characters
 bool GamesReady(DWORD wait);                // the saved index is there, or there is none
 const WCHAR* GameIcon(DWORD id);            // a locator of its picture, NULL: none or not there yet
 void GamesStart();                          // on a thread of the dash

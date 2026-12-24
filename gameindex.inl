@@ -11,13 +11,14 @@
 #define GAMES_ROOT  ROOT "Games"
 #endif
 #define GAMES_MOST  50000
-#define GAMES_MAGIC 0x50474934              // PGI4
+#define GAMES_MAGIC 0x50474936              // PGI6
 #define ICON_MAGIC  0x50494333              // PIC3
 struct GamesHead { DWORD magic, count, textSize, iconEnd, root, sum; };
 struct IconHead { DWORD magic, id, length, sum; };       // sum: begins with the stamp of the default.xex it is from
 
 static char g_gamesRoot[80];                // PrsmP:\Games. Outlives the dash: a launch in a game needs it
 static char g_xboxRoot[80];                 // the folder for original Xbox games, or empty
+static char g_homeRoot[80];                 // the one for homebrew: folders, or single .xex files of any name
 static GameIndex* volatile g_index;
 static volatile LONG g_indexLock;
 static volatile bool g_loaded, g_home;
@@ -55,12 +56,6 @@ static GameIndex* NewGames(int count, DWORD text)
     x->text = (char*)malloc(text + 1);
     if (!x->games || !x->text) { GamesPut(x); return NULL; }
     return x;
-}
-const char* GameName(const GameIndex* x, const GameRec* g)
-{
-    const char* path = x->text + g->path;
-    const char* name = strrchr(path, '\\');
-    return name ? name + 1 : path;
 }
 GameRec* GamesFind(GameIndex* x, DWORD id)
 {
@@ -159,6 +154,8 @@ static __forceinline GameIndex* LoadGames()
     return x;
 }
 
+#include "homebrew.inl"
+
 // ---- pictures ----
 static HANDLE OpenIcons(bool write)
 {
@@ -228,6 +225,7 @@ static __forceinline void CheckIcons(GameIndex* x)
 static void GamePath(char* path, const GameIndex* x, const GameRec* g)
 {
     const char* name = x->text + g->path;
+    if (name[0] == '/') { Cat(Cat(Cat(path, g_homeRoot), "\\"), name + 1); return; }
     char* p = name[0] == '\\' ? Cat(path, g_xboxRoot) : Cat(Cat(path, g_gamesRoot), "\\");
     Cat(Cat(p, name), g->disc == ORIGINAL ? "\\default.xbe" : "\\default.xex");
 }
@@ -236,15 +234,19 @@ static bool AddIcon(GameIndex* x, GameRec* g, BYTE* icon, DWORD* length)
 {
     char path[300];
     Xex xex;
+    *length = 0;
     GamePath(path, x, g);
     memset(icon, 0, THUMB_MAX);
-    IconHead h = { ICON_MAGIC, g->id, 0, 0 };
     bool opened = OpenXex(path, xex);
-    *length = 0;
-    if (opened) h.length = TitleIcon(xex, icon);
+    if (opened) *length = TitleIcon(xex, icon);
     CloseXex(xex);
-    if (!opened || xex.failed) return false;            // busy, gone or not readable now: another time
-    *length = h.length;
+    if (!opened || xex.failed) { *length = 0; return false; }       // busy, gone or not readable now: another time
+    if (!*length && g->disc == HOMEBREW) return false;  // none in it: AskUnity
+    return PutIcon(g, icon, *length);
+}
+static bool PutIcon(GameRec* g, const BYTE* icon, DWORD length)     // icon: zeroed behind the picture
+{
+    IconHead h = { ICON_MAGIC, g->id, length, 0 };
     h.sum = Sum(g->stamp, icon, h.length);
     DWORD whole = (h.length + 15) & ~15;
     EnterCriticalSection(&g_iconFile);
@@ -565,7 +567,14 @@ static __forceinline int FindGame(const GameScan& s, const char* path, DWORD has
     return -1;
 }
 // full: g_gamesRoot\path, end: behind it. False: neither a default.xex nor a default.xbe in it
-static bool AddGame(GameScan& s, char* full, const char* path, char* end, const FILETIME& created)
+static bool TitleUsed(const GameScan& s, DWORD title)      // by something that is there. The new one is s.made's last
+{
+    for (int i = 0; i < s.count - 1; i++) if (s.made[i].title == title) return true;
+    for (int i = 0; s.old && i < s.old->count; i++) if (s.seen[i] < 2 && s.old->games[i].title == title) return true;
+    return !title;
+}
+// file: full is the program itself
+static bool AddGame(GameScan& s, char* full, const char* path, char* end, const FILETIME& created, bool file = false)
 {
     ULONGLONG when = ((ULONGLONG)created.dwHighDateTime << 32) | created.dwLowDateTime;
     DWORD hash = Fnv(path), id;
@@ -575,8 +584,8 @@ static bool AddGame(GameScan& s, char* full, const char* path, char* end, const 
     FILETIME t;
     bool ok;
     DWORD error, stamp;
-    for (int k = 0; k < 2; k++) {
-        Cat(end, k ? "\\default.xbe" : "\\default.xex");
+    for (int k = 0; k < 2 - file; k++) {
+        if (!file) Cat(end, k ? "\\default.xbe" : "\\default.xex");
         ok = OpenXex(full, x);              // one search through the folder for both; FATX has one source for times and sizes (800D23A0)
         error = GetLastError();
         stamp = x.file != INVALID_HANDLE_VALUE && GetFileTime(x.file, NULL, NULL, &t) ? Stamp(GetFileSize(x.file, NULL), t) : 0;
@@ -586,11 +595,13 @@ static bool AddGame(GameScan& s, char* full, const char* path, char* end, const 
     }
     DWORD title = x.titleId, media = x.mediaId;
     BYTE disc = x.disc;
+    const bool own = x.resVa != 0;
     if (!stamp) {
         if (error != ERROR_FILE_NOT_FOUND && error != ERROR_PATH_NOT_FOUND) s.broken = true;
         *end = 0;
         return false;
     }
+    if (disc == MAYBE && path[0] == '/') disc = HOMEBREW;               // whoever put it there knows
     if (s.kept + s.count >= GAMES_MOST) { *end = 0; return true; }
     *end = 0;
     if (!ok) {                              // damaged, or not for this console
@@ -604,8 +615,9 @@ static bool AddGame(GameScan& s, char* full, const char* path, char* end, const 
     GameRec& g = s.made[s.count++];
     memset(&g, 0, sizeof(g));
     g.id = id;
-    g.title = title;
-    g.media = media;
+    // 48800000: H and a second letter no publisher has
+    g.title = disc != HOMEBREW || (own && !TitleUsed(s, title)) ? title : 0x48800000 | (id & 0x7FFFFF);
+    g.media = disc == HOMEBREW ? title : media;
     g.disc = disc;
     g.created = when;
     g.stamp = stamp;
@@ -637,6 +649,85 @@ static void ScanFolder(GameScan& s, char* full, char* path, char* end, bool grou
     }
     if (error != ERROR_NO_MORE_FILES && error != ERROR_FILE_NOT_FOUND && error != ERROR_PATH_NOT_FOUND) s.broken = true;
 }
+static bool IsXex(const WIN32_FIND_DATAA& fd)
+{
+    const DWORD n = (DWORD)strlen(fd.cFileName);
+    return !(fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) && fd.cFileName[0] != '.' && n > 4 && n <= 70 && !_stricmp(fd.cFileName + n - 4, ".xex");
+}
+// The program in a folder: default.xex, the one named as the folder, or the first that is one. end: behind the folder, the name goes there
+static bool PickXex(char* full, char* end, const char* folder)
+{
+    WIN32_FIND_DATAA fd;
+    char name[72];                          // as the disk has it: the id is made from it
+    int rank = 0;
+    Cat(end, "\\*");
+    HANDLE h = FindFirstFileA(full, &fd);
+    if (h == INVALID_HANDLE_VALUE) return false;
+    do {
+        if (!IsXex(fd)) continue;
+        const int n = (int)strlen(folder);
+        int is = !_stricmp(fd.cFileName, "default.xex") ? 3 : !_strnicmp(fd.cFileName, folder, n) && !_stricmp(fd.cFileName + n, ".xex") ? 2 : 0;
+        if (!is && !rank) {
+            Xex x;
+            Cat(end + 1, fd.cFileName);
+            is = OpenXex(full, x);
+            CloseXex(x);
+        }
+        if (is > rank) { rank = is; Cat(name, fd.cFileName); }
+    } while (rank < 3 && FindNextFileA(h, &fd));
+    FindClose(h);
+    if (rank) Cat(end + 1, name);
+    return rank != 0;
+}
+static __forceinline void ScanHomebrew(GameScan& s, char* full)
+{
+    WIN32_FIND_DATAA fd;
+    char path[160];
+    char* end = Cat(Cat(full, g_homeRoot), "\\");
+    Cat(end, "*");
+    HANDLE h = FindFirstFileA(full, &fd);
+    DWORD error = GetLastError();
+    if (h != INVALID_HANDLE_VALUE) {
+        do {
+            const DWORD n = (DWORD)strlen(fd.cFileName);
+            const bool folder = (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0;
+            if (fd.cFileName[0] == '.' || n > 70 || (!folder && !IsXex(fd))) continue;
+            char* to = Cat(end, fd.cFileName);
+            if (folder && !PickXex(full, to, fd.cFileName)) continue;
+            path[0] = '/';
+            Cat(path + 1, end);
+            AddGame(s, full, path, end + strlen(end), fd.ftCreationTime, true);
+        } while (!s.failed && FindNextFileA(h, &fd));
+        error = GetLastError();
+        FindClose(h);
+    }
+    if (error != ERROR_NO_MORE_FILES && error != ERROR_FILE_NOT_FOUND && error != ERROR_PATH_NOT_FOUND) s.broken = true;
+}
+// Which file has this id, while a game runs and there is no index. path: 300
+static __forceinline bool FindHomebrew(char* path, DWORD want)
+{
+    WIN32_FIND_DATAA fd, in;
+    char name[160] = "/";
+    bool found = false;
+    char* end = Cat(Cat(path, g_homeRoot), "\\");
+    Cat(end, "*");
+    HANDLE h = FindFirstFileA(path, &fd), k;
+    if (h == INVALID_HANDLE_VALUE) return false;
+    do {
+        if (fd.cFileName[0] == '.' || strlen(fd.cFileName) > 70) continue;
+        char* to = Cat(name + 1, fd.cFileName);
+        if (IsXex(fd)) { found = Fnv(name) == want; continue; }
+        if (!(fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)) continue;
+        Cat(Cat(end, fd.cFileName), "\\*");
+        k = FindFirstFileA(path, &in);
+        if (k == INVALID_HANDLE_VALUE) continue;
+        do if (IsXex(in)) { Cat(Cat(to, "\\"), in.cFileName); found = Fnv(name) == want; } while (!found && FindNextFileA(k, &in));
+        FindClose(k);
+    } while (!found && FindNextFileA(h, &fd));
+    FindClose(h);
+    if (found) Cat(end, name + 1);
+    return found;
+}
 static bool ScanGames()                     // true: something changed
 {
     GameScan s;
@@ -666,6 +757,7 @@ static bool ScanGames()                     // true: something changed
             end = Cat(Cat(full, g_xboxRoot), "\\");
             ScanFolder(s, full, end - 1, end, true);        // the \ belongs to the paths
         }
+        if (_stricmp(g_homeRoot, g_gamesRoot) && _stricmp(g_homeRoot, g_xboxRoot)) ScanHomebrew(s, full);
         if (s.failed) s.broken = true;
         changed = s.count || (!s.broken && (!s.old || s.kept != s.old->count));     // also that there are none: the packages of before go
         if (changed) Checkpoint(s, true);
@@ -696,6 +788,10 @@ static void TendGames()
         if (f != INVALID_HANDLE_VALUE) { CutIcons(f); CloseHandle(f); }
         LeaveCriticalSection(&g_iconFile);
     }
+    if (x && icon) AskUnity(x, icon);
+    BYTE* room = malloc(XEX_HEAD);
+    if (room) LookAtPackages(room);
+    free(room);
     if (!g_tended) g_tended = GetTickCount();
     DWORD from = g_tended;
     for (int k = 0; x && icon && k < x->count && !g_rescan && !g_ftp.wait; k++) {      // after an upload all of this comes again
@@ -727,11 +823,12 @@ static bool FolderLine(const char* line, const char* key, char* root)      // ke
     if (p > start) Cat(root, to);
     return p > start;
 }
-static void GamesSettings()                 // Games=HDD:\folder and Xbox=HDD:\folder in HDD:\NXEfix\nxefix.ini
+static void GamesSettings()                 // Games=, Xbox= and Homebrew=HDD:\folder in HDD:\NXEfix\nxefix.ini
 {
-    char text[1024], root[80], xbox[80];
+    char text[1024], root[80], xbox[80], home[80];
     DWORD got = 0;
     Cat(root, GAMES_ROOT);
+    Cat(home, ROOT "Homebrew");
     xbox[0] = 0;
     HANDLE f = CreateFileA(GAMES_FILES "nxefix.ini", GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, 0, NULL);
     if (f != INVALID_HANDLE_VALUE) {
@@ -740,13 +837,14 @@ static void GamesSettings()                 // Games=HDD:\folder and Xbox=HDD:\f
     }
     text[got] = 0;
     for (char* line = text; line; ) {
-        if (!FolderLine(line, "Games=HDD:\\", root)) FolderLine(line, "Xbox=HDD:\\", xbox);
+        if (!FolderLine(line, "Games=HDD:\\", root) && !FolderLine(line, "Xbox=HDD:\\", xbox)) FolderLine(line, "Homebrew=HDD:\\", home);
         line = strchr(line, '\n');
         if (line) line++;
     }
     if (!xbox[0] && !Exists(Cat(xbox, ROOT "Xbox1") - sizeof(ROOT "Xbox1") + 1)) xbox[sizeof(ROOT "Xbox") - 1] = 0;      // or HDD:\Xbox
     if (strcmp(root, g_gamesRoot)) Cat(g_gamesRoot, root);     // a launch can be reading it
     if (strcmp(xbox, g_xboxRoot)) Cat(g_xboxRoot, xbox);
+    if (strcmp(home, g_homeRoot)) Cat(g_homeRoot, home);
 }
 static DWORD WINAPI GamesThread(LPVOID)
 {
@@ -759,6 +857,7 @@ static DWORD WINAPI GamesThread(LPVOID)
     }
     GamesSettings();
     g_iconEnd = 0;
+    HbLoad();
     GameIndex* x = LoadGames();
     if (x) CheckIcons(x);
     if (!g_iconEnd) {                                   // no index, or another folder's: these are nobody's pictures
@@ -817,6 +916,7 @@ bool GamesReady(DWORD wait)
 void GamesReset()                           // the last dash's memory and threads are gone, whatever they held
 {
     g_index = NULL;
+    g_hb = NULL;
     g_indexLock = 0;
     g_loaded = g_home = g_rescan = g_scanning = false;
     g_iconWanted = NULL;

@@ -275,31 +275,40 @@ static void DiscId(Job& j)                  // MusicBrainz': SHA-1 of the table 
     j.id[27] = '-';
     j.id[28] = 0;
 }
-static bool Connect(Job& j, const char* host)
+int NetOpen(const char* host, WORD port, bool (*stop)(const void*), const void* what)       // a socket that waits 10 s for data, or -1. Also for homebrew.inl
 {
     XNDNS* dns = NULL;
-    if (XNetDnsLookup(host, NULL, &dns) || !dns) return false;
-    for (int i = 0; dns->iStatus == WSAEINPROGRESS && i < 80 && !Late(j); i++) Sleep(100);
+    if (XNetDnsLookup(host, NULL, &dns) || !dns) return -1;
+    for (int i = 0; dns->iStatus == WSAEINPROGRESS && i < 80 && !stop(what); i++) Sleep(100);
     sockaddr_in to;
     memset(&to, 0, sizeof(to));
     to.sin_family = AF_INET;
-    to.sin_port = htons(80);
+    to.sin_port = htons(port);
     const bool found = !dns->iStatus && dns->cina;
     if (found) to.sin_addr = dns->aina[0];
     XNetDnsRelease(dns);
-    if (!found || (j.socket = NetSocket(false)) == INVALID_SOCKET) return false;
+    SOCKET s;
+    if (!found || (s = NetSocket(false)) == INVALID_SOCKET) return -1;
     u_long blocking = 0;
     DWORD ms = 10000, start = GetTickCount();
     sockaddr_in peer;
     int size = sizeof(peer);
-    connect(j.socket, (sockaddr*)&to, sizeof(to));
-    while (getpeername(j.socket, (sockaddr*)&peer, &size)) {        // there is one when it is connected
-        if (Gone(j) || GetTickCount() - start > 5000) return false;
+    connect(s, (sockaddr*)&to, sizeof(to));
+    while (getpeername(s, (sockaddr*)&peer, &size)) {        // there is one when it is connected
+        if (stop(what) || GetTickCount() - start > 5000) { closesocket(s); return -1; }
         Sleep(50);
         size = sizeof(peer);
     }
-    return !ioctlsocket(j.socket, FIONBIO, &blocking) && !setsockopt(j.socket, SOL_SOCKET, SO_RCVTIMEO, (const char*)&ms, sizeof(ms));
+    if (!ioctlsocket(s, FIONBIO, &blocking) && !setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, (const char*)&ms, sizeof(ms))) return (int)s;
+    closesocket(s);
+    return -1;
 }
+int NetRead(int socket, void* to, int size) { return recv((SOCKET)socket, (char*)to, size, 0); }
+int NetWrite(int socket, const void* from, int size) { return send((SOCKET)socket, (const char*)from, size, 0); }
+void NetClose(int socket) { closesocket((SOCKET)socket); }
+void NetRandom(void* to, DWORD size) { XNetRandom((BYTE*)to, size); }
+static bool JobLate(const void* j) { return Late(*(const Job*)j); }
+static bool Connect(Job& j, const char* host) { return (j.socket = (SOCKET)NetOpen(host, 80, JobLate, &j)) != INVALID_SOCKET; }
 enum Answer { FOUND, NONE, BUSY };          // BUSY: or not to be reached
 static Answer Ask(Job& j, bool cuetools)
 {
