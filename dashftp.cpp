@@ -752,6 +752,7 @@ static DWORD WINAPI Watch(LPVOID)
         }
         if (g_logon) { g_logon = false; StartLogon(); }
         MusicPace();
+        GuideTick();
         KeDelayExecutionThread(0, FALSE, &delay);
     }
 }

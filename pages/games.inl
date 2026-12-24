@@ -70,6 +70,7 @@ void GuideDashPath()                        // from dashftp.cpp when the 9199 da
     memcpy(g_dashFolder, name, file - name - 1);
     g_dashFolder[file - name - 1] = 0;
     strcat(strcpy(g_dash, "PrsmD:\\"), file);
+    g_homeSince = GetTickCount() | 1;
     LogNotify(0xE9000053, 0, 0);
 }
 // On the Guide's thread, a system one: the kernel takes every object a title's thread made out of the whole name space when the

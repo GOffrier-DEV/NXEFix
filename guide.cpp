@@ -18,6 +18,8 @@ extern "C" {
     LONG MmQueryStatistics(DWORD* statistics);
     LONG XexGetModuleSection(HANDLE module, const char* name, void** data, DWORD* size);
     int KeGetCurrentProcessType();
+    LONG KeSetPriorityClassThread(void*, BOOL);
+    LONG KeSetBasePriorityThread(void*, LONG);
 }
 
 #define FOLDER      "\\Device\\Harddisk0\\Partition1\\NXEfix\\"
@@ -83,15 +85,16 @@ static void SkinDrop()
     LogNotify(0xE9000018, r, 0);
     g_skinModule = NULL;
 }
-static void SkinGone(void*)                 // 30 seconds after the last closing, so that it opens faster again. In a game three: the closing sound is from it
+static volatile bool g_warm;                // the dash is up: the skin and the Guide's program stay, see GuideTick
+static void SkinGone(void*)                 // three seconds after the last closing: the closing sound is from it. In a dash without room for GuideTick 30
 {
     for (;;) {
         SkinLock();
-        if (g_skinWanted || GetTickCount() - g_skinClosed >= (DashRunning() ? 30000u : 3000u)) break;
+        if (g_skinWanted || g_warm || GetTickCount() - g_skinClosed >= (DashRunning() ? 30000u : 3000u)) break;
         SkinUnlock();
         Sleep(250);
     }
-    if (!g_skinWanted && g_skinModule) SkinDrop();
+    if (!g_skinWanted && !g_warm && g_skinModule) SkinDrop();
     g_skinTask = false;
     SkinUnlock();
     Memory(0xE9000017);
@@ -103,7 +106,7 @@ static bool SkinFile(bool wanted)
         if (g_skinWanted) {
             g_skinWanted = false;
             g_skinClosed = GetTickCount();
-            if (!g_skinTask) g_skinTask = Task(SkinGone);       // one of them at a time
+            if (!g_skinTask && !g_warm) g_skinTask = Task(SkinGone);        // one of them at a time
         }
     } else {
         if (g_skinModule && !g_skinWanted && g_skinLanguage != Language()) SkinDrop();
@@ -331,6 +334,36 @@ static int Main(HANDLE module, DWORD reason)                // its DllMain
     return head ? ((int (*)(HANDLE, DWORD, DWORD))head->entry)(module, reason, 0) : 0;
 }
 
+// ---- time to work ----
+// While a title runs, the system's threads of the low class get a moment of each frame and no more: a loop of one millisecond took the Guide's
+// thread one or two frames, on any processor, and opening the Guide a second longer. xam has the higher class for work that can't wait (816963E0).
+// In the dash the two stretches of real work get it, some 50 ms, on processor 5, away from the dash's drawing. Never while xam waits in a loop: a
+// thread it waits for can be on the same processor and would never run. In a game all is as xam has it: the time would be the game's
+class Fast {
+    void* thread;
+    DWORD was;
+public:
+    Fast() : thread(NULL)
+    {
+        if (!DashRunning()) return;
+        void* me;
+        __asm { lwz r11, 0x100(r13) }
+        __asm { stw r11, me }
+        if (*((const BYTE*)me + 0xC9) == 13) return;        // it has it, as xam looks (816963E0)
+        thread = me;
+        was = GetCurrentProcessorNumber();
+        XSetThreadProcessor(GetCurrentThread(), 5);
+        KeSetPriorityClassThread(thread, TRUE);
+    }
+    ~Fast()
+    {
+        if (!thread) return;
+        KeSetPriorityClassThread(thread, FALSE);
+        KeSetBasePriorityThread(thread, 1);                 // as xam's threads have it (816B92C8)
+        XSetThreadProcessor(GetCurrentThread(), was);
+    }
+};
+
 // ---- its skin ----
 // xam's XUI looks a visual up as prefix + name first and as plain name after. The prefix is asked from the scene around
 // the control, which 9199's can't answer: it is ours while the 9199 Guide is running and below the scenes it made
@@ -480,6 +513,7 @@ static const DWORD kNo = 0;
 static bool g_there[PAGES];                 // has a file
 static BYTE g_failed[PAGES];                // twice: 17559's until the next power-on
 static const Page* g_now;                   // the application that is being opened or is open: ours, or NULL
+static DWORD g_homeSince;                   // GuideDashPath: the home page is up
 #include "pages/games.inl"
 static volatile bool g_opening;             // a program is being opened: until it has shown its first page
 
@@ -512,27 +546,30 @@ static void Failed_(const Page* page) { BYTE& f = g_failed[page - kPages]; if (f
 #include "pages/xamdrawn.inl"
 
 // ---- the program is read while the look is made and xam plays its opening animation; xam itself only starts behind that ----
-static const Page* g_earlyPage;
+static const Page* volatile g_earlyPage;
+static DWORD g_earlyLanguage;
 static HANDLE volatile g_early;
-static volatile LONG g_earlyState;          // 0 nothing, 1 it is being read, 2 read
+static volatile LONG g_earlyState;          // 0 nothing, 1 it is being read, 2 read, 3 somebody is taking it
 static void EarlyRead(void*)
 {
     HANDLE module = NULL;
+    g_earlyLanguage = Language();
     if (LoadOwn(g_earlyPage->file, &module) >= 0) g_early = module;
     __lwsync();
     g_earlyState = 2;
 }
+static void EarlyDrop();
 static void EarlyStart(const Page* page)    // on the Guide's thread
 {
-    if (g_earlyState || (page == &kPages[0] && g_module)) return;
+    if (page == &kPages[0] && g_module) return;
+    if (g_earlyState && g_earlyPage != page) EarlyDrop();       // GuideTick's
+    if (InterlockedCompareExchange(&g_earlyState, 1, 0)) return;
     g_earlyPage = page;
-    g_earlyState = 1;
     if (!Task(EarlyRead)) g_earlyState = 0;
 }
 static HANDLE EarlyTake()
 {
-    if (!g_earlyState) return NULL;
-    while (g_earlyState == 1) Sleep(5);
+    for (LONG s; (s = g_earlyState) != 2 || InterlockedCompareExchange(&g_earlyState, 3, 2) != 2; Sleep(5)) if (!s) return NULL;
     __lwsync();
     HANDLE module = InterlockedExchangePointer((void* volatile*)&g_early, NULL);
     g_earlyState = 0;
@@ -545,8 +582,9 @@ static void EarlyDrop()                     // nobody came for it: the opening f
 }
 static LONG LoadPage(const Page* page, HANDLE* module)      // on the loader's thread
 {
-    if (g_earlyPage != page) EarlyDrop();
-    else if ((*module = EarlyTake()) != NULL) return 0;
+    HANDLE early = EarlyTake();             // its page is known once it is there
+    if (early && g_earlyPage == page && g_earlyLanguage == Language()) { *module = early; return 0; }
+    if (early) XexUnloadImage(early);
     return LoadOwn(page->file, module);
 }
 
@@ -571,10 +609,12 @@ static bool Look(bool ours, const Page* page = NULL)        // on the Guide's th
 static void OpeningHook(void* hud, DWORD user)
 {
     BYTE* app = *(BYTE**)0x81AA20F4;
+    Fast fast;
     g_opening = true;
-    EarlyDrop();
+    __sync();                               // Warm looks at it after it has said that it reads
     if (*(DWORD*)0x81AA2100) {              // back to one that was saved: only the one that saved it can read it
         g_now = app ? Marked(app) : NULL;
+        if (!g_now) EarlyDrop();
         Look(g_now != NULL, g_now);
     } else {
         g_now = app ? Find(app, *(const DWORD**)0x81AA20F8) : NULL;
@@ -598,6 +638,7 @@ static void NothingOpen()
     EarlyDrop();
     Look(false);
     g_now = NULL;
+    g_opening = false;
     if (ours) ((void (*)(BOOL))0x8177E228)(TRUE);           // 948: XUI keeps up to 768 KB of pictures nobody uses (816C8328)
 }
 // xam: after the closing animation
@@ -698,7 +739,11 @@ static int GuideProc(DWORD message, DWORD* a, DWORD b)
     // 80000005 comes with xam's lock on the application, when no broadcast is in here (816BCF60)
     LONG* slot = Enter();                   // in first, then the look whether it still is there: Alone()
     __sync();
-    int r = g_module && *(void* volatile*)(BASE + 0x23F70) ? g_nxe(message, a, b) : 0;
+    int r = 0;
+    if (g_module && *(void* volatile*)(BASE + 0x23F70)) {
+        if (message == 0x80000008) { Fast fast; r = g_nxe(message, a, b); }       // the first page
+        else r = g_nxe(message, a, b);
+    }
     Leave(slot);
     if (message == 0x80000005) {
         memset(g_scenes, 0, sizeof(g_scenes));              // they are gone. The look stays: OpeningHook, ClosedHook
@@ -747,7 +792,11 @@ static int PageProc(DWORD message, DWORD* a, DWORD b)
     LONG* slot = Enter();                   // in first, then the look whether it still is there: PageGone()
     __sync();
     bool open = g_page.open;                // no: a broadcast before it was opened, as if it wasn't there yet
-    int r = open ? proc(message, a, b) : (int)0x80004005;
+    int r = (int)0x80004005;
+    if (open) {
+        if (message == 0x80000008) { Fast fast; r = proc(message, a, b); }
+        else r = proc(message, a, b);
+    }
     Leave(slot);
     if (!open) return r;
     if (message == 0x80000005) {
@@ -894,6 +943,57 @@ static void Load(void*)                     // a xam task: the modules belong to
     if (!XamHooks(kHooks, HOOKS, STUBS)) { LogNotify(0xE9000006, 0, 1); return; }
     XamPut(STOCK_PROC, (DWORD)GuideProc);
     g_ready = true;
+}
+
+// ---- ready while the dash runs ----
+// Reading the two files is 0.9 of the 2.4 seconds the Guide took to open. While the dash is up they stay in memory, 152 pages of the system's; as
+// soon as a game starts they go. The program is a fresh one each time: it is read again after the Guide has closed
+#define WARM_ROOM 900                       // pages that are free before: what the largest page needs, and then some
+static volatile LONG g_warming;
+static void Warm(void*)
+{
+    SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_LOWEST);
+    SkinLock();
+    if (g_warm && !g_skinModule) {
+        HANDLE module = NULL;
+        if (LoadOwn("skin", &module) >= 0) { g_skinModule = module; g_skinLanguage = Language(); }
+        else g_homeSince = 0;               // not again in this dash
+    }
+    SkinUnlock();
+    if (!InterlockedCompareExchange(&g_earlyState, 1, 0)) {
+        if (!g_warm || g_opening || g_framed || g_module) g_earlyState = 0;
+        else { g_earlyPage = &kPages[0]; EarlyRead(NULL); }
+    }
+    SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_NORMAL);
+    g_warming = 0;
+}
+static void Cool(void*)
+{
+    if (!g_warm && !g_opening && !g_framed) EarlyDrop();
+    SkinLock();
+    if (!g_skinWanted && g_skinModule && !g_skinTask) { g_skinClosed = GetTickCount(); g_skinTask = Task(SkinGone); }
+    SkinUnlock();
+    g_warming = 0;
+}
+void GuideTick()                            // from Watch, every 10 ms
+{
+    static DWORD next;
+    const DWORD now = GetTickCount();
+    if ((int)(now - next) < 0 || g_warming || !g_ready || !g_there[0]) return;
+    next = now + 250;
+    if (!DashRunning()) g_homeSince = 0;
+    const bool home = g_homeSince && now - g_homeSince > 3000;
+    if (home && !g_warm) {
+        DWORD s[26] = { sizeof(s) };
+        if (MmQueryStatistics(s) < 0 || s[14] < WARM_ROOM) return;
+        g_warm = true;
+    } else if (!home) g_warm = false;
+    const bool idle = !g_opening && !g_framed && !g_module;
+    void (*what)(void*) = g_warm ? idle && (!g_skinModule || !g_earlyState) ? Warm : NULL :
+        idle && (g_early || (g_skinModule && !g_skinWanted && !g_skinTask)) ? Cool : NULL;
+    if (!what) return;
+    g_warming = 1;
+    if (!Task(what)) { g_warming = 0; next = now + 5000; }
 }
 
 // Once per power-on, from a thread that can do file I/O

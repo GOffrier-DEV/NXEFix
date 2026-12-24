@@ -16,6 +16,7 @@ void PackagesBegin();                   // starts music and Guide; PackagesStart
 void PackagesStart();
 void PackagesReset();
 void GuideStart();                      // the 9199 Guide (guide.cpp)
+void GuideTick();                       // its files ready while the dash runs
 bool GuideDashFull(char* to);            // where the 9199 dash is, if it has been up (pages/games.inl)
 bool GuideDiscOrder(DWORD media, char* full);       // the order for a new 9199 dash to play the CD (7) or film (5); full: its path, 1020 characters
 void GuideDashPath();                   // the 9199 dash is up: the Guide keeps where it is (pages/games.inl)

@@ -62,6 +62,10 @@ Everything is in `HDD:\NXEfix`. Only the plugin itself is needed; without one of
 
 The plugin is always in memory, 85 pages of 4 KB (with its section for relocations): `build\NXEfix.map` tells what a change costs.
 
+While the dash runs, the Guide's program and its skin stay in memory as well, about 600 KB of the system's, so that it opens in 0.4 seconds. They go when a
+game starts. The other part of that is time: the system's threads get only a moment of each frame while a title runs. `Fast` in `guide.cpp` gives the
+Guide's thread more for building the frame and the first page. Never put it around something that waits in a loop: what it waits for may never run.
+
 ## The log
 
 The last 224 entries (the first 64 stay) can be read over XBDM: look for `NXELOG1` in the plugin's data (`notifylog.cpp`). Each has time, id, a
